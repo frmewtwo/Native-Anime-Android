@@ -45,7 +45,7 @@ android {
     }
     testBuildType = "smoke"
     sourceSets.named("main") {
-        jniLibs.srcDir(layout.buildDirectory.dir("generated/native/jniLibs"))
+        jniLibs.directories += layout.buildDirectory.dir("generated/native/jniLibs").get().asFile.path
         kotlin.directories += layout.buildDirectory.dir("generated/native/kotlin").get().asFile.path
     }
 }
