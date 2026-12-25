@@ -17,4 +17,4 @@ cargo build --locked --lib
 cargo run --locked --features bindgen --bin generate-bindings -- \
     generate --language kotlin --no-format --out-dir "$generated/kotlin" \
     target/debug/libnative_anime_core.so
-cargo ndk -t "$abi" -p 28 -o "$generated/jniLibs" build --locked --release --lib
+CARGO_NDK_PLATFORM=28 cargo ndk -t "$abi" -o "$generated/jniLibs" build --locked --release --lib
