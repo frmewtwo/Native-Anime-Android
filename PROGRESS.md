@@ -10,8 +10,10 @@ The independent project has a Kotlin/Compose shell, a Rust library, UniFFI Kotli
 | Gradle wrapper verification | Wrapper JAR matched the published Gradle SHA-256 |
 | Rust host checks | Formatting, Clippy, and locked Cargo test command passed on the retried run |
 | Gradle configuration | Gradle 9.6.0 offline help passed from Android |
-| Kotlin compilation and Android lint | CI pending |
-| ARM64, signing, ELF/ZIP 16 KiB checks | First CI run pending |
+| Kotlin and Jetpack Compose compilation | Passed in the minified ARM64 build's Kotlin compilation task |
+| ARM64-v8a Rust and UniFFI code generation | Passed in CI |
+| Android lint | Pending the complete build |
+| ARM64 APK signing and ELF/ZIP 16 KiB checks | Pending after the narrow R8 fix |
 | Runtime native round trip and cancellation | Emulator run pending |
 | POCO install and 16 KiB runtime | Pending physical/emulator evidence |
 | User-facing artwork and playback | Later phases |
@@ -34,3 +36,7 @@ The independent project has a Kotlin/Compose shell, a Rust library, UniFFI Kotli
 | Built-in Rust adapter | The approved plan defines the narrow boundary. Endpoint behavior and performance require a permitted API or approved direct integration. | Compare eligible paths on identical authorized fixture episodes. No live playback or provider winner has been established. |
 
 The original Alpha 04 references are still missing from the shared workspace. Functional implementation can proceed as dependency gates pass.
+
+### Remaining minimum foundation gates
+
+The ARM64 build completed Rust compilation, binding generation, and Kotlin/Compose compilation. R8 stopped before packaging on four desktop AWT references from JNA. Commit `73673d1` suppresses those four warnings only. The next run verifies APK assembly/signing, 16 KiB ELF/ZIP alignment, and a real Kotlin-to-Rust call with the smoke test. MPV/FFmpeg, performance benchmarks, Baseline Profiles, advanced caching, production optimization, and UI polish are outside this phase. [Build that exposed R8 failure](https://github.com/frmewtwo/Native-Anime-Android/actions/runs/51842019779) · [Corrected build](https://github.com/frmewtwo/Native-Anime-Android/actions/runs/51843019207)
