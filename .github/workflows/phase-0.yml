@@ -7,6 +7,10 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
+      run_arm64:
+        description: Assemble and verify the ARM64 APK
+        type: boolean
+        default: true
       run_emulator:
         description: Run the minified JNI smoke test on an Android emulator
         type: boolean
@@ -18,6 +22,7 @@ permissions:
 jobs:
   build:
     name: Minified ARM64 APK
+    if: github.event_name != 'workflow_dispatch' || inputs.run_arm64
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -84,6 +89,10 @@ jobs:
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
           export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
           scripts/build-native.sh x86_64
+      - name: Make room for the emulator data partition
+        run: |
+          sudo find "$ANDROID_HOME/ndk" -mindepth 1 -maxdepth 1 -type d ! -name '28.2.13676358' -exec rm -rf -- {} +
+          df -h "$ANDROID_HOME" "$HOME"
       - name: Enable KVM access
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -95,6 +104,8 @@ jobs:
           arch: x86_64
           target: google_apis_ps16k
           disable-animations: true
+          disk-size: 2048M
+          emulator-boot-timeout: 240
           script: |
             test "$(adb shell getconf PAGE_SIZE | tr -d '\r')" = 16384
             ./gradlew --no-daemon -PnativeAbi=x86_64 :app:connectedSmokeAndroidTest
