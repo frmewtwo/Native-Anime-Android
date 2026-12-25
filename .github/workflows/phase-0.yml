@@ -3,6 +3,7 @@ name: Native foundation
 on:
   push:
     branches: [main]
+    paths-ignore: ['**/*.md']
   pull_request:
   workflow_dispatch:
     inputs:
@@ -37,9 +38,10 @@ jobs:
           cargo fmt --all --check
           cargo clippy --locked --all-targets --all-features -- -D warnings
           cargo test --locked
+      - name: Install Cargo NDK
+        run: cargo install cargo-ndk --version 4.1.2 --locked --debug
       - name: Generate bindings and ARM64 libraries
         run: |
-          cargo install cargo-ndk --version 4.1.2 --locked
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
           scripts/build-native.sh arm64-v8a
       - name: Assemble and verify minified ARM64 APK
@@ -71,10 +73,13 @@ jobs:
       - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd
         with:
           packages: platform-tools
-      - name: Install packages and build x86_64 libraries
+      - name: Pin Android SDK and NDK
         run: |
           sdkmanager 'platforms;android-37.1' 'build-tools;36.0.0' 'ndk;28.2.13676358'
-          cargo install cargo-ndk --version 4.1.2 --locked
+      - name: Install Cargo NDK
+        run: cargo install cargo-ndk --version 4.1.2 --locked --debug
+      - name: Generate bindings and x86_64 libraries
+        run: |
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
           scripts/build-native.sh x86_64
       - name: Enable KVM access
@@ -86,9 +91,11 @@ jobs:
         with:
           api-level: 36
           arch: x86_64
-          target: google_apis
+          target: google_apis_ps16k
           disable-animations: true
-          script: ./gradlew --no-daemon -PnativeAbi=x86_64 :app:connectedSmokeAndroidTest
+          script: |
+            test "$(adb shell getconf PAGE_SIZE | tr -d '\r')" = 16384
+            ./gradlew --no-daemon -PnativeAbi=x86_64 :app:connectedSmokeAndroidTest
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
