@@ -34,16 +34,9 @@ jobs:
         working-directory: native
         run: |
           rustup show
-          if [ ! -f Cargo.lock ]; then cargo generate-lockfile; fi
           cargo fmt --all --check
           cargo clippy --locked --all-targets --all-features -- -D warnings
           cargo test --locked
-      - name: Upload resolved Cargo lock
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: cargo-lock
-          path: native/Cargo.lock
-          if-no-files-found: error
       - name: Generate bindings and ARM64 libraries
         run: |
           cargo install cargo-ndk --version 4.1.2 --locked
@@ -66,7 +59,7 @@ jobs:
 
   emulator:
     name: JNI runtime smoke
-    if: github.event_name == 'workflow_dispatch' && inputs.run_emulator
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.run_emulator)
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:

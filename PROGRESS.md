@@ -8,8 +8,25 @@ The independent project has a Kotlin/Compose shell, a Rust library, UniFFI Kotli
 | --- | --- |
 | Approved plan and phase order | Updated in PLAN.md |
 | Gradle wrapper verification | Wrapper JAR matched the published Gradle SHA-256 |
-| Kotlin/Rust compilation and Android lint | First CI run pending |
+| Rust host checks | Formatting, Clippy, and locked Cargo test command passed on the retried run |
+| Kotlin compilation and Android lint | CI pending |
 | ARM64, signing, ELF/ZIP 16 KiB checks | First CI run pending |
 | Runtime native round trip and cancellation | Emulator run pending |
 | POCO install and 16 KiB runtime | Pending physical/emulator evidence |
 | User-facing artwork and playback | Later phases |
+
+### Build evidence
+
+- The private repository is `frmewtwo/Native-Anime-Android`. The Android smoke package uses the provisional namespace `dev.nativeanime.alpha` and a separate debug-signed smoke application ID. The release identity and alpha signing key remain owner decisions.
+- The first runner lacked `sdkmanager` on its path. CI now explicitly provisions pinned Android command-line tools. The retried run passed SDK and NDK setup. [First run](https://github.com/frmewtwo/Native-Anime-Android/actions/runs/51840662006) · [Retried run](https://github.com/frmewtwo/Native-Anime-Android/actions/runs/51840784347)
+
+## Independent AniKoto source check
+
+| Path | Observed evidence | Remaining gate |
+| --- | --- | --- |
+| Public AniKoto API | Current docs describe a server-side recent catalog and series-by-ID API with episode embeds. They give no verified direct-native track or media contract. [API docs](https://anikotoapi.site/) | Operator approval for direct Android use, explicit native stream and request contract, and a playable fixture. |
+| Owner's existing source | The identified owner repository contains a dedicated JavaScript provider and provider tests at the pinned revision. Its code distinguishes sub/dub, enumerates episodes and attempts resolution through multiple external steps. Local Th3-Anime-Fresh notes record successful HTTP responses and explicitly leave player runtime unverified. [Owner source](https://github.com/frmewtwo/mewtwo-repo/blob/5b77183a0da63a913e5869e908a6c78fc4fe1c8c/providers/anikoto.js) | Verify ownership/permission for the integration and authorized native transport. Measure actual requests, track support, resolution timing and playback only against approved fixtures. |
+| Zangetsu Desktop | Local revision `81a87f4` treats AniKoto as a provider within a shared JS scheduling/resolution path and includes fake-repository source matching tests. This provides reference behavior for timeouts and preventing stale results. | The Desktop runtime and source registry establish no Android-native playback or permitted origin contract. |
+| Built-in Rust adapter | The approved plan defines the narrow boundary. Endpoint behavior and performance require a permitted API or approved direct integration. | Compare eligible paths on identical authorized fixture episodes. No live playback or provider winner has been established. |
+
+The original Alpha 04 references are still missing from the shared workspace. Functional implementation can proceed as dependency gates pass.
