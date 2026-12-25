@@ -44,12 +44,10 @@ android {
         }
     }
     testBuildType = "smoke"
-    sourceSets.getByName("main").jniLibs.srcDir(layout.buildDirectory.dir("generated/native/jniLibs"))
-}
-
-kotlin {
-    jvmToolchain(17)
-    sourceSets.getByName("main").kotlin.srcDir(layout.buildDirectory.dir("generated/native/kotlin"))
+    sourceSets.named("main") {
+        jniLibs.srcDir(layout.buildDirectory.dir("generated/native/jniLibs"))
+        kotlin.directories += layout.buildDirectory.dir("generated/native/kotlin").get().asFile.path
+    }
 }
 
 dependencies {
