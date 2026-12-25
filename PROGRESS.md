@@ -9,6 +9,7 @@ The independent project has a Kotlin/Compose shell, a Rust library, UniFFI Kotli
 | Approved plan and phase order | Updated in PLAN.md |
 | Gradle wrapper verification | Wrapper JAR matched the published Gradle SHA-256 |
 | Rust host checks | Formatting, Clippy, and locked Cargo test command passed on the retried run |
+| Gradle configuration | Gradle 9.6.0 offline help passed from Android |
 | Kotlin compilation and Android lint | CI pending |
 | ARM64, signing, ELF/ZIP 16 KiB checks | First CI run pending |
 | Runtime native round trip and cancellation | Emulator run pending |
@@ -19,6 +20,9 @@ The independent project has a Kotlin/Compose shell, a Rust library, UniFFI Kotli
 
 - The private repository is `frmewtwo/Native-Anime-Android`. The Android smoke package uses the provisional namespace `dev.nativeanime.alpha` and a separate debug-signed smoke application ID. The release identity and alpha signing key remain owner decisions.
 - The first runner lacked `sdkmanager` on its path. CI now explicitly provisions pinned Android command-line tools. The retried run passed SDK and NDK setup. [First run](https://github.com/frmewtwo/Native-Anime-Android/actions/runs/51840662006) · [Retried run](https://github.com/frmewtwo/Native-Anime-Android/actions/runs/51840784347)
+- Host UniFFI Kotlin generation ran successfully in the retried build. Cargo NDK then treated the short API selector as a package selector. The native build now sets `CARGO_NDK_PLATFORM=28` and uses the same NDK path in both Android NDK environment variables.
+- Gradle on Android exposed a source-directory DSL incompatibility. The source set now uses concrete paths for generated Kotlin and JNI libraries. A local offline Gradle configuration check passed with both registers. Current CI builds the minified ARM64 artifact and uses an Android 16 x86_64 image with an explicit 16 KiB page size check for the native test. [Current run](https://github.com/frmewtwo/Native-Anime-Android/actions/runs/51842019779)
+
 
 ## Independent AniKoto source check
 
