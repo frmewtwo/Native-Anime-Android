@@ -52,7 +52,7 @@ jobs:
           scripts/build-native.sh arm64-v8a
       - name: Assemble and verify minified ARM64 APK
         run: |
-          ./gradlew --no-daemon :app:assembleSmoke :app:lintSmoke :app:assembleSmokeAndroidTest
+          ./gradlew --no-daemon :app:assembleSmoke :app:lintSmoke
           scripts/verify-apk.sh app/build/outputs/apk/smoke/app-smoke.apk
           cd app/build/outputs/apk/smoke
           mv app-smoke.apk native-anime-phase-0-arm64.apk

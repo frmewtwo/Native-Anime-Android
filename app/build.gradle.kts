@@ -62,4 +62,5 @@ dependencies {
     }
     androidTestImplementation(libs.test.runner)
     androidTestImplementation(libs.test.junit)
+    androidTestImplementation(libs.errorprone.annotations)
 }
