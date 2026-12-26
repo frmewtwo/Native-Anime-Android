@@ -141,6 +141,8 @@ pub async fn load_poster(
             month: None,
             day: None,
         }),
+        cover_image: summary.cover_image,
+        banner_image: summary.banner_image,
         next_airing_episode: None,
         related: Vec::new(),
         has_prequel: false,
@@ -251,16 +253,27 @@ fn remember_artwork(id: u32, full: bool, value: Option<Artwork>, ttl: Duration) 
     );
 }
 
+async fn fetch_configuration(token: &str) -> Result<ImageConfiguration, CatalogError> {
+    let response: ConfigurationResponse = tmdb(CONFIG, token, &[]).await?;
+    if response.images.secure_base_url != CDN {
+        return Err(CatalogError::InvalidResponse);
+    }
+    Ok(response.images)
+}
+
 async fn configuration(token: &str) -> Result<&'static ImageConfiguration, CatalogError> {
     CONFIGURATION
-        .get_or_try_init(|| async {
-            let response: ConfigurationResponse = tmdb(CONFIG, token, &[]).await?;
-            if response.images.secure_base_url != CDN {
-                return Err(CatalogError::InvalidResponse);
-            }
-            Ok(response.images)
-        })
+        .get_or_try_init(|| fetch_configuration(token))
         .await
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn validate_tmdb_token(read_token: String) -> Result<(), CatalogError> {
+    let token = read_token.trim();
+    if token.is_empty() {
+        return Err(CatalogError::Unauthorized);
+    }
+    fetch_configuration(token).await.map(|_| ())
 }
 
 async fn reviewed_artwork(entry: &Reviewed, token: &str) -> Result<Option<Artwork>, CatalogError> {

@@ -35,6 +35,8 @@ fragment AnimeSummary on Media {
   startDate { year month day }
   averageScore
   episodes
+  coverImage { medium large extraLarge }
+  bannerImage
 }
 "#;
 
@@ -65,6 +67,14 @@ pub struct Shelf {
     pub media: Vec<AnimeSummary>,
 }
 
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, uniffi::Record)]
+#[serde(rename_all = "camelCase")]
+pub struct CoverImage {
+    pub medium: Option<String>,
+    pub large: Option<String>,
+    pub extra_large: Option<String>,
+}
+
 #[derive(Debug, Deserialize, PartialEq, Eq, uniffi::Record)]
 #[serde(rename_all = "camelCase")]
 pub struct AnimeSummary {
@@ -75,6 +85,10 @@ pub struct AnimeSummary {
     pub start_date: Option<ReleaseDate>,
     pub average_score: Option<u8>,
     pub episodes: Option<u32>,
+    #[serde(default)]
+    pub cover_image: Option<CoverImage>,
+    #[serde(default)]
+    pub banner_image: Option<String>,
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq, uniffi::Record)]
@@ -116,6 +130,8 @@ query Search($search: String!, $page: Int!) {
     media(type: ANIME, isAdult: false, search: $search, sort: [SEARCH_MATCH]) {
       id title { english romaji native } seasonYear averageScore episodes
       format startDate { year month day }
+      coverImage { medium large extraLarge }
+      bannerImage
     }
   }
 }
@@ -127,11 +143,17 @@ query Details($id: Int!) {
     id title { english romaji native } synonyms description(asHtml: false)
     format genres episodes averageScore
     startDate { year month day }
+    coverImage { medium large extraLarge }
+    bannerImage
     nextAiringEpisode { airingAt episode }
     relations {
       edges {
         relationType
-        node { id type isAdult format title { english romaji native } startDate { year month day } }
+        node {
+          id type isAdult format title { english romaji native } startDate { year month day }
+          coverImage { medium large extraLarge }
+          bannerImage
+        }
       }
     }
   }
@@ -171,6 +193,10 @@ pub struct RelatedAnime {
     pub title: Titles,
     pub format: Option<String>,
     pub start_date: ReleaseDate,
+    #[serde(default)]
+    pub cover_image: Option<CoverImage>,
+    #[serde(default)]
+    pub banner_image: Option<String>,
 }
 
 #[derive(Deserialize, uniffi::Record)]
@@ -184,6 +210,10 @@ pub struct Details {
     pub episodes: Option<u32>,
     pub average_score: Option<u8>,
     pub start_date: ReleaseDate,
+    #[serde(default)]
+    pub cover_image: Option<CoverImage>,
+    #[serde(default)]
+    pub banner_image: Option<String>,
     pub next_airing_episode: Option<Airing>,
     pub related: Vec<RelatedAnime>,
     pub has_prequel: bool,
@@ -203,6 +233,10 @@ struct DetailsResponse {
     episodes: Option<u32>,
     average_score: Option<u8>,
     start_date: ReleaseDate,
+    #[serde(default)]
+    cover_image: Option<CoverImage>,
+    #[serde(default)]
+    banner_image: Option<String>,
     next_airing_episode: Option<Airing>,
     relations: Relations,
 }
@@ -229,6 +263,10 @@ struct RelationNode {
     format: Option<String>,
     title: Titles,
     start_date: ReleaseDate,
+    #[serde(default)]
+    cover_image: Option<CoverImage>,
+    #[serde(default)]
+    banner_image: Option<String>,
 }
 
 impl From<DetailsResponse> for Details {
@@ -253,6 +291,8 @@ impl From<DetailsResponse> for Details {
                 title: node.title,
                 format: node.format,
                 start_date: node.start_date,
+                cover_image: node.cover_image,
+                banner_image: node.banner_image,
             });
         }
         related.sort_by_key(|entry| {
@@ -273,6 +313,8 @@ impl From<DetailsResponse> for Details {
             episodes: value.episodes,
             average_score: value.average_score,
             start_date: value.start_date,
+            cover_image: value.cover_image,
+            banner_image: value.banner_image,
             next_airing_episode: value.next_airing_episode,
             related,
             has_prequel,
@@ -406,5 +448,107 @@ mod tests {
             parse_discovery(body),
             Err(DiscoveryError::GraphQl)
         ));
+    }
+
+    #[test]
+    fn deserializes_optional_artwork_fields_across_payloads() {
+        for query in [DISCOVERY_QUERY, SEARCH_QUERY, DETAILS_QUERY] {
+            assert!(query.contains("coverImage { medium large extraLarge }"));
+            assert!(query.contains("bannerImage"));
+        }
+
+        let summary: AnimeSummary = serde_json::from_str(
+            r#"{
+              "id": 7,
+              "title": {"romaji": "Test"},
+              "coverImage": {
+                "medium": "https://img/m.jpg",
+                "large": "https://img/l.jpg",
+                "extraLarge": "https://img/xl.jpg"
+              },
+              "bannerImage": "https://img/b.jpg"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            summary.cover_image,
+            Some(CoverImage {
+                medium: Some("https://img/m.jpg".into()),
+                large: Some("https://img/l.jpg".into()),
+                extra_large: Some("https://img/xl.jpg".into()),
+            })
+        );
+        assert_eq!(summary.banner_image.as_deref(), Some("https://img/b.jpg"));
+
+        let details: Details = serde_json::from_str::<DetailsResponse>(
+            r#"{
+              "id": 7,
+              "title": {"romaji": "Test"},
+              "startDate": {"year": 2026, "month": 1, "day": 2},
+              "coverImage": {"large": "https://img/d.jpg"},
+              "bannerImage": "https://img/db.jpg",
+              "relations": {
+                "edges": [{
+                  "relationType": "SEQUEL",
+                  "node": {
+                    "id": 8,
+                    "type": "ANIME",
+                    "isAdult": false,
+                    "title": {"romaji": "Test 2"},
+                    "startDate": {"year": 2027, "month": 1, "day": 2},
+                    "coverImage": {"extraLarge": "https://img/r.jpg"},
+                    "bannerImage": "https://img/rb.jpg"
+                  }
+                }]
+              }
+            }"#,
+        )
+        .unwrap()
+        .into();
+        assert_eq!(
+            details
+                .cover_image
+                .as_ref()
+                .and_then(|c| c.large.as_deref()),
+            Some("https://img/d.jpg")
+        );
+        assert_eq!(details.banner_image.as_deref(), Some("https://img/db.jpg"));
+        assert_eq!(
+            details.related[0]
+                .cover_image
+                .as_ref()
+                .and_then(|c| c.extra_large.as_deref()),
+            Some("https://img/r.jpg")
+        );
+        assert_eq!(
+            details.related[0].banner_image.as_deref(),
+            Some("https://img/rb.jpg")
+        );
+
+        let legacy: Details = serde_json::from_str::<DetailsResponse>(
+            r#"{
+              "id": 9,
+              "title": {"romaji": "Legacy"},
+              "startDate": {"year": 2020, "month": null, "day": null},
+              "relations": {
+                "edges": [{
+                  "relationType": "PREQUEL",
+                  "node": {
+                    "id": 10,
+                    "type": "ANIME",
+                    "isAdult": false,
+                    "title": {"romaji": "Legacy 0"},
+                    "startDate": {"year": 2019, "month": null, "day": null}
+                  }
+                }]
+              }
+            }"#,
+        )
+        .unwrap()
+        .into();
+        assert_eq!(legacy.cover_image, None);
+        assert_eq!(legacy.banner_image, None);
+        assert_eq!(legacy.related[0].cover_image, None);
+        assert_eq!(legacy.related[0].banner_image, None);
     }
 }
