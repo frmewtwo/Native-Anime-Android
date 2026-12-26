@@ -3,6 +3,8 @@ package dev.nativeanime.alpha
 import android.app.Activity
 import android.content.Context
 import android.net.Uri
+import android.os.Build
+import android.util.Log
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
@@ -52,6 +54,8 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.common.text.CueGroup
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -115,7 +119,15 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
 
         fun open() {
             if (player != null) return
-            val engine = ExoPlayer.Builder(context.applicationContext).build()
+            val renderers = DefaultRenderersFactory(context.applicationContext)
+                .setEnableDecoderFallback(true)
+            if (Build.HARDWARE == "ranchu" && Build.SUPPORTED_ABIS.firstOrNull() == "x86_64") {
+                renderers.setMediaCodecSelector { mime, secure, tunneling ->
+                    val decoders = MediaCodecSelector.DEFAULT.getDecoderInfos(mime, secure, tunneling)
+                    decoders.filter { it.softwareOnly }.ifEmpty { decoders }
+                }
+            }
+            val engine = ExoPlayer.Builder(context.applicationContext, renderers).build()
             player = engine
             state = Player.STATE_BUFFERING
             engine.setAudioAttributes(AudioAttributes.DEFAULT, true)
@@ -157,6 +169,7 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
 
                 override fun onPlayerError(failure: PlaybackException) {
                     if (player !== engine) return
+                    Log.w("StillPlayback", failure.errorCodeName)
                     error = when (failure.errorCode) {
                         PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
                         PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ->

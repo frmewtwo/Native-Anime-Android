@@ -20,7 +20,8 @@ wait_for_text() {
         sleep 2
     done
     adb shell cat "$window" || true
-    adb logcat -d -s NativeAnime:E AndroidRuntime:E
+    adb logcat -d -b crash
+    adb logcat -d -s NativeAnime:E StillPlayback:W AndroidRuntime:E
     return 1
 }
 
