@@ -16,6 +16,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.text.BasicText
@@ -60,6 +62,7 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
+import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -81,6 +84,7 @@ internal val TEST_EPISODES = (1..2).map { index ->
 }
 
 @OptIn(UnstableApi::class)
+@kotlin.OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) {
     val context = LocalContext.current
@@ -103,9 +107,19 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
     var seekable by remember { mutableStateOf(false) }
     var panel by remember { mutableIntStateOf(C.TRACK_TYPE_UNKNOWN) }
     var playIntent by rememberSaveable { mutableStateOf(true) }
+    var options by rememberSaveable { mutableStateOf(false) }
+    var speed by rememberSaveable { mutableStateOf(1f) }
+    var resizeMode by rememberSaveable { mutableIntStateOf(AspectRatioFrameLayout.RESIZE_MODE_FIT) }
+    var preferAudio by rememberSaveable { mutableStateOf<String?>(null) }
+    var preferText by rememberSaveable { mutableStateOf<String?>(null) }
+    var textDisabled by rememberSaveable { mutableStateOf(false) }
 
     BackHandler {
-        if (panel != C.TRACK_TYPE_UNKNOWN) panel = C.TRACK_TYPE_UNKNOWN else close()
+        when {
+            options -> options = false
+            panel != C.TRACK_TYPE_UNKNOWN -> panel = C.TRACK_TYPE_UNKNOWN
+            else -> close()
+        }
     }
 
     DisposableEffect(lifecycle, episode) {
@@ -138,6 +152,12 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
             state = Player.STATE_BUFFERING
             engine.setAudioAttributes(AudioAttributes.DEFAULT, true)
             engine.setHandleAudioBecomingNoisy(true)
+            engine.setPlaybackSpeed(speed)
+            engine.trackSelectionParameters = engine.trackSelectionParameters.buildUpon()
+                .setPreferredAudioLanguage(preferAudio)
+                .setPreferredTextLanguage(preferText)
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, textDisabled)
+                .build()
             engine.addAnalyticsListener(object : AnalyticsListener {
                 override fun onVideoDecoderInitialized(
                     eventTime: AnalyticsListener.EventTime,
@@ -278,14 +298,18 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
                 }
             },
             modifier = Modifier.fillMaxSize(),
-            update = { it.player = player },
+            update = {
+                if (it.player !== player) it.player = player
+                if (it.resizeMode != resizeMode) it.resizeMode = resizeMode
+            },
             onRelease = { it.player = null },
         )
         Column(Modifier.fillMaxSize().safeDrawingPadding().padding(12.dp)) {
             Row(Modifier.fillMaxWidth().background(Color(0xCC151719)), verticalAlignment = Alignment.CenterVertically) {
                 PlaybackButton("Back", close)
                 PlaybackLabel(episode.title, Modifier.weight(1f))
-                PlaybackLabel("Test media")
+                if (episode.key.startsWith("fixture-")) PlaybackLabel("Test media")
+                PlaybackButton("Options") { options = true }
             }
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                 if (!firstFrame || error != null) {
@@ -340,6 +364,7 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
                 if (panel != C.TRACK_TYPE_UNKNOWN) {
                     val trackType = panel
                     if (trackType == C.TRACK_TYPE_TEXT) PlaybackButton("Off") {
+                        textDisabled = true
                         player?.let { engine ->
                             engine.trackSelectionParameters = engine.trackSelectionParameters.buildUpon()
                                 .setTrackTypeDisabled(trackType, true).build()
@@ -351,6 +376,11 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
                             if (group.isTrackSupported(trackIndex)) {
                                 val format = group.getTrackFormat(trackIndex)
                                 PlaybackButton(format.label ?: format.language ?: "Track ${trackIndex + 1}") {
+                                    if (trackType == C.TRACK_TYPE_AUDIO) preferAudio = format.language
+                                    if (trackType == C.TRACK_TYPE_TEXT) {
+                                        preferText = format.language
+                                        textDisabled = false
+                                    }
                                     player?.let { engine ->
                                         engine.trackSelectionParameters = engine.trackSelectionParameters.buildUpon()
                                             .setTrackTypeDisabled(trackType, false)
@@ -366,6 +396,31 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
             }
         }
     }
+    if (options) {
+        AlphaSheet(onDismiss = { options = false }, blur = false) {
+            PlaybackLabel("Playback options")
+            PlaybackLabel("Speed")
+            FlowRow {
+                listOf(.5f, .75f, 1f, 1.25f, 1.5f, 2f).forEach { rate ->
+                    PlaybackButton("${rate}×" + if (speed == rate) " ·" else "") {
+                        speed = rate
+                        player?.setPlaybackSpeed(rate)
+                    }
+                }
+            }
+            PlaybackLabel("Screen fit")
+            FlowRow {
+                listOf(
+                    "Fit" to AspectRatioFrameLayout.RESIZE_MODE_FIT,
+                    "Crop" to AspectRatioFrameLayout.RESIZE_MODE_ZOOM,
+                    "Stretch" to AspectRatioFrameLayout.RESIZE_MODE_FILL,
+                ).forEach { (label, mode) ->
+                    PlaybackButton(label + if (resizeMode == mode) " ·" else "") { resizeMode = mode }
+                }
+            }
+        }
+    }
+
 }
 
 @Composable
