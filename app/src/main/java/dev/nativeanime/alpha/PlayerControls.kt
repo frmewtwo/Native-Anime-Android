@@ -1,11 +1,14 @@
 package dev.nativeanime.alpha
 
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -28,6 +31,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.runtime.Composable
@@ -36,6 +41,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableLongState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -553,6 +559,14 @@ internal fun PlayerControlsOverlay(
                     }
 
                     chromeVisible -> {
+                        val playInteraction = remember { MutableInteractionSource() }
+                        val motion = LocalStillMotionEnabled.current
+                        val playCorner by animateDpAsState(
+                            targetValue = if (snapshot.isPlaying) 22.dp else 36.dp,
+                            animationSpec = if (motion) StillMotion.dpSpatial else tween(0),
+                            label = "Play pause corner morph",
+                        )
+                        val isBuffering = snapshot.state == PlayerPlaybackState.Buffering
                         Column(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -585,10 +599,15 @@ internal fun PlayerControlsOverlay(
 
                                 Box(
                                     modifier = Modifier
-                                        .size(68.dp)
-                                        .clip(CircleShape)
-                                        .background(PlayerPlayFill)
-                                        .clickable(role = Role.Button) {
+                                        .size(72.dp)
+                                        .stillSpringPress(playInteraction, pressedScale = 0.90f)
+                                        .clip(RoundedCornerShape(playCorner))
+                                        .background(StillColors.accent)
+                                        .clickable(
+                                            interactionSource = playInteraction,
+                                            indication = null,
+                                            role = Role.Button,
+                                        ) {
                                             onUserInteraction()
                                             transport.togglePlayPause()
                                         }
@@ -597,10 +616,20 @@ internal fun PlayerControlsOverlay(
                                         },
                                     contentAlignment = Alignment.Center,
                                 ) {
-                                    if (snapshot.isPlaying) {
-                                        PlayerGlyph(PlayerGlyphKind.Pause, PlayerPlayInk, Modifier.size(28.dp))
-                                    } else {
-                                        AlphaGlyph(AlphaIcon.Play, PlayerPlayInk, Modifier.size(28.dp))
+                                    when {
+                                        isBuffering && snapshot.firstFrameRendered -> {
+                                            @OptIn(ExperimentalMaterial3ExpressiveApi::class)
+                                            LoadingIndicator(
+                                                modifier = Modifier.size(32.dp),
+                                                color = StillColors.onAccent,
+                                            )
+                                        }
+                                        snapshot.isPlaying -> {
+                                            PlayerGlyph(PlayerGlyphKind.Pause, StillColors.onAccent, Modifier.size(28.dp))
+                                        }
+                                        else -> {
+                                            AlphaGlyph(AlphaIcon.Play, StillColors.onAccent, Modifier.size(28.dp))
+                                        }
                                     }
                                 }
 
@@ -1287,54 +1316,46 @@ internal fun PlayerEpisodesSheet(
     onSelectEpisode: (Int) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val ranges = remember(episodes.size) { buildEpisodeRanges(episodes.size) }
+    var selectedRange by remember(episodes.size, currentIndex) {
+        mutableIntStateOf((currentIndex / EPISODE_RANGE_SIZE).coerceIn(0, (ranges.size - 1).coerceAtLeast(0)))
+    }
+    val visibleIndices = remember(episodes.size, ranges, selectedRange) {
+        if (ranges.isNotEmpty()) {
+            val safe = ranges[selectedRange.coerceIn(0, ranges.lastIndex)]
+            (safe.first - 1) until safe.last
+        } else {
+            episodes.indices
+        }
+    }
     AlphaSheet(onDismiss = onDismiss, blur = false) {
         SheetHeader("Episodes", onDismiss)
+        if (ranges.isNotEmpty()) {
+            EpisodeRangeSelector(
+                ranges = ranges,
+                selectedIndex = selectedRange.coerceIn(0, ranges.lastIndex),
+                onSelect = { selectedRange = it },
+            )
+        }
         Column(
             Modifier
                 .fillMaxWidth()
-                .heightIn(max = 360.dp)
+                .heightIn(max = 380.dp)
                 .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            episodes.forEachIndexed { idx, item ->
-                val active = idx == currentIndex
-                Column(Modifier.fillMaxWidth()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 58.dp)
-                            .clickable(role = Role.Button) { onSelectEpisode(idx) }
-                            .semantics { selected = active }
-                            .padding(vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(14.dp),
-                    ) {
-                        BasicText(
-                            text = (idx + 1).toString().padStart(2, '0'),
-                            modifier = Modifier.clearAndSetSemantics {}.width(30.dp),
-                            style = TextStyle(
-                                color = if (active) alphaAccent else Color(0xFFA0AFB4),
-                                fontSize = 18.sp,
-                                fontWeight = FontWeight.Medium,
-                                fontFeatureSettings = "tnum",
-                            ),
-                        )
-                        BasicText(
-                            text = item.title,
-                            modifier = Modifier.weight(1f),
-                            style = TextStyle(
-                                color = if (active) alphaAccent else PlayerInk,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            ),
-                        )
-                        if (active) {
-                            PlayerGlyph(PlayerGlyphKind.Check, alphaAccent, Modifier.size(20.dp))
-                        } else {
-                            AlphaGlyph(AlphaIcon.Play, alphaAccent, Modifier.size(18.dp))
-                        }
-                    }
-                    Box(Modifier.fillMaxWidth().height(1.dp).background(PlayerDivider))
-                }
+            for (idx in visibleIndices) {
+                val item = episodes.getOrNull(idx) ?: continue
+                EpisodeBrowserRow(
+                    item = BrowserEpisodeItem(
+                        key = item.key,
+                        number = idx + 1,
+                        title = item.title,
+                        isCurrent = idx == currentIndex,
+                        isFixture = item.isFixture,
+                    ),
+                    onClick = { onSelectEpisode(idx) },
+                )
             }
         }
     }

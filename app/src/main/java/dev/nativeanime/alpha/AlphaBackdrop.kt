@@ -31,19 +31,22 @@ internal fun Modifier.drawNavigationBackdrop(
     val mask = Path().apply {
         addRoundRect(RoundRect(Rect(Offset.Zero, size), CornerRadius(size.height / 2)))
     }
-    val margin = ceil(radiusPx * 2).toInt()
+    val margin = ceil(radiusPx * 2.5f).toInt().coerceAtLeast(1)
     val width = ceil(size.width).toInt() + margin * 2
     val height = ceil(size.height).toInt() + margin * 2
     onDrawBehind {
         if (source.size == IntSize.Zero || size.isEmpty()) return@onDrawBehind
-        val offset = navigationOrigin() - sourceOrigin()
+        val delta = navigationOrigin() - sourceOrigin()
+        if (!delta.x.isFinite() || !delta.y.isFinite()) return@onDrawBehind
         filtered.record(size = IntSize(width, height)) {
-            translate(margin - offset.x, margin - offset.y) {
+            translate(margin - delta.x, margin - delta.y) {
                 drawLayer(source)
             }
         }
         clipPath(mask) {
-            translate(-margin.toFloat(), -margin.toFloat()) { drawLayer(filtered) }
+            translate(-margin.toFloat(), -margin.toFloat()) {
+                drawLayer(filtered)
+            }
         }
     }
 }

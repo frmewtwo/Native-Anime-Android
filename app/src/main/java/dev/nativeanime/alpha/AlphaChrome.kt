@@ -95,21 +95,40 @@ internal fun AlphaNavigation(
     frosted: Boolean = false,
 ) {
     val tallLabels = LocalDensity.current.fontScale > 1.3f
+    val glassFill = if (frosted) {
+        androidx.compose.ui.graphics.Brush.verticalGradient(
+            0f to Color(0x9E1E2B30),
+            1f to Color(0xB8141D20),
+        )
+    } else {
+        androidx.compose.ui.graphics.Brush.verticalGradient(
+            0f to Color(0xEB222E32),
+            1f to Color(0xF51A2428),
+        )
+    }
     BoxWithConstraints(
         modifier = modifier
-            .width(310.dp)
+            .width(316.dp)
             .heightIn(min = if (tallLabels) 88.dp else 58.dp)
             .then(backdrop)
-            .background(if (frosted) Color(0xC2192427) else Color(0xFF253236), navigationShape)
-            .border(1.dp, Color(0x26D1ECE7), navigationShape)
-            .padding(4.dp),
+            .background(glassFill, navigationShape)
+            .border(
+                width = 1.dp,
+                brush = androidx.compose.ui.graphics.Brush.verticalGradient(
+                    0f to Color(0x47E6F7F3),
+                    0.5f to Color(0x1FD1ECE7),
+                    1f to Color(0x12D1ECE7),
+                ),
+                shape = navigationShape,
+            )
+            .padding(5.dp),
         contentAlignment = Alignment.CenterStart,
     ) {
         val spacing = 3.dp
         val cell = (maxWidth - spacing * 2) / CatalogTab.entries.size
         val position = animateDpAsState(
             targetValue = (cell + spacing) * selected.ordinal,
-            animationSpec = tween(if (motion) 300 else 0, easing = CubicBezierEasing(.2f, 1.35f, .4f, 1f)),
+            animationSpec = if (motion) StillMotion.dpSpatial else tween(0),
             label = "Alpha navigation selection",
         )
         Box(
@@ -117,7 +136,7 @@ internal fun AlphaNavigation(
                 .offset { IntOffset(position.value.roundToPx(), 0) }
                 .width(cell)
                 .height(if (tallLabels) 76.dp else 48.dp)
-                .background(alphaAccent, navigationShape),
+                .background(StillColors.accent, navigationShape),
         )
         Row(
             Modifier.fillMaxWidth().selectableGroup(),
@@ -125,17 +144,17 @@ internal fun AlphaNavigation(
         ) {
             CatalogTab.entries.forEach { tab ->
                 val active = selected == tab
-                val tint = if (active) Color(0xFF173A35) else Color(0xFFC0CCCE)
+                val tint = if (active) StillColors.onAccent else Color(0xFFD0DCE0)
                 Row(
                     Modifier
                         .weight(1f)
                         .heightIn(min = if (tallLabels) 64.dp else 48.dp)
                         .selectable(selected = active, role = Role.Tab, onClick = { select(tab) })
                         .padding(horizontal = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    if (!tallLabels) AlphaGlyph(tab.icon, tint, Modifier.size(20.dp), if (active) 2.5f else 1.9f)
+                    if (!tallLabels) AlphaGlyph(tab.icon, tint, Modifier.size(19.dp), if (active) 2.4f else 1.9f)
                     BasicText(tab.label, style = TextStyle(
                         color = tint,
                         fontSize = 13.sp,

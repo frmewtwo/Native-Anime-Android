@@ -7,10 +7,12 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -121,9 +123,16 @@ internal fun AlphaSettings(
     }
     val groups = listOf("Watching" to SettingsPage.entries.take(4), "App" to SettingsPage.entries.drop(4))
 
-    Box(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), contentAlignment = Alignment.TopCenter) {
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .statusBarsPadding()
+            .displayCutoutPadding(),
+        contentAlignment = Alignment.TopCenter,
+    ) {
     Column(
-        Modifier.widthIn(max = 680.dp).fillMaxWidth().padding(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 16.dp + LocalCatalogBottomPadding.current),
+        Modifier.widthIn(max = 680.dp).fillMaxWidth().padding(start = 20.dp, end = 20.dp, top = 14.dp, bottom = 16.dp + LocalCatalogBottomPadding.current),
         verticalArrangement = Arrangement.spacedBy(18.dp),
     ) {
         SettingsText("Settings", size = 34, weight = FontWeight.SemiBold)
@@ -176,7 +185,10 @@ internal fun AlphaSettings(
             }
         }
         if (onPlaybackTest != null && query.isBlank()) {
-            SettingsButton("Play synthetic test episodes", onPlaybackTest)
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                SettingsText("QA & diagnostics", size = 13, weight = FontWeight.SemiBold, color = alphaAccent)
+                SettingsButton("Play synthetic test episodes", onPlaybackTest)
+            }
         }
     }
     }
@@ -193,9 +205,14 @@ internal fun AlphaSettings(
             SettingsText(selection.title, size = 24, weight = FontWeight.SemiBold)
             when (selection) {
                 SettingsPage.Playback -> {
-                    SettingsText("Playback engine", weight = FontWeight.SemiBold)
-                    SettingsText("Media3 ExoPlayer · Auto quality", color = alphaMuted)
-                    SettingsText("Compatibility fallback (libmpv) loads lazily when packaged.", size = 12, color = alphaMuted)
+                    StillStatusCard(
+                        title = "Media3 ExoPlayer · Auto quality",
+                        subtitle = if (MpvEngineBridge.isAvailable) {
+                            "Compatibility engine (libmpv) is packaged and available on decoder failure."
+                        } else {
+                            "Compatibility engine (libmpv) is not packaged in this build; Media3 handles all playback."
+                        },
+                    )
                     SettingsSwitch("Autoplay next episode", autoNext) {
                         autoNext = it
                         preferences.edit().putBoolean("auto_next", it).apply()
@@ -231,10 +248,12 @@ internal fun AlphaSettings(
                     }
                 }
                 SettingsPage.Sources -> {
-                    SettingsText("AniKoto", weight = FontWeight.SemiBold)
-                    SettingsText("Native playback unavailable", color = alphaMuted)
+                    StillStatusCard(
+                        title = "AniKoto · Native playback unavailable",
+                        subtitle = "Direct native stream access requires an operator-approved contract and authorized test episode (PLAN.md §6).",
+                    )
                     SettingsText("Artwork", weight = FontWeight.SemiBold)
-                    SettingsText("AniList artwork is included. TMDB can enhance verified matches.", color = alphaMuted)
+                    SettingsText("AniList artwork is included by default. TMDB can enhance verified matches when configured.", color = alphaMuted)
                     SettingsSwitch("TMDB enhancement", enhancement, enabled = configured && !saving, change = setEnhancement)
                     SettingsText(connection.message, color = alphaMuted)
                     if (configured && enhancement && connection != ArtworkConnection.Checking && connection != ArtworkConnection.Connected) {
@@ -332,26 +351,16 @@ private fun languageLabel(code: String): String = when (code) {
 
 @Composable
 private fun Choices(entries: List<String>, selected: String, onSelect: (String) -> Unit) {
-    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        entries.forEach {
-            val color = if (it == selected) alphaAccent else alphaPanel
-            Box(Modifier.clip(RoundedCornerShape(13.dp)).background(color)
-                .clickable(role = Role.Button) { onSelect(it) }.padding(horizontal = 12.dp, vertical = 11.dp)) {
-                SettingsText(it, size = 12, color = if (it == selected) alphaOnAccent else alphaInk)
-            }
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        entries.forEach { entry ->
+            StillChip(label = entry, selected = entry == selected, onClick = { onSelect(entry) })
         }
     }
 }
 
 @Composable
 private fun SettingsSwitch(label: String, checked: Boolean, enabled: Boolean = true, change: (Boolean) -> Unit) {
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.weight(1f)) { SettingsText(label) }
-        Switch(
-            checked = checked, onCheckedChange = change, enabled = enabled,
-            colors = SwitchDefaults.colors(checkedTrackColor = alphaAccent, checkedThumbColor = alphaOnAccent),
-        )
-    }
+    StillSwitchRow(label = label, checked = checked, enabled = enabled, onCheckedChange = change)
 }
 
 @Composable

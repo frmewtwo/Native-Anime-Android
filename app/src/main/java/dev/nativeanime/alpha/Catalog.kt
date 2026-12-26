@@ -4,14 +4,20 @@ import android.text.Html
 import android.content.Context
 import android.os.Build
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -19,8 +25,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -63,7 +69,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -211,6 +217,7 @@ internal fun CatalogApp(onPlaybackTest: (() -> Unit)? = null) {
     BackHandler(animeId != null || tabHistory.size > 1, onBack = back)
     val keyboardVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
 
+    StillTheme(motionEnabled = motion) {
     CatalogFrameRate {
         CatalogBody(
             keyboardVisible = keyboardVisible,
@@ -316,6 +323,7 @@ internal fun CatalogApp(onPlaybackTest: (() -> Unit)? = null) {
             }
         }
     }
+    }
 }
 
 @OptIn(ExperimentalComposeUiApi::class)
@@ -333,11 +341,12 @@ private fun CatalogBody(
     val frosted = navigationVisible && blur && Build.VERSION.SDK_INT >= 31 && Build.HARDWARE != "ranchu"
     val source = rememberGraphicsLayer()
     val filtered = rememberGraphicsLayer()
-    val radius = with(LocalDensity.current) { 22.dp.toPx() }
-    val filter = remember(radius) { BlurEffect(radius, radius, TileMode.Clamp) }
-    val tint = remember { ColorFilter.colorMatrix(ColorMatrix().apply { setToSaturation(1.28f) }) }
+    val radius = with(LocalDensity.current) { 24.dp.toPx() }
+    val filter = remember(radius) { BlurEffect(radius, radius, TileMode.Mirror) }
+    val tint = remember { ColorFilter.colorMatrix(ColorMatrix().apply { setToSaturation(1.35f) }) }
     var sourcePoint by remember { mutableStateOf(Offset.Zero) }
     var navPoint by remember { mutableStateOf(Offset.Zero) }
+    val navInsetBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     LaunchedEffect(filtered, filter, tint, frosted) {
         if (frosted) {
             filtered.renderEffect = filter
@@ -347,16 +356,21 @@ private fun CatalogBody(
             filtered.colorFilter = null
         }
     }
-    Box(Modifier.fillMaxSize().background(background).safeDrawingPadding().imePadding()
-        .semantics { testTagsAsResourceId = true }) {
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(background)
+            .imePadding()
+            .semantics { testTagsAsResourceId = true },
+    ) {
         Box(
             Modifier.fillMaxSize().then(
-                if (frosted) Modifier.onGloballyPositioned { sourcePoint = it.positionInRoot() }
+                if (frosted) Modifier.onGloballyPositioned { sourcePoint = it.positionInWindow() }
                     .captureCatalogBackdrop(source) else Modifier,
             ),
         ) {
             CompositionLocalProvider(
-                LocalCatalogBottomPadding provides if (navigationVisible) 105.dp else 0.dp,
+                LocalCatalogBottomPadding provides (if (navigationVisible) 98.dp + navInsetBottom else navInsetBottom),
                 content = content,
             )
         }
@@ -366,9 +380,13 @@ private fun CatalogBody(
                 select = select,
                 motion = motion,
                 frosted = frosted,
-                backdrop = if (frosted) Modifier.onGloballyPositioned { navPoint = it.positionInRoot() }
+                backdrop = if (frosted) Modifier.onGloballyPositioned { navPoint = it.positionInWindow() }
                     .drawNavigationBackdrop(source, filtered, { sourcePoint }, { navPoint }, radius) else Modifier,
-                modifier = Modifier.align(Alignment.BottomCenter).padding(horizontal = 18.dp, vertical = 12.dp),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .displayCutoutPadding()
+                    .padding(horizontal = 18.dp, vertical = 12.dp),
             )
         }
     }
@@ -471,12 +489,19 @@ private fun HomeScreen(
     watch: (UInt) -> Unit,
     open: (UInt) -> Unit,
 ) {
+    val context = LocalContext.current
     val state = rememberLazyListState()
+    var continueItems by remember { mutableStateOf<List<EpisodeProgress>>(emptyList()) }
+    LaunchedEffect(context) {
+        continueItems = withContext(Dispatchers.IO) {
+            StillDatabase.get(context).continueWatching(12)
+        }
+    }
     HintDuringScroll(state)
     LazyColumn(
         state = state,
-        contentPadding = PaddingValues(bottom = LocalCatalogBottomPadding.current),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        contentPadding = PaddingValues(bottom = LocalCatalogBottomPadding.current + 12.dp),
+        verticalArrangement = Arrangement.spacedBy(20.dp),
     ) {
         item("hero", contentType = "hero") {
             val featured = home?.trending?.media?.firstOrNull() ?: home?.seasonal?.media?.firstOrNull()
@@ -498,11 +523,79 @@ private fun HomeScreen(
                 onDetails = featured?.let { { open(it.id) } },
             )
         }
+        if (continueItems.isNotEmpty()) {
+            item("continue-watching", contentType = "continue-shelf") {
+                ContinueWatchingShelf(continueItems) { entry ->
+                    entry.animeId?.let { open(it.toUInt()) }
+                }
+            }
+        }
         if (home == null) {
             item("loading", contentType = "status") { Loading(error, retry) }
         } else {
             item("trending", contentType = "shelf") { Shelf("Trending anime", home.trending.media, posters, open) }
             item("seasonal", contentType = "shelf") { Shelf("This season", home.seasonal.media, posters, open) }
+        }
+    }
+}
+
+@Composable
+private fun ContinueWatchingShelf(
+    items: List<EpisodeProgress>,
+    onClick: (EpisodeProgress) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        StillSectionHeader("Continue watching", Modifier.padding(horizontal = 20.dp))
+        LazyRow(
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            contentPadding = PaddingValues(horizontal = 20.dp),
+        ) {
+            items(items, key = { it.episodeKey }, contentType = { "continue" }) { entry ->
+                val progress = if (entry.durationMs > 0L) {
+                    (entry.positionMs.toFloat() / entry.durationMs.toFloat()).coerceIn(0f, 1f)
+                } else 0f
+                val sub = if (entry.durationMs > 0L) {
+                    val left = formatPlayerTime((entry.durationMs - entry.positionMs).coerceAtLeast(0L))
+                    "$left left"
+                } else {
+                    "Resume from ${formatPlayerTime(entry.positionMs)}"
+                }
+                Column(
+                    Modifier
+                        .width(210.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(StillColors.surfaceHigh)
+                        .border(1.dp, StillColors.border, RoundedCornerShape(14.dp))
+                        .clickable(enabled = entry.animeId != null, role = Role.Button) { onClick(entry) }
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Label(entry.title.ifBlank { entry.episodeKey }, size = 14, weight = FontWeight.SemiBold, maxLines = 1)
+                            Label(sub, size = 12, muted = true, maxLines = 1)
+                        }
+                        Box(
+                            Modifier.size(32.dp).clip(RoundedCornerShape(percent = 50)).background(StillColors.surfaceHighest),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            AlphaGlyph(AlphaIcon.Play, StillColors.accent, Modifier.size(15.dp))
+                        }
+                    }
+                    if (progress > 0f) {
+                        Box(
+                            Modifier.fillMaxWidth().height(3.dp).clip(RoundedCornerShape(2.dp)).background(Color(0x33D5EFE9)),
+                        ) {
+                            Box(
+                                Modifier.fillMaxWidth(progress).height(3.dp).clip(RoundedCornerShape(2.dp)).background(StillColors.accent),
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -599,26 +692,67 @@ private fun SearchScreen(
         search.loading = false
     }
 
+    val context = LocalContext.current
+    val historyPrefs = remember(context.applicationContext) {
+        context.applicationContext.getSharedPreferences("search_history", Context.MODE_PRIVATE)
+    }
+    var recentSearches by remember {
+        mutableStateOf(
+            historyPrefs.getString("queries", null)
+                ?.split('\u001F')
+                ?.filter(String::isNotBlank)
+                .orEmpty(),
+        )
+    }
+    fun rememberQuery(term: String) {
+        val clean = term.trim()
+        if (clean.length < 2) return
+        val next = (listOf(clean) + recentSearches.filterNot { it.equals(clean, ignoreCase = true) }).take(8)
+        recentSearches = next
+        historyPrefs.edit().putString("queries", next.joinToString("\u001F")).apply()
+    }
     val list = rememberLazyListState()
     HintDuringScroll(list)
     val thumbPx = with(LocalDensity.current) { 60.dp.roundToPx() }
-    Column {
-        Label("Search", Modifier.padding(horizontal = 20.dp, vertical = 16.dp), size = 32, weight = FontWeight.SemiBold)
+    Column(Modifier.fillMaxSize().statusBarsPadding().displayCutoutPadding()) {
+        Label("Search", Modifier.padding(horizontal = 20.dp, vertical = 14.dp), size = 32, weight = FontWeight.SemiBold)
         SearchField(query, onQuery)
         val exploring = query.isBlank()
+        if (exploring && recentSearches.isNotEmpty()) {
+            Row(
+                Modifier.fillMaxWidth().padding(start = 20.dp, end = 12.dp, top = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Label("Recent searches", size = 13, muted = true, weight = FontWeight.Medium)
+                Action("Clear") {
+                    recentSearches = emptyList()
+                    historyPrefs.edit().remove("queries").apply()
+                }
+            }
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                items(recentSearches, key = { it }) { item ->
+                    StillChip(label = item, selected = false, onClick = { onQuery(item) })
+                }
+            }
+        }
         val entries = if (exploring) remember(exploration) { exploration.distinctBy { it.id } } else search.rows
-        LazyColumn(state = list, contentPadding = PaddingValues(bottom = LocalCatalogBottomPadding.current)) {
+        LazyColumn(state = list, contentPadding = PaddingValues(bottom = LocalCatalogBottomPadding.current + 12.dp)) {
             item("heading") {
-                Label(
+                StillSectionHeader(
                     if (exploring) "Explore anime" else "Search results",
-                    Modifier.padding(horizontal = 20.dp, vertical = 10.dp),
-                    size = 20,
-                    weight = FontWeight.SemiBold,
+                    Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
                 )
             }
             items(entries, key = { it.id.toLong() }, contentType = { "result" }) { entry ->
                 Row(
-                    Modifier.fillMaxWidth().clickable(role = Role.Button) { open(entry.id) }
+                    Modifier.fillMaxWidth().clickable(role = Role.Button) {
+                        if (!exploring) rememberQuery(query)
+                        open(entry.id)
+                    }
                         .padding(horizontal = 20.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(14.dp),
@@ -637,10 +771,25 @@ private fun SearchScreen(
             }
             item("search-status", contentType = "status") {
                 when {
-                    search.loading -> Label("Searching…", Modifier.padding(20.dp), muted = true)
-                    search.failed -> Action("Search failed. Retry") { search.retry++ }
-                    search.hasMore -> Action("More results") { search.page++ }
-                    query.isNotBlank() && search.rows.isEmpty() -> Label("No matches", Modifier.padding(20.dp), muted = true)
+                    search.loading -> StillLoadingView("Searching…")
+                    search.failed -> Box(Modifier.padding(20.dp)) {
+                        StillStatusCard(
+                            title = "Search failed",
+                            subtitle = "Check your connection and try again.",
+                            actionLabel = "Retry",
+                            onAction = { search.retry++ },
+                            isError = true,
+                        )
+                    }
+                    search.hasMore -> Box(Modifier.padding(horizontal = 20.dp, vertical = 10.dp)) {
+                        StillChip(label = "Load more results", selected = false, onClick = { search.page++ })
+                    }
+                    query.isNotBlank() && search.rows.isEmpty() -> Box(Modifier.padding(20.dp)) {
+                        StillStatusCard(
+                            title = "No matches found",
+                            subtitle = "Try a shorter title or romaji spelling.",
+                        )
+                    }
                 }
             }
         }
@@ -712,8 +861,10 @@ private fun DetailsScreen(
 
     val anime = details
     if (anime == null) {
-        Column {
-            AlphaAction(AlphaIcon.Back, "Back", back)
+        Column(Modifier.fillMaxSize().statusBarsPadding().displayCutoutPadding()) {
+            Box(Modifier.padding(start = 16.dp, top = 8.dp)) {
+                AlphaAction(AlphaIcon.Back, "Back", back)
+            }
             Loading(error) { retry++ }
         }
         return
@@ -726,9 +877,20 @@ private fun DetailsScreen(
     HintDuringScroll(list)
     val scope = rememberCoroutineScope()
     val episodeCount = anime.episodes?.toInt()?.coerceAtLeast(0) ?: 0
+    val ranges = remember(episodeCount) { buildEpisodeRanges(episodeCount) }
+    var selectedRange by rememberSaveable(id.toLong()) { mutableIntStateOf(0) }
     var descending by rememberSaveable(id.toLong()) { mutableStateOf(false) }
     var watchEpisode by rememberSaveable(id.toLong()) {
         mutableStateOf<Int?>(if (startWatching && episodeCount > 0) 1 else null)
+    }
+    val visibleNumbers = remember(episodeCount, ranges, selectedRange, descending) {
+        val base = if (ranges.isNotEmpty()) {
+            val safe = selectedRange.coerceIn(0, ranges.lastIndex)
+            ranges[safe].toList()
+        } else {
+            (1..episodeCount).toList()
+        }
+        if (descending) base.asReversed() else base
     }
     val hasSynopsisSection = !synopsis.isNullOrBlank() || anime.genres.isNotEmpty()
     val episodeAnchor = 1 + (if (hasSynopsisSection) 1 else 0) +
@@ -736,7 +898,7 @@ private fun DetailsScreen(
 
     LazyColumn(
         state = list,
-        contentPadding = PaddingValues(bottom = 24.dp),
+        contentPadding = PaddingValues(bottom = 28.dp + WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item("hero", contentType = "hero") {
@@ -756,17 +918,48 @@ private fun DetailsScreen(
             item("airing", contentType = "metadata") {
                 val date = Instant.ofEpochSecond(next.airingAt).atZone(ZoneId.systemDefault())
                     .format(DateTimeFormatter.ofPattern("MMM d, HH:mm"))
-                Label("Episode ${next.episode} airs $date", Modifier.padding(horizontal = 20.dp), muted = true)
+                Box(
+                    Modifier
+                        .padding(horizontal = 20.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(StillColors.surfaceHigh)
+                        .border(1.dp, StillColors.border, RoundedCornerShape(12.dp))
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                ) {
+                    Label("Episode ${next.episode} airs $date", size = 13, muted = true)
+                }
             }
         }
         if (hasSynopsisSection) {
             item("synopsis", contentType = "synopsis") {
-                Column(Modifier.padding(horizontal = 20.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    if (anime.genres.isNotEmpty()) Label(anime.genres.joinToString(" · "), muted = true)
+                Column(
+                    Modifier
+                        .padding(horizontal = 20.dp)
+                        .animateContentSize(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (anime.genres.isNotEmpty()) {
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            items(anime.genres.take(5), key = { it }) { genre ->
+                                Box(
+                                    Modifier
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(StillColors.surfaceHigh)
+                                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                                ) {
+                                    Label(genre, size = 12, muted = true)
+                                }
+                            }
+                        }
+                    }
                     if (!synopsis.isNullOrBlank()) {
-                        Label(synopsis, maxLines = if (expanded) Int.MAX_VALUE else 4)
+                        Label(synopsis, maxLines = if (expanded) Int.MAX_VALUE else 4, size = 14.5.toInt())
                         if (synopsis.length > 180 || expanded) {
-                            Action(if (expanded) "Show less" else "Read more") { expanded = !expanded }
+                            StillChip(
+                                label = if (expanded) "Show less" else "Read more",
+                                selected = false,
+                                onClick = { expanded = !expanded },
+                            )
                         }
                     }
                 }
@@ -774,19 +967,27 @@ private fun DetailsScreen(
         }
         if (anime.related.isNotEmpty()) {
             item("seasons", contentType = "seasons") {
-                Column(Modifier.padding(horizontal = 20.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Label("Seasons and related titles", size = 20, weight = FontWeight.SemiBold)
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    StillSectionHeader("Seasons and related titles", Modifier.padding(horizontal = 20.dp))
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 20.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
                         items(anime.related, key = { it.id.toLong() }, contentType = { "season" }) { related ->
                             Row(
-                                Modifier.width(172.dp).height(76.dp)
-                                    .clip(RoundedCornerShape(12.dp)).background(panel)
-                                    .clickable(role = Role.Button) { open(related.id) }.padding(8.dp),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                Modifier
+                                    .width(190.dp)
+                                    .height(78.dp)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(StillColors.surfaceHigh)
+                                    .border(1.dp, StillColors.border, RoundedCornerShape(14.dp))
+                                    .clickable(role = Role.Button) { open(related.id) }
+                                    .padding(8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Poster(related.coverImage?.forWidth(120), Modifier.size(40.dp, 60.dp))
-                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Poster(related.coverImage?.forWidth(120), Modifier.size(42.dp, 62.dp))
+                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                                     Label(related.title.display(), maxLines = 2, size = 13, weight = FontWeight.SemiBold)
                                     val meta = listOfNotNull(
                                         related.format?.takeIf(String::isNotBlank)?.replace('_', ' '),
@@ -802,23 +1003,33 @@ private fun DetailsScreen(
         }
         if (episodeCount > 0) {
             item("episode-heading", contentType = "episode-heading") {
-                Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Label("Episodes", Modifier.weight(1f), size = 20, weight = FontWeight.SemiBold)
-                    Action(if (descending) "Newest first" else "Oldest first") { descending = !descending }
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    StillSectionHeader(
+                        title = "Episodes",
+                        trailing = if (descending) "Newest first" else "Oldest first",
+                        onTrailingClick = { descending = !descending },
+                        modifier = Modifier.padding(horizontal = 20.dp),
+                    )
+                    if (ranges.isNotEmpty()) {
+                        EpisodeRangeSelector(
+                            ranges = ranges,
+                            selectedIndex = selectedRange.coerceIn(0, ranges.lastIndex),
+                            onSelect = { selectedRange = it },
+                        )
+                    }
                 }
             }
-            items(episodeCount, key = { if (descending) episodeCount - it else it + 1 }, contentType = { "episode" }) { index ->
-                val number = if (descending) episodeCount - index else index + 1
-                Row(
-                    Modifier.fillMaxWidth().clickable(role = Role.Button) { watchEpisode = number }
-                        .heightIn(min = 70.dp).padding(horizontal = 20.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(13.dp),
-                ) {
-                    Label(number.toString().padStart(2, '0'), Modifier.width(32.dp), muted = true)
-                    episodeImages[number.toUInt()]?.let { Poster(it, Modifier.size(96.dp, 54.dp)) }
-                    Label("Episode $number", Modifier.weight(1f), weight = FontWeight.SemiBold)
-                    AlphaGlyph(AlphaIcon.Play, alphaAccent, Modifier.size(23.dp))
+            items(visibleNumbers, key = { it }, contentType = { "episode" }) { number ->
+                Box(Modifier.padding(horizontal = 20.dp)) {
+                    EpisodeBrowserRow(
+                        item = BrowserEpisodeItem(
+                            key = "al-${anime.id}-ep-$number",
+                            number = number,
+                            title = "Episode $number",
+                            thumbnailUrl = episodeImages[number.toUInt()],
+                        ),
+                        onClick = { watchEpisode = number },
+                    )
                 }
             }
         }
@@ -828,8 +1039,12 @@ private fun DetailsScreen(
         AlphaSheet(onDismiss = { watchEpisode = null }, blur = blur) {
             Label("Episode $selected", size = 24, weight = FontWeight.SemiBold)
             Label(anime.title.display(), muted = true)
-            Label("AniKoto", weight = FontWeight.SemiBold)
-            Label("Native playback is currently unavailable for this source.", muted = true)
+            StillStatusCard(
+                title = "AniKoto · Native playback unavailable",
+                subtitle = "Direct native stream access requires an operator-approved contract and authorized test episode (see PLAN.md §6).",
+                actionLabel = "Close",
+                onAction = { watchEpisode = null },
+            )
         }
     }
 }
@@ -853,8 +1068,8 @@ private fun AlphaHero(
     onDetails: (() -> Unit)? = null,
 ) {
     val screen = LocalConfiguration.current
-    val heroHeight = (screen.screenHeightDp * .60f).dp
-    val artHeight = (heroHeight * .66f).coerceAtMost(340.dp)
+    val heroHeight = (screen.screenHeightDp * .52f).dp.coerceIn(260.dp, 460.dp)
+    val artHeight = (heroHeight * .82f).coerceAtLeast(220.dp)
     var bannerFailed by remember(banner) { mutableStateOf(false) }
     val safeBanner = banner?.takeIf { !bannerFailed && it.startsWith("https://") }
     val showArt = safeBanner != null || cover != null || backdrop != null
@@ -865,26 +1080,37 @@ private fun AlphaHero(
                 base = safeBanner ?: cover,
                 enhancement = backdrop,
                 modifier = Modifier.fillMaxWidth().height(artHeight),
-                baseScale = if (safeBanner == null) ContentScale.Fit else ContentScale.Crop,
+                baseScale = ContentScale.Crop,
+                baseAlignment = Alignment.TopCenter,
                 onBaseError = { if (safeBanner != null) bannerFailed = true },
             )
-            Box(Modifier.fillMaxWidth().height(artHeight).background(
-                Brush.verticalGradient(0f to Color(0x9410181B), .3f to Color.Transparent, .62f to Color.Transparent, 1f to background),
-            ))
+            Box(
+                Modifier.fillMaxWidth().height(artHeight).background(
+                    Brush.verticalGradient(
+                        0f to Color(0xA60E1518),
+                        0.26f to Color(0x220E1518),
+                        0.54f to Color(0x4012181B),
+                        0.82f to Color(0xCC12181B),
+                        1f to background,
+                    ),
+                ),
+            )
         }
         Column(
             Modifier.fillMaxWidth()
-                .padding(start = 20.dp, end = 20.dp, top = 5.dp)
+                .statusBarsPadding()
+                .displayCutoutPadding()
+                .padding(start = 20.dp, end = 20.dp, top = 8.dp)
                 .align(Alignment.TopStart),
         ) {
             if (brand) {
                 Row(
-                    Modifier.heightIn(min = 56.dp),
+                    Modifier.heightIn(min = 48.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(7.dp),
                 ) {
-                    AlphaGlyph(AlphaIcon.Brand, alphaAccent, Modifier.size(25.dp))
-                    Label("still.", size = 25, weight = FontWeight.SemiBold)
+                    AlphaGlyph(AlphaIcon.Brand, alphaAccent, Modifier.size(24.dp))
+                    Label("still.", size = 24, weight = FontWeight.SemiBold)
                 }
             } else if (back != null) {
                 AlphaAction(AlphaIcon.Back, "Back", back)
@@ -894,17 +1120,17 @@ private fun AlphaHero(
             Column(
                 Modifier.fillMaxWidth()
                     .align(Alignment.BottomStart)
-                    .padding(start = 20.dp, end = 20.dp, top = if (showArt) 68.dp else 72.dp, bottom = 12.dp),
+                    .padding(start = 20.dp, end = 20.dp, top = if (showArt) 96.dp else 96.dp, bottom = 6.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Box(Modifier.fillMaxWidth().heightIn(min = if (logo == null) 0.dp else 72.dp)) {
+                Box(Modifier.fillMaxWidth().heightIn(min = if (logo == null) 0.dp else 64.dp)) {
                     if (!logoLoaded) {
-                        Label(title, size = 34, maxLines = 3, weight = FontWeight.SemiBold)
+                        Label(title, size = 32, maxLines = 2, weight = FontWeight.SemiBold)
                     }
                     if (logo != null) AsyncImage(
                         model = logo,
                         contentDescription = if (logoLoaded) title else null,
-                        modifier = Modifier.fillMaxWidth(.8f).height(72.dp).graphicsLayer {
+                        modifier = Modifier.fillMaxWidth(.78f).height(64.dp).graphicsLayer {
                             alpha = if (logoLoaded) 1f else 0f
                         },
                         contentScale = ContentScale.Fit,
@@ -913,18 +1139,18 @@ private fun AlphaHero(
                         onError = { logoLoaded = false },
                     )
                 }
-                if (metadata.isNotEmpty()) Label(metadata, muted = true)
-                Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                if (metadata.isNotEmpty()) Label(metadata, size = 13.5.toInt(), muted = true)
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     val hasPair = listOfNotNull(onWatch, onEpisodes, onDetails).size >= 2
-                    if (onWatch != null) HeroButton("Watch", AlphaIcon.Play, primary = true, solo = !hasPair, action = onWatch)
-                    if (onEpisodes != null) HeroButton("Episodes", AlphaIcon.List, primary = false, solo = !hasPair, action = onEpisodes)
-                    if (onDetails != null) HeroButton(
+                    if (onWatch != null) StillSplitButton("Watch", AlphaIcon.Play, primary = true, solo = !hasPair, onClick = onWatch)
+                    if (onEpisodes != null) StillSplitButton("Episodes", AlphaIcon.List, primary = false, solo = !hasPair, onClick = onEpisodes)
+                    if (onDetails != null) StillSplitButton(
                         text = "Details",
                         glyph = AlphaIcon.Right,
                         primary = onWatch == null,
                         solo = !hasPair,
                         trailingIcon = true,
-                        action = onDetails,
+                        onClick = onDetails,
                     )
                 }
             }
@@ -933,42 +1159,9 @@ private fun AlphaHero(
 }
 
 @Composable
-private fun HeroButton(
-    text: String,
-    glyph: AlphaIcon,
-    primary: Boolean,
-    solo: Boolean = false,
-    trailingIcon: Boolean = false,
-    action: () -> Unit,
-) {
-    val tint = if (primary) alphaOnAccent else foreground
-    val shape = when {
-        solo -> RoundedCornerShape(20.dp)
-        primary -> RoundedCornerShape(20.dp, 7.dp, 7.dp, 20.dp)
-        else -> RoundedCornerShape(7.dp, 20.dp, 20.dp, 7.dp)
-    }
-    Box(Modifier.heightIn(min = 48.dp).clickable(role = Role.Button, onClick = action), contentAlignment = Alignment.Center) {
-        Row(
-            Modifier.background(if (primary) alphaAccent else Color(0xFF29383A), shape)
-                .heightIn(min = 40.dp).padding(horizontal = 13.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            if (!trailingIcon) AlphaGlyph(glyph, tint, Modifier.size(17.dp))
-            BasicText(text, style = TextStyle(color = tint, fontSize = 13.sp, fontWeight = FontWeight.SemiBold))
-            if (trailingIcon) AlphaGlyph(glyph, tint, Modifier.size(15.dp))
-        }
-    }
-}
-
-@Composable
 private fun AlphaAction(glyph: AlphaIcon, description: String, onClick: () -> Unit) {
-    Box(
-        Modifier.size(48.dp).clip(RoundedCornerShape(20.dp)).background(Color(0xEB17272D))
-            .clickable(role = Role.Button, onClick = onClick).semantics { contentDescription = description },
-        contentAlignment = Alignment.Center,
-    ) {
-        AlphaGlyph(glyph, foreground, Modifier.size(21.dp))
+    StillIconButton(description = description, onClick = onClick) {
+        AlphaGlyph(glyph, foreground, Modifier.size(20.dp))
     }
 }
 
@@ -982,7 +1175,7 @@ private fun CoverImage.forWidth(pixels: Int): String? = when {
 
 @Composable
 private fun Poster(url: String?, modifier: Modifier, enhancement: String? = null) {
-    LayeredArtwork(url, enhancement, modifier.clip(RoundedCornerShape(10.dp)).background(panel))
+    LayeredArtwork(url, enhancement, modifier.clip(RoundedCornerShape(StillSpacing.posterRadius)).background(panel))
 }
 
 @Composable
@@ -991,6 +1184,7 @@ private fun LayeredArtwork(
     enhancement: String?,
     modifier: Modifier,
     baseScale: ContentScale = ContentScale.Crop,
+    baseAlignment: Alignment = Alignment.Center,
     onBaseError: () -> Unit = {},
 ) {
     var baseLoaded by remember(base) { mutableStateOf(false) }
@@ -1001,6 +1195,7 @@ private fun LayeredArtwork(
             contentDescription = null,
             modifier = Modifier.matchParentSize(),
             contentScale = baseScale,
+            alignment = baseAlignment,
             onSuccess = { baseLoaded = true },
             onError = {
                 baseLoaded = false
@@ -1014,6 +1209,7 @@ private fun LayeredArtwork(
                 alpha = if (enhancedLoaded) 1f else 0f
             },
             contentScale = ContentScale.Crop,
+            alignment = baseAlignment,
             onSuccess = { enhancedLoaded = true },
             onError = { enhancedLoaded = false },
         )
@@ -1032,8 +1228,19 @@ private fun Action(text: String, action: () -> Unit) {
 
 @Composable
 private fun Loading(error: Boolean, retry: () -> Unit) {
-    if (error) Action("Could not load AniList. Retry", retry)
-    else Label("Loading…", Modifier.padding(16.dp), muted = true)
+    if (error) {
+        Box(Modifier.padding(20.dp)) {
+            StillStatusCard(
+                title = "Could not load AniList",
+                subtitle = "Check your connection and try again.",
+                actionLabel = "Retry",
+                onAction = retry,
+                isError = true,
+            )
+        }
+    } else {
+        StillLoadingView("Loading catalog…")
+    }
 }
 
 @Composable

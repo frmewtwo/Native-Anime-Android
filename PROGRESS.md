@@ -205,3 +205,39 @@ Switched routine development/builds to the cloud-local Linux VM (`4` cores, `15 
 - Phase 5 native `libmpv` binary build/licensing review (`libmpv_still.so`) remains open.
 - Physical POCO X6 Pro runtime, frame-pacing, decoder, gesture, and memory checks remain pending owner testing.
 
+## Final Alpha Milestone (`agy/cloud-handover`) — 2026-12-26
+
+Evolved Alpha 09 into a unified, Material 3 Expressive alpha candidate verified locally on the cloud VM (keeping `main` untouched).
+
+### Completed in This Milestone
+
+- **Design System (`StillDesignSystem.kt`):** Added `StillTheme` wrapping official Material 3 `1.5.0` `MaterialExpressiveTheme` + `MotionScheme.expressive()` (automatically falling back to `MotionScheme.standard()` when reduced motion or system animation scale = 0), centralized semantic color/spacing/spring tokens, `stillSpringPress`, `StillSplitButton` (morphing connected corner radius on press), `StillIconButton`, `StillChip`, `StillSwitchRow`, `StillSectionHeader`, `StillStatusCard`, and official M3 Expressive `LoadingIndicator` (`StillLoadingView`).
+- **Transparent Edge-to-Edge (`MainActivity.kt`, `Catalog.kt`, `AlphaSettings.kt`):** Configured `enableEdgeToEdge` with transparent dark `SystemBarStyle`s and API-29-guarded `isNavigationBarContrastEnforced = false`. Removed root `safeDrawingPadding()` so hero artwork and backgrounds extend behind the transparent status bar and display cutouts; applied `statusBarsPadding()`, `navigationBarsPadding()`, and `displayCutoutPadding()` strictly to foreground interactive chrome.
+- **Frosted-Glass Navigation (`AlphaBackdrop.kt`, `AlphaChrome.kt`, `Catalog.kt`):** Switched blur capture coordinates to `positionInWindow()`, expanded capture margin with `TileMode.Mirror` (`24.dp`, `1.35×` saturation boost), reduced the overly opaque `0xC2` tint to a translucent vertical glass gradient with top specular border, and migrated the pill indicator to an expressive spring (`StillMotion.dpSpatial`).
+- **Home, Search & Details (`Catalog.kt`, `EpisodeBrowser.kt`):**
+  - Tightened Home hero height and artwork focal crop (`Alignment.TopCenter`) with multi-stop readability scrim to eliminate excessive gap between artwork and title.
+  - Wired real **Continue Watching** shelf from `StillDatabase.continueWatching(12)` (hidden cleanly when empty).
+  - Added persisted **recent searches** chips in Search (`SharedPreferences("search_history")`, up to 8, clearable) and expressive loading/empty/error cards.
+  - Created reusable `EpisodeBrowser.kt` (`EpisodeRangeSelector` for >24 episodes + `EpisodeBrowserRow` supporting real episode artwork, progress bars, watched/current state, and compact fallback rows without inventing metadata). Used across both Details and the in-player episode picker.
+  - Added smooth `animateContentSize` on Details synopsis expansion.
+- **Player UI Redesign (`PlayerControls.kt`):** Added shape-morphing central Play/Pause button (circle ↔ rounded squircle via `animateDpAsState` + spring press), official M3 Expressive `LoadingIndicator` while buffering after first frame, and unified `PlayerEpisodesSheet` reusing `EpisodeRangeSelector` and `EpisodeBrowserRow`. Kept 4 Hz position/buffer updates isolated inside `PlayerTimeline`.
+- **Settings Consistency (`AlphaSettings.kt`):** Applied edge-to-edge top insets, delegated chips/switches to `StillChip`/`StillSwitchRow`, grouped synthetic playback testing clearly under `QA & diagnostics` (smoke/QA builds only), and displayed honest `AniKoto` and `libmpv` status cards.
+
+### Verification Results (Cloud-Local)
+
+- **Rust:** `cargo fmt --all --check && cargo test --locked` — **PASS (`10/10`)**
+- **Build & Minification:** `:app:assembleSmoke` (R8 + resource shrinking, ARM64-v8a) — **PASS**
+- **Android Lint:** `:app:lintSmoke` — **PASS (`0` errors)**
+- **Signature & 16 KiB Alignment:** `scripts/verify-apk.sh` — **PASS** (`libandroidx.graphics.path.so`, `libjnidispatch.so`, `libnative_anime_core.so`)
+- **Final QA APK:** `still-final-alpha-arm64-qa.apk` (`10 MiB`, debug smoke signature)
+- **SHA-256:** `0c615a5439a607414a6a9a254ceb7bfd36dd875d9befe7a48b5b8cfc25e79eeb`
+
+### Honest External Blockers (not claimed as complete)
+
+- **Live AniKoto playback:** Still externally blocked pending an operator-approved direct Android media contract and authorized test episode (`PLAN.md` §6). Details/Settings display an honest unavailable state; synthetic fixtures remain clearly labeled under `QA & diagnostics`.
+- **Native `libmpv` binary:** `MpvEngineBridge` and `MpvFallbackPolicy` provide the lazy probe and single-fallback contract, but the compiled LGPL `libmpv_still.so` binary and licensing review are not yet packaged. Media3 ExoPlayer remains the active playback engine.
+- **Physical-device & emulator visual checks:** No `/dev/kvm` exists in this cloud VM. Prior emulator runs `51947098839`, `51950688742`, and `51952931966` all passed protocol-1 native smoke but disconnected `emulator-5554` 77–94 s after `CatalogApp` launched (likely API 36 `google_apis_ps16k` SwiftShader/emulator issue outside `frosted` blur). Physical verification on the POCO X6 Pro (edge-to-edge, backdrop blur, 120 Hz spring feel, playback controls, memory, and 16 KiB runtime) is ready for owner testing.
+- **Private release signing:** Requires owner-supplied `STILL_KEYSTORE`, `STILL_KEYSTORE_PASSWORD`, `STILL_KEY_ALIAS`, `STILL_KEY_PASSWORD`.
+- **Optional TMDB artwork:** Works strictly when an authorized token is configured; AniList remains the default metadata and artwork provider with no key required.
+
+
