@@ -10,7 +10,7 @@ use tokio::sync::Semaphore;
 const BODY_LIMIT: usize = 2 * 1024 * 1024;
 static CLIENT: OnceLock<Result<Client, reqwest::Error>> = OnceLock::new();
 static ANILIST: Budget = Budget::new(24);
-static TMDB: Budget = Budget::new(10);
+static TMDB: Budget = Budget::new(30);
 
 #[derive(Debug, uniffi::Error)]
 pub enum CatalogError {

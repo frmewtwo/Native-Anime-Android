@@ -1,5 +1,5 @@
 <resources>
-    <string name="app_name">Native Anime</string>
+    <string name="app_name">still.</string>
     <string name="checking_core">Checking native bindings…</string>
     <string name="core_ready">Native bindings ready · Protocol %1$d</string>
     <string name="core_failed">Native binding check failed</string>

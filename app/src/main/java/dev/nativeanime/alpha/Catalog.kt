@@ -48,6 +48,9 @@ import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -61,12 +64,13 @@ import uniffi.native_anime_core.Titles
 import uniffi.native_anime_core.loadAnime
 import uniffi.native_anime_core.loadArtwork
 import uniffi.native_anime_core.loadDiscovery
+import uniffi.native_anime_core.loadPoster
 import uniffi.native_anime_core.searchAnime
 
-private val background = Color(0xFF141416)
-private val panel = Color(0xFF252528)
-private val foreground = Color(0xFFF2F1F4)
-private val secondary = Color(0xFFC9C7D0)
+private val background = Color(0xFF151719)
+private val panel = Color(0xFF22272A)
+private val foreground = Color(0xFFEDF1F1)
+private val secondary = Color(0xFFAEB8BB)
 
 @Composable
 internal fun CatalogApp() {
@@ -80,7 +84,7 @@ internal fun CatalogApp() {
     var query by rememberSaveable { mutableStateOf("") }
     var credentialError by remember { mutableStateOf(false) }
     var savingCredential by remember { mutableStateOf(false) }
-    val posters = remember { mutableStateMapOf<UInt, String>() }
+    val posters = remember(token) { VisiblePosters(token, scope) }
     var home by remember { mutableStateOf<Discovery?>(null) }
     var homeError by remember { mutableStateOf(false) }
     var homeRetry by remember { mutableIntStateOf(0) }
@@ -102,20 +106,6 @@ internal fun CatalogApp() {
             loadDiscovery(season, today.year.toUShort())
         }
         homeError = home == null
-    }
-
-    LaunchedEffect(home, token) {
-        val discovery = home ?: return@LaunchedEffect
-        if (token.isBlank()) return@LaunchedEffect
-        val firstVisible = listOfNotNull(
-            discovery.trending.media.firstOrNull(),
-            discovery.seasonal.media.firstOrNull(),
-        ).distinctBy { it.id }
-        for (summary in firstVisible) {
-            if (summary.id in posters) continue
-            val details = catalogCall { loadAnime(summary.id) } ?: continue
-            catalogCall { loadArtwork(details, token) }?.poster?.let { posters[summary.id] = it }
-        }
     }
 
     val back: () -> Unit = {
@@ -141,7 +131,7 @@ internal fun CatalogApp() {
                     settings -> "Settings"
                     animeId != null -> "Anime details"
                     searching -> "Search"
-                    else -> "Native Anime"
+                    else -> "still."
                 },
                 Modifier.weight(1f).padding(horizontal = 6.dp),
                 size = 22,
@@ -164,7 +154,6 @@ internal fun CatalogApp() {
                         try {
                             withContext(Dispatchers.IO) { credential.save(value) }
                             token = value
-                            posters.clear()
                         } catch (error: CancellationException) {
                             throw error
                         } catch (_: Exception) {
@@ -180,8 +169,7 @@ internal fun CatalogApp() {
                 token = token,
                 open = { animeId = it.toLong() },
                 rememberPoster = { id, url ->
-                    if (posters.size >= 64) posters.keys.firstOrNull()?.let(posters::remove)
-                    posters[id] = url
+                    posters.cache(id, url)
                 },
             )
             searching -> SearchScreen(query, { query = it }, posters) { animeId = it.toLong() }
@@ -190,12 +178,58 @@ internal fun CatalogApp() {
     }
 }
 
+private class VisiblePosters(private val token: String, private val scope: CoroutineScope) {
+    private class Pending(val request: Deferred<Result<String?>>, var readers: Int = 0)
+
+    private val values = mutableStateMapOf<UInt, String?>()
+    private val pending = mutableMapOf<UInt, Pending>()
+
+    fun cache(id: UInt, url: String?) {
+        if (values.size >= 256 && id !in values) {
+            values.keys.firstOrNull()?.let(values::remove)
+        }
+        values[id] = url
+    }
+
+    @Composable
+    fun visible(anime: AnimeSummary): String? {
+        val present = values.containsKey(anime.id)
+        val url = values[anime.id]
+        LaunchedEffect(this, anime.id, present) {
+            if (token.isBlank() || present) return@LaunchedEffect
+            delay(120)
+            val job = pending.getOrPut(anime.id) {
+                Pending(scope.async {
+                    try {
+                        Result.success(withContext(Dispatchers.IO) { loadPoster(anime, token) })
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (error: Exception) {
+                        Result.failure(error)
+                    }
+                })
+            }
+            job.readers++
+            try {
+                job.request.await().onSuccess { cache(anime.id, it) }
+            } finally {
+                job.readers--
+                if (job.readers == 0) {
+                    pending.remove(anime.id)
+                    job.request.cancel()
+                }
+            }
+        }
+        return url
+    }
+}
+
 @Composable
 private fun HomeScreen(
     home: Discovery?,
     error: Boolean,
     retry: () -> Unit,
-    posters: Map<UInt, String>,
+    posters: VisiblePosters,
     open: (UInt) -> Unit,
 ) {
     if (home == null) {
@@ -212,7 +246,7 @@ private fun HomeScreen(
 private fun Shelf(
     name: String,
     entries: List<AnimeSummary>,
-    posters: Map<UInt, String>,
+    posters: VisiblePosters,
     open: (UInt) -> Unit,
 ) {
     Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -225,7 +259,7 @@ private fun Shelf(
                         .clickable(role = Role.Button) { open(anime.id) },
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Poster(posters[anime.id], Modifier.fillMaxWidth().height(172.dp))
+                    Poster(posters.visible(anime), Modifier.fillMaxWidth().height(172.dp))
                     Label(anime.title.display(), maxLines = 2)
                 }
             }
@@ -237,7 +271,7 @@ private fun Shelf(
 private fun SearchScreen(
     query: String,
     onQuery: (String) -> Unit,
-    posters: Map<UInt, String>,
+    posters: VisiblePosters,
     open: (UInt) -> Unit,
 ) {
     var rows by remember(query) { mutableStateOf<List<AnimeSummary>>(emptyList()) }
@@ -272,7 +306,7 @@ private fun SearchScreen(
                         .padding(horizontal = 16.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    posters[entry.id]?.let { Poster(it, Modifier.size(44.dp, 62.dp)) }
+                    Poster(posters.visible(entry), Modifier.size(44.dp, 62.dp))
                     Label(entry.title.display(), Modifier.padding(horizontal = 8.dp, vertical = 12.dp))
                 }
             }

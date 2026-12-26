@@ -19,6 +19,8 @@ fragment AnimeSummary on Media {
   id
   title { english romaji native }
   seasonYear
+  format
+  startDate { year month day }
   averageScore
   episodes
 }
@@ -57,6 +59,8 @@ pub struct AnimeSummary {
     pub id: u32,
     pub title: Titles,
     pub season_year: Option<u16>,
+    pub format: Option<String>,
+    pub start_date: Option<ReleaseDate>,
     pub average_score: Option<u8>,
     pub episodes: Option<u32>,
 }
@@ -99,6 +103,7 @@ query Search($search: String!, $page: Int!) {
     pageInfo { hasNextPage }
     media(type: ANIME, isAdult: false, search: $search, sort: [SEARCH_MATCH]) {
       id title { english romaji native } seasonYear averageScore episodes
+      format startDate { year month day }
     }
   }
 }
@@ -134,7 +139,7 @@ pub struct PageInfo {
     pub has_next_page: bool,
 }
 
-#[derive(Clone, Deserialize, uniffi::Record)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, uniffi::Record)]
 pub struct ReleaseDate {
     pub year: Option<u16>,
     pub month: Option<u8>,
