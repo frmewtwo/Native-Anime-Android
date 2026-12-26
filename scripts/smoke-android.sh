@@ -74,13 +74,23 @@ wait_for_text 'text="Video ready"'
 wait_for_text 'text="Caption received"'
 capture player
 
-wait_for_text 'text="Audio"'
+ensure_controls() {
+    expected=$1
+    if ! adb shell uiautomator dump "$window" >/dev/null || ! adb shell cat "$window" | grep -Fq "$expected"; then
+        size=$(adb shell wm size | sed -n 's/.*: \([0-9]*\)x\([0-9]*\).*/\1 \2/p' | head -n 1)
+        set -- $size
+        adb shell input tap $(($1 / 2)) $(($2 / 2))
+    fi
+    wait_for_text "$expected"
+}
+
+ensure_controls 'text="Audio"'
 tap_text Audio
 wait_for_text 'content-desc="Close"'
 tap_text Close
-wait_for_text 'text="Ahead 10s"'
+ensure_controls 'text="Ahead 10s"'
 tap_text 'Ahead 10s'
-wait_for_text 'text="Next"'
+ensure_controls 'text="Next"'
 adb shell cat "$window" | grep -Eq 'content-desc="Playback position 0:(1[0-9]|2[0-4])"'
 tap_text Next
 wait_for_text 'text="Synthetic episode 2"'

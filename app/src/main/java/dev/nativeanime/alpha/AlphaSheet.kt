@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
@@ -73,15 +74,18 @@ internal fun AlphaSheet(
             }
         }
 
-        Column(
-            Modifier.fillMaxWidth().navigationBarsPadding().padding(start = 20.dp, end = 20.dp, bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Box(
-                Modifier.align(Alignment.CenterHorizontally).padding(top = 10.dp, bottom = 4.dp)
-                    .width(40.dp).height(4.dp).background(Color(0xFF576367), RoundedCornerShape(2.dp)),
-            )
-            content()
+        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.BottomCenter) {
+            Column(
+                Modifier.widthIn(max = 560.dp).fillMaxWidth().navigationBarsPadding()
+                    .padding(start = 20.dp, end = 20.dp, bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Box(
+                    Modifier.align(Alignment.CenterHorizontally).padding(top = 10.dp, bottom = 4.dp)
+                        .width(40.dp).height(4.dp).background(Color(0xFF576367), RoundedCornerShape(2.dp)),
+                )
+                content()
+            }
         }
     }
 }

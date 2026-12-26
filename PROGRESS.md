@@ -79,3 +79,91 @@ The native catalog now has Alpha 09 floating navigation, Home and Details hero l
 Nine Rust tests and seven host JVM cache and cancellation checks passed. Rust formatting and Clippy passed. AniKoto remains gated by the operator-approved native contract and authorized test episode in PLAN.md. The MPV bridge, validated fallback and production signing remain open.
 
 The minified ARM64 QA APK at source commit `05034fd` is in `artifacts/still-05034fd/`. Android lint passed with 15 warnings and no errors. The APK signature and 16 KiB ZIP and ELF alignment verified for all three native libraries. The built APK contains the final poster-expiry fix and the existing synthetic playback fixtures. This local QA build used the Android SDK and Termux ARM64 tools, including Rust 1.100.1 for the native library. Its QA signing certificate differs from the Phase 3 CI APK. Device launch and playback verification are pending. Private release signing reads the owner-provided `STILL_KEYSTORE`, `STILL_KEYSTORE_PASSWORD`, `STILL_KEY_ALIAS` and `STILL_KEY_PASSWORD` environment variables.
+
+## Cloud Handover (`agy/cloud-handover`) — 2026-12-26
+
+Paused local development to migrate to the Antigravity Cloud Android environment (Codex quota exhausted). This branch (`agy/cloud-handover`) starts from `main` at `7a8a048` (which is 21 commits ahead of `origin/main` and matches `origin/qa/alpha09-artwork-7a8a048`) and adds the in-progress UI, playback, and performance refinements plus rendered Alpha 09 reference screenshots. Do **not** merge into `main` until verification passes.
+
+### Design & Provider Invariants (preserve verbatim)
+
+- **Design, logo & branding:** Preserve exact Alpha 09 dark palette (`#12181B` background, `#20292D` panel, `#C4E7DE` accent), `still.` wordmark, launcher icon (`app/src/main/res/drawable/still_icon.xml`), floating rounded bottom navigation, and pill split-corner hero actions.
+- **Design references in repo:**
+  - `design/reference/alpha-09.html` (authoritative Alpha 09 HTML prototype)
+  - `design/reference/alpha09-screens/{home,detail,player,search,settings}.png` (rendered reference screenshots copied from local `artifacts/alpha09-reference/`)
+- **Artwork provider:** AniList is the **default** metadata and artwork provider (covers/banners render directly without any API key). TMDB is **optional** behind a user-supplied, Keystore-protected API token and verified identity matching (`native/src/artwork.rs`, `native/src/reviewed_artwork.json`).
+
+### Completed & Included on This Branch
+
+1. **Prior committed work (`c76bbd2..7a8a048`, 21 commits ahead of `origin/main`):**
+   - Bounded persistent disk/in-memory caching for AniList discovery/Details (15 min disk, 1 min in-memory search) and TMDB identities/artwork, single-flight coalescing, offline cache fallback, and credential-scoped TMDB cache isolation (`native/src/cache.rs`, `native/src/anilist.rs`, `native/src/artwork.rs`, `native/src/network.rs`).
+   - AniList artwork exposed and rendered by default; optional TMDB token validation & credential UI (`AlphaSettings.kt`, `ArtworkCredential.kt`).
+   - Alpha 09 floating navigation, Home & Details hero layouts, Search, compact episodes, source sheet, Android 16 scroll frame-rate hint (`CatalogFrameRate.kt`), and bounded frosted blur.
+   - Shared `PlayerTransport` interface decoupled from Media3 (`PlayerTransport.kt`), Alpha 09 player overlay/sheets (`PlayerControls.kt`), isolated 4 Hz timeline state, speed/fit/language controls, retry ceiling, and safe surface detach before `ExoPlayer.release()`.
+   - Private release signing support via `STILL_KEYSTORE`, `STILL_KEYSTORE_PASSWORD`, `STILL_KEY_ALIAS`, `STILL_KEY_PASSWORD` (`app/build.gradle.kts`).
+   - Emulator smoke script updated to capture live Home/Details/Search/Settings/Player screenshots and verify default AniList artwork (`scripts/smoke-android.sh`, `.github/workflows/phase-0.yml`).
+
+2. **New changes committed in this handover (compiled & R8-minified locally; lint/runtime verification pending):**
+   - `StillApplication.kt` + `AndroidManifest.xml`: Configured Coil 3 `SingletonImageLoader.Factory` with `PLAN.md` §9 budgets (24 MiB memory / 96 MiB disk standard; 12 MiB / 48 MiB low-RAM) and `onTrimMemory` cleanup at `TRIM_MEMORY_BACKGROUND`.
+   - `AlphaBackdrop.kt`: Switched navigation blur mask to `drawWithCache` to avoid per-frame `Path` allocations during scrolling.
+   - `AlphaSheet.kt`: Constrained bottom sheets to `widthIn(max = 560.dp)` centered horizontally for landscape/wide screens.
+   - `AlphaSettings.kt`: Added `Side gestures` toggle (`side_gestures`, default `true`) in `Controls` and displayed live Coil artwork disk cache usage on `Storage` (refreshed after clearing).
+   - `Catalog.kt`: Moved `GraphicsLayer` `renderEffect`/`colorFilter` setup into `LaunchedEffect`; computed Search thumbnail pixel width once outside `LazyColumn`; added `24.dp` bottom padding on Details `LazyColumn`; added `format · year` metadata line on `RelatedAnime` cards; replaced `height(heroHeight)` + `Spacer(weight(1f))` inside `LazyColumn` with `heightIn(min = heroHeight)` + `Alignment.TopStart`/`BottomStart` so short landscape screens do not clip hero content.
+   - `PlayerTransport.kt`, `Playback.kt`, `PlayerControls.kt`:
+     - Added `bufferedPositionMs: MutableLongState` updated in listener events and the 4 Hz loop; rendered buffered progress track inside isolated `PlayerTimeline`.
+     - Persisted `fitMode` changes from `PlayerOptionsSheet` into `playback_settings` (`"fit"`).
+     - Re-applied `subtitleView` fractional text size in `AndroidView.update`, set drop-shadow caption style, and lifted bottom padding when controls are visible.
+     - Added 3 s auto-hide for player controls during uninterrupted playback (suspended when paused, buffering, error, before first frame, locked, sheet open, scrubbing, or TalkBack touch exploration).
+     - Added double-tap left/right (±10 s seek) and side-region vertical drags for window brightness (left, restored on exit) and media volume (right, min ±1 step), respecting `side_gestures`, `locked`, touch slop, axis lock, and 24 dp back-gesture edge exclusions.
+   - `scripts/smoke-android.sh`: Added `ensure_controls` helper so emulator taps reveal controls cleanly if the 3 s auto-hide fires between `uiautomator dump` calls.
+
+### Build, Test & CI Status at Handover
+
+- **Local build (canceled on handover):** `:app:compileSmokeKotlin` passed with **0 errors** (6 deprecation/nullability warnings listed below), and `:app:minifySmokeWithR8` and `:app:lintVitalAnalyzeSmoke` completed. The Gradle run was stopped during `:app:generateSmokeLintReportModel` when pausing development, so the APK assembly, `:app:lintSmoke`, and `scripts/verify-apk.sh` for the **new handover edits** have **not** finished yet.
+- **GitHub Actions run `51947098839` (on `qa/alpha09-artwork-7a8a048`, before handover edits):**
+  - URL: https://github.com/frmewtwo/Native-Anime-Android/actions/runs/51947098839
+  - Status at handover: `in_progress` — SDK/NDK, Cargo NDK, x86_64 bindings, and `Assemble minified emulator APK` succeeded; `android-emulator-runner` was running. No failures reported so far.
+  - Note: `Minified ARM64 APK` job was skipped on that branch push event (it runs on `main` pushes, PRs, or `workflow_dispatch` with `run_arm64: true`).
+- **Last verified local ARM64 APK:** `artifacts/still-05034fd/still-05034fd-arm64-qa.apk` (built from `05034fd`, excluded from git via `.git/info/exclude`). Passed lint (0 errors, 15 warnings), signature, and 16 KiB ZIP/ELF alignment.
+- **Prior verified Rust/JVM checks (before Kotlin-only handover edits):** 9 Rust tests, `cargo fmt --check`, `cargo clippy -- -D warnings`, and 7 host JVM cache/cancellation checks passed on the `native/` revision `1d021b6` (unchanged by this handover).
+
+### Known Warnings & Potential Bugs to Check
+
+1. **Compiler warnings from `:app:compileSmokeKotlin`:**
+   - `Playback.kt:598`: unnecessary safe call on non-null `WindowInsetsControllerCompat`.
+   - `AlphaSettings.kt:369,371` and `Catalog.kt:651`: deprecated `BasicTextField(value=...)` / `PasswordVisualTransformation` / `VisualTransformation` (Compose Foundation 1.13.1).
+   - `PlayerControls.kt:870`: deprecated `Slider(value=...)` overload (Material 3 1.5.0).
+2. **Unverified runtime behavior of handover edits:**
+   - `AlphaHero` layout with `Alignment.BottomStart` + `heightIn(min = heroHeight)` inside `LazyColumn` needs visual verification in both portrait and landscape (especially checking artwork/title spacing when `heroHeight` is short).
+   - Double-tap + vertical drag `pointerInput` coexistence with player buttons and system back-gesture edges needs physical/emulator verification; note `detectTapGestures(onDoubleTap = ...)` adds ~300 ms tap-toggle latency by design.
+   - `PlayerTimeline` buffered bar sits inside `Box` behind `Slider` with `padding(horizontal = 8.dp)` — verify thumb/track visual alignment on device.
+   - `onTrimMemory` clearing memory cache at `TRIM_MEMORY_BACKGROUND`: confirm quick app switching does not cause distracting poster reloads.
+   - Auto-hide 3 s timer + `ensure_controls` in `scripts/smoke-android.sh` has not been run on the emulator yet.
+
+### Blockers
+
+- **Live AniKoto playback remains gated** (see `PLAN.md` §6): requires an operator-approved direct Android media contract and authorized test episode. Do not bypass, proxy, scrape embeds, or swap in unauthorized providers.
+- **Production release signing:** owner-supplied keystore environment variables (`STILL_KEYSTORE`, `STILL_KEYSTORE_PASSWORD`, `STILL_KEY_ALIAS`, `STILL_KEY_PASSWORD`) are required for a release-signed APK.
+- **Physical device verification:** POCO X6 Pro runtime check of the latest APK (first-frame, hardware decoder type, seeking, audio/subtitle switching, gestures, frame pacing, RAM/PSS, and 16 KiB execution).
+- **Optional TMDB live verification:** requires an authorized TMDB API token and reviewed hero assets in `native/src/reviewed_artwork.json`.
+- **Phase 5 libmpv fallback:** not started; native build recipe, licensing review, and fallback validation remain open.
+
+### Exact Next Steps for Cloud Agent
+
+1. Check completion of GitHub Actions run `51947098839` (`gh run view 51947098839`) and download/inspect `emulator-alpha09-screens` against `design/reference/alpha09-screens/`.
+2. Checkout `agy/cloud-handover` and trigger CI (or open a draft PR / run `workflow_dispatch` on `agy/cloud-handover` with `run_arm64: true` and `run_emulator: true`) to verify:
+   - Rust checks (`cargo fmt --all --check`, `cargo clippy --locked --all-targets --all-features -- -D warnings`, `cargo test --locked`)
+   - `:app:assembleSmoke :app:lintSmoke` + `scripts/verify-apk.sh` (signing + 16 KiB ZIP/ELF alignment)
+   - `scripts/smoke-android.sh` (including new `ensure_controls` helper and captured screenshots)
+3. Inspect the new emulator screenshots side-by-side with `design/reference/alpha09-screens/` and fix any visual spacing issues (especially `AlphaHero`, `PlayerTimeline` buffered track, and landscape `AlphaSheet`).
+4. Clean up the minor `WindowInsetsControllerCompat` warning in `Playback.kt` (and optionally migrate deprecated `BasicTextField` / `Slider` only if low-risk).
+5. Remaining planned work after verification:
+   - Room persistence for Continue Watching / episode progress (currently `SharedPreferences`) and durable validated artwork mappings (`PLAN.md` §4).
+   - Macrobenchmark / Baseline Profile generation (`:benchmark` module) and performance measurements against `PLAN.md` §9 budgets on POCO X6 Pro.
+   - Live AniKoto integration once the operator contract gate is unblocked.
+   - Phase 5 libmpv bridge & compatibility fallback (only after ExoPlayer slice and native/licensing review pass).
+   - Keep `main` unmerged until reviewed and approved by the owner.
+
+### Exclusions Confirmed
+
+- `.gemini/` (local agent config), `/artifacts/` (local APKs & scratch dumps), `native/target/`, `.gradle/`, `.kotlin/`, `**/build/`, `local.properties`, and all `*.jks`/`*.keystore` files are **not** committed on this branch.
+- Secret scan on staged/unstaged handover diffs returned no matches.

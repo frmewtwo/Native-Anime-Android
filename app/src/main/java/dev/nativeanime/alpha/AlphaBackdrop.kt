@@ -1,7 +1,7 @@
 package dev.nativeanime.alpha
 
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -27,17 +27,23 @@ internal fun Modifier.drawNavigationBackdrop(
     sourceOrigin: () -> Offset,
     navigationOrigin: () -> Offset,
     radiusPx: Float,
-): Modifier = drawBehind {
-    if (source.size == IntSize.Zero || size.isEmpty()) return@drawBehind
-    val offset = navigationOrigin() - sourceOrigin()
-    val margin = ceil(radiusPx * 2).toInt()
-    filtered.record(size = IntSize(ceil(size.width).toInt() + margin * 2, ceil(size.height).toInt() + margin * 2)) {
-        translate(margin - offset.x, margin - offset.y) {
-            drawLayer(source)
-        }
+): Modifier = drawWithCache {
+    val mask = Path().apply {
+        addRoundRect(RoundRect(Rect(Offset.Zero, size), CornerRadius(size.height / 2)))
     }
-    val mask = Path().apply { addRoundRect(RoundRect(Rect(Offset.Zero, size), CornerRadius(size.height / 2))) }
-    clipPath(mask) {
-        translate(-margin.toFloat(), -margin.toFloat()) { drawLayer(filtered) }
+    val margin = ceil(radiusPx * 2).toInt()
+    val width = ceil(size.width).toInt() + margin * 2
+    val height = ceil(size.height).toInt() + margin * 2
+    onDrawBehind {
+        if (source.size == IntSize.Zero || size.isEmpty()) return@onDrawBehind
+        val offset = navigationOrigin() - sourceOrigin()
+        filtered.record(size = IntSize(width, height)) {
+            translate(margin - offset.x, margin - offset.y) {
+                drawLayer(source)
+            }
+        }
+        clipPath(mask) {
+            translate(-margin.toFloat(), -margin.toFloat()) { drawLayer(filtered) }
+        }
     }
 }

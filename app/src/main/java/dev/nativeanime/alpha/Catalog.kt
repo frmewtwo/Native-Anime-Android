@@ -338,9 +338,14 @@ private fun CatalogBody(
     val tint = remember { ColorFilter.colorMatrix(ColorMatrix().apply { setToSaturation(1.28f) }) }
     var sourcePoint by remember { mutableStateOf(Offset.Zero) }
     var navPoint by remember { mutableStateOf(Offset.Zero) }
-    if (frosted) {
-        filtered.renderEffect = filter
-        filtered.colorFilter = tint
+    LaunchedEffect(filtered, filter, tint, frosted) {
+        if (frosted) {
+            filtered.renderEffect = filter
+            filtered.colorFilter = tint
+        } else {
+            filtered.renderEffect = null
+            filtered.colorFilter = null
+        }
     }
     Box(Modifier.fillMaxSize().background(background).safeDrawingPadding().imePadding()
         .semantics { testTagsAsResourceId = true }) {
@@ -592,6 +597,7 @@ private fun SearchScreen(
 
     val list = rememberLazyListState()
     HintDuringScroll(list)
+    val thumbPx = with(LocalDensity.current) { 60.dp.roundToPx() }
     Column {
         Label("Search", Modifier.padding(horizontal = 20.dp, vertical = 16.dp), size = 32, weight = FontWeight.SemiBold)
         SearchField(query, onQuery)
@@ -613,7 +619,7 @@ private fun SearchScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
-                    Poster(entry.coverImage?.forWidth(with(LocalDensity.current) { 60.dp.roundToPx() }), Modifier.size(60.dp, 85.dp), posters.visible(entry))
+                    Poster(entry.coverImage?.forWidth(thumbPx), Modifier.size(60.dp, 85.dp), posters.visible(entry))
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Label(entry.title.display(), weight = FontWeight.SemiBold)
                         entry.seasonYear?.let { Label(it.toString(), muted = true) }
@@ -720,7 +726,11 @@ private fun DetailsScreen(
     val episodeAnchor = 1 + (if (hasSynopsisSection) 1 else 0) +
         (if (anime.related.isNotEmpty()) 1 else 0) + (if (anime.nextAiringEpisode != null) 1 else 0)
 
-    LazyColumn(state = list, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    LazyColumn(
+        state = list,
+        contentPadding = PaddingValues(bottom = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
         item("hero", contentType = "hero") {
             AlphaHero(
                 title = anime.title.display(),
@@ -768,7 +778,14 @@ private fun DetailsScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Poster(related.coverImage?.forWidth(120), Modifier.size(40.dp, 60.dp))
-                                Label(related.title.display(), Modifier.weight(1f), maxLines = 2, weight = FontWeight.SemiBold)
+                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Label(related.title.display(), maxLines = 2, size = 13, weight = FontWeight.SemiBold)
+                                    val meta = listOfNotNull(
+                                        related.format?.takeIf(String::isNotBlank)?.replace('_', ' '),
+                                        related.startDate.year?.toString(),
+                                    ).joinToString(" · ")
+                                    if (meta.isNotEmpty()) Label(meta, size = 11, muted = true, maxLines = 1)
+                                }
                             }
                         }
                     }
@@ -834,7 +851,7 @@ private fun AlphaHero(
     val safeBanner = banner?.takeIf { !bannerFailed && it.startsWith("https://") }
     val showArt = safeBanner != null || cover != null || backdrop != null
     var logoLoaded by remember(logo) { mutableStateOf(false) }
-    Box(Modifier.fillMaxWidth().then(if (showArt) Modifier.height(heroHeight) else Modifier)) {
+    Box(Modifier.fillMaxWidth().then(if (showArt) Modifier.heightIn(min = heroHeight) else Modifier)) {
         if (showArt) {
             LayeredArtwork(
                 base = safeBanner ?: cover,
@@ -848,8 +865,9 @@ private fun AlphaHero(
             ))
         }
         Column(
-            Modifier.fillMaxWidth().then(if (showArt) Modifier.height(heroHeight) else Modifier)
-                .padding(start = 20.dp, end = 20.dp, top = 5.dp, bottom = 12.dp),
+            Modifier.fillMaxWidth()
+                .padding(start = 20.dp, end = 20.dp, top = 5.dp)
+                .align(Alignment.TopStart),
         ) {
             if (brand) {
                 Row(
@@ -863,35 +881,35 @@ private fun AlphaHero(
             } else if (back != null) {
                 AlphaAction(AlphaIcon.Back, "Back", back)
             }
-            if (showArt) {
-                androidx.compose.foundation.layout.Spacer(Modifier.weight(1f))
-            } else if (title != null) {
-                androidx.compose.foundation.layout.Spacer(Modifier.height(20.dp))
-            }
-            if (title != null) {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Box(Modifier.fillMaxWidth().heightIn(min = if (logo == null) 0.dp else 72.dp)) {
-                        if (!logoLoaded) {
-                            Label(title, size = 34, maxLines = 3, weight = FontWeight.SemiBold)
-                        }
-                        if (logo != null) AsyncImage(
-                            model = logo,
-                            contentDescription = if (logoLoaded) title else null,
-                            modifier = Modifier.fillMaxWidth(.8f).height(72.dp).graphicsLayer {
-                                alpha = if (logoLoaded) 1f else 0f
-                            },
-                            contentScale = ContentScale.Fit,
-                            alignment = Alignment.BottomStart,
-                            onSuccess = { logoLoaded = true },
-                            onError = { logoLoaded = false },
-                        )
+        }
+        if (title != null) {
+            Column(
+                Modifier.fillMaxWidth()
+                    .align(Alignment.BottomStart)
+                    .padding(start = 20.dp, end = 20.dp, top = if (showArt) 68.dp else 72.dp, bottom = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Box(Modifier.fillMaxWidth().heightIn(min = if (logo == null) 0.dp else 72.dp)) {
+                    if (!logoLoaded) {
+                        Label(title, size = 34, maxLines = 3, weight = FontWeight.SemiBold)
                     }
-                    if (metadata.isNotEmpty()) Label(metadata, muted = true)
-                    Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                        if (onWatch != null) HeroButton("Watch", AlphaIcon.Play, true, onWatch)
-                        if (onEpisodes != null) HeroButton("Episodes", AlphaIcon.List, false, onEpisodes)
-                        if (onDetails != null) HeroButton("Details", AlphaIcon.Info, true, onDetails)
-                    }
+                    if (logo != null) AsyncImage(
+                        model = logo,
+                        contentDescription = if (logoLoaded) title else null,
+                        modifier = Modifier.fillMaxWidth(.8f).height(72.dp).graphicsLayer {
+                            alpha = if (logoLoaded) 1f else 0f
+                        },
+                        contentScale = ContentScale.Fit,
+                        alignment = Alignment.BottomStart,
+                        onSuccess = { logoLoaded = true },
+                        onError = { logoLoaded = false },
+                    )
+                }
+                if (metadata.isNotEmpty()) Label(metadata, muted = true)
+                Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                    if (onWatch != null) HeroButton("Watch", AlphaIcon.Play, true, onWatch)
+                    if (onEpisodes != null) HeroButton("Episodes", AlphaIcon.List, false, onEpisodes)
+                    if (onDetails != null) HeroButton("Details", AlphaIcon.Info, true, onDetails)
                 }
             }
         }

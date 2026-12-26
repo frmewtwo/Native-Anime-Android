@@ -3,7 +3,9 @@ package dev.nativeanime.alpha
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -51,6 +53,8 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.scale
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -63,6 +67,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.abs
 import kotlinx.coroutines.delay
 
 @Immutable
@@ -300,9 +305,14 @@ internal fun PlayerControlsOverlay(
     controlsVisible: Boolean,
     locked: Boolean,
     isFullscreen: Boolean,
+    sideGesturesEnabled: Boolean,
     feedbackMessage: String?,
     feedbackNonce: Int,
     onToggleControls: () -> Unit,
+    onUserInteraction: () -> Unit,
+    onScrubbingChanged: (Boolean) -> Unit,
+    onAdjustBrightness: (Float) -> Unit,
+    onAdjustVolume: (Float) -> Unit,
     onFeedback: (String) -> Unit,
     onBack: () -> Unit,
     onOpenTracks: (PlayerTrackKind) -> Unit,
@@ -328,14 +338,90 @@ internal fun PlayerControlsOverlay(
         visibleFeedback = null
     }
 
-    val canvasInteraction = remember { MutableInteractionSource() }
+    val edgeInsetPx = with(LocalDensity.current) { 24.dp.toPx() }
+    val touchSlopPx = with(LocalDensity.current) { 12.dp.toPx() }
     val chromeVisible = controlsVisible && !locked
 
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
-            .clickable(interactionSource = canvasInteraction, indication = null) {
-                if (locked) onFeedback("Player locked") else onToggleControls()
+            .pointerInput(locked, sideGesturesEnabled, snapshot.seekable) {
+                detectTapGestures(
+                    onTap = {
+                        if (locked) onFeedback("Player locked") else onToggleControls()
+                    },
+                    onDoubleTap = { offset ->
+                        if (locked) {
+                            onFeedback("Player locked")
+                            return@detectTapGestures
+                        }
+                        if (!sideGesturesEnabled || !snapshot.seekable) {
+                            onToggleControls()
+                            return@detectTapGestures
+                        }
+                        val width = size.width.toFloat()
+                        if (offset.x < edgeInsetPx || offset.x > width - edgeInsetPx) return@detectTapGestures
+                        when {
+                            offset.x < width * 0.4f -> {
+                                onUserInteraction()
+                                transport.seekBy(-10_000L)
+                                onFeedback("-10s · ${formatPlayerTime(transport.positionMs.longValue)}")
+                            }
+                            offset.x > width * 0.6f -> {
+                                onUserInteraction()
+                                transport.seekBy(10_000L)
+                                onFeedback("+10s · ${formatPlayerTime(transport.positionMs.longValue)}")
+                            }
+                            else -> transport.togglePlayPause()
+                        }
+                    },
+                )
+            }
+            .pointerInput(locked, sideGesturesEnabled) {
+                if (locked || !sideGesturesEnabled) return@pointerInput
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = true)
+                    val width = size.width.toFloat()
+                    val height = size.height.toFloat().coerceAtLeast(1f)
+                    val startX = down.position.x
+                    val onLeft = startX in edgeInsetPx..(width * 0.35f)
+                    val onRight = startX in (width * 0.65f)..(width - edgeInsetPx)
+                    if (!onLeft && !onRight) return@awaitEachGesture
+                    var totalDx = 0f
+                    var totalDy = 0f
+                    var active = false
+                    var lastY = down.position.y
+                    var accumulatedVolume = 0f
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                        if (!change.pressed) break
+                        val dy = lastY - change.position.y
+                        val dx = change.position.x - down.position.x
+                        totalDx = dx
+                        totalDy += dy
+                        lastY = change.position.y
+                        if (!active) {
+                            if (abs(totalDx) > touchSlopPx && abs(totalDx) >= abs(totalDy)) break
+                            if (abs(totalDy) > touchSlopPx && abs(totalDy) > abs(totalDx)) {
+                                active = true
+                            }
+                        }
+                        if (active) {
+                            change.consume()
+                            val delta = dy / (height * 0.65f)
+                            if (onLeft) {
+                                onAdjustBrightness(delta)
+                            } else {
+                                accumulatedVolume += delta
+                                if (abs(accumulatedVolume) >= 0.06f) {
+                                    onAdjustVolume(accumulatedVolume)
+                                    accumulatedVolume = 0f
+                                }
+                            }
+                        }
+                    }
+                }
             },
     ) {
         val compact = maxWidth < 560.dp
@@ -490,6 +576,7 @@ internal fun PlayerControlsOverlay(
                                     enabled = snapshot.seekable,
                                     onClick = {
                                         if (snapshot.seekable) {
+                                            onUserInteraction()
                                             transport.seekBy(-10_000L)
                                             onFeedback("-10s · ${formatPlayerTime(transport.positionMs.longValue)}")
                                         }
@@ -502,6 +589,7 @@ internal fun PlayerControlsOverlay(
                                         .clip(CircleShape)
                                         .background(PlayerPlayFill)
                                         .clickable(role = Role.Button) {
+                                            onUserInteraction()
                                             transport.togglePlayPause()
                                         }
                                         .semantics {
@@ -522,6 +610,7 @@ internal fun PlayerControlsOverlay(
                                     enabled = snapshot.seekable,
                                     onClick = {
                                         if (snapshot.seekable) {
+                                            onUserInteraction()
                                             transport.seekBy(10_000L)
                                             onFeedback("+10s · ${formatPlayerTime(transport.positionMs.longValue)}")
                                         }
@@ -588,9 +677,12 @@ internal fun PlayerControlsOverlay(
                     key(timelineKey) {
                         PlayerTimeline(
                             positionMs = transport.positionMs,
+                            bufferedPositionMs = transport.bufferedPositionMs,
                             durationMs = snapshot.durationMs,
                             seekable = snapshot.seekable,
+                            onScrubbingChanged = onScrubbingChanged,
                             onSeek = { target ->
+                                onUserInteraction()
                                 transport.seekTo(target)
                                 onFeedback("Seek to ${formatPlayerTime(target)}")
                             },
@@ -732,19 +824,22 @@ internal fun PlayerControlsOverlay(
 }
 
 /**
- * Isolated leaf composable for 4 Hz position updates so reading [positionMs]
- * never recomposes the rest of the player overlay or video surface.
+ * Isolated leaf composable for 4 Hz position & buffer updates so reading [positionMs]
+ * or [bufferedPositionMs] never recomposes the rest of the player overlay or video surface.
  */
 @Composable
 private fun PlayerTimeline(
     positionMs: MutableLongState,
+    bufferedPositionMs: MutableLongState,
     durationMs: Long,
     seekable: Boolean,
+    onScrubbingChanged: (Boolean) -> Unit,
     onSeek: (Long) -> Unit,
 ) {
     var scrubbing by remember { mutableStateOf<Float?>(null) }
     val range = maxOf(1L, durationMs).toFloat()
     val displayed = (scrubbing ?: positionMs.longValue.toFloat()).coerceIn(0f, range)
+    val bufferedFraction = (bufferedPositionMs.longValue.toFloat() / range).coerceIn(0f, 1f)
 
     Row(
         Modifier.fillMaxWidth(),
@@ -762,25 +857,40 @@ private fun PlayerTimeline(
                 fontFeatureSettings = "tnum",
             ),
         )
-        Slider(
-            value = displayed,
-            onValueChange = { scrubbing = it },
-            onValueChangeFinished = {
-                scrubbing?.let { onSeek(it.toLong()) }
-                scrubbing = null
-            },
-            valueRange = 0f..range,
-            enabled = seekable && durationMs > 0L,
-            modifier = Modifier.weight(1f),
-            colors = SliderDefaults.colors(
-                thumbColor = alphaAccent,
-                activeTrackColor = alphaAccent,
-                inactiveTrackColor = Color(0x55EDF1F1),
-                disabledThumbColor = Color(0x66AEB8BB),
-                disabledActiveTrackColor = Color(0x66AEB8BB),
-                disabledInactiveTrackColor = Color(0x33AEB8BB),
-            ),
-        )
+        Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+            if (durationMs > 0L && bufferedFraction > 0f) {
+                Canvas(Modifier.fillMaxWidth().height(4.dp).padding(horizontal = 8.dp)) {
+                    drawRoundRect(
+                        color = Color(0x66D1E6E2),
+                        size = Size(size.width * bufferedFraction, size.height),
+                        cornerRadius = CornerRadius(size.height / 2f, size.height / 2f),
+                    )
+                }
+            }
+            Slider(
+                value = displayed,
+                onValueChange = {
+                    if (scrubbing == null) onScrubbingChanged(true)
+                    scrubbing = it
+                },
+                onValueChangeFinished = {
+                    scrubbing?.let { onSeek(it.toLong()) }
+                    scrubbing = null
+                    onScrubbingChanged(false)
+                },
+                valueRange = 0f..range,
+                enabled = seekable && durationMs > 0L,
+                modifier = Modifier.fillMaxWidth(),
+                colors = SliderDefaults.colors(
+                    thumbColor = alphaAccent,
+                    activeTrackColor = alphaAccent,
+                    inactiveTrackColor = Color(0x44EDF1F1),
+                    disabledThumbColor = Color(0x66AEB8BB),
+                    disabledActiveTrackColor = Color(0x66AEB8BB),
+                    disabledInactiveTrackColor = Color(0x33AEB8BB),
+                ),
+            )
+        }
         BasicText(
             text = formatPlayerTime(durationMs),
             style = TextStyle(

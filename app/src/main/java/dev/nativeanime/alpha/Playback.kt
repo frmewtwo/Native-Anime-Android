@@ -4,10 +4,12 @@ import android.app.Activity
 import android.content.Context
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.util.Log
 import android.view.WindowManager
+import android.view.accessibility.AccessibilityManager
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
 import androidx.compose.foundation.background
@@ -55,6 +57,7 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy.LoadErrorInfo
 import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -98,6 +101,7 @@ private class Media3PlayerTransport(
         private set
 
     override val positionMs: MutableLongState = mutableLongStateOf(0L)
+    override val bufferedPositionMs: MutableLongState = mutableLongStateOf(0L)
 
     var onSpeedChanged: (Float) -> Unit = {}
     var onTrackPreferencesChanged: (preferAudio: String?, preferText: String?, textDisabled: Boolean) -> Unit =
@@ -139,6 +143,7 @@ private class Media3PlayerTransport(
         this.preferText = preferText
         this.textDisabled = textDisabled
         positionMs.longValue = initialPositionMs
+        bufferedPositionMs.longValue = initialPositionMs
         rawTracks = Tracks.EMPTY
         trackHandles = emptyMap()
         snapshot = PlayerPlaybackSnapshot(speed = speed, textDisabled = textDisabled)
@@ -343,6 +348,13 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
         context.applicationContext.getSharedPreferences("playback_settings", Context.MODE_PRIVATE)
     }
     val autoplay = remember(settings) { settings.getBoolean("auto_next", false) }
+    val sideGestures = remember(settings) { settings.getBoolean("side_gestures", true) }
+    val audioManager = remember(context) { context.getSystemService(AudioManager::class.java) }
+    val accessibilityManager = remember(context) { context.getSystemService(AccessibilityManager::class.java) }
+    val initialBrightness = remember(activity) {
+        activity?.window?.attributes?.screenBrightness ?: WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+    }
+    var currentBrightness by remember { mutableStateOf(initialBrightness) }
     val subtitleScale = remember(settings) {
         when (settings.getString("subtitle_size", "Medium")) {
             "Small" -> .045f
@@ -377,6 +389,8 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
     var textDisabled by rememberSaveable { mutableStateOf(settings.getString("subtitles", null) == "off") }
     var feedbackMessage by remember { mutableStateOf<String?>(null) }
     var feedbackNonce by remember { mutableIntStateOf(0) }
+    var interactionNonce by remember { mutableIntStateOf(0) }
+    var scrubbing by remember { mutableStateOf(false) }
     val initialOrientation = rememberSaveable {
         activity?.requestedOrientation ?: ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
     }
@@ -398,6 +412,7 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
         feedbackMessage = message
         feedbackNonce++
     }
+    val bumpInteraction: () -> Unit = { interactionNonce++ }
 
     BackHandler {
         when {
@@ -482,6 +497,7 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
                         )
                     ) {
                         transport.positionMs.longValue = active.currentPosition.coerceAtLeast(0L)
+                        transport.bufferedPositionMs.longValue = active.bufferedPosition.coerceAtLeast(0L)
                     }
                 }
 
@@ -591,6 +607,15 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
         }
     }
 
+    DisposableEffect(activity, initialBrightness) {
+        onDispose {
+            val window = activity?.window ?: return@onDispose
+            val attrs = window.attributes
+            attrs.screenBrightness = initialBrightness
+            window.attributes = attrs
+        }
+    }
+
     val isPlaying = transport.snapshot.isPlaying
     DisposableEffect(context, isPlaying) {
         val window = activity?.window
@@ -599,13 +624,36 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
     }
 
     val playbackState = transport.snapshot.state
+    val hasError = transport.snapshot.errorMessage != null
+    val firstFrameRendered = transport.snapshot.firstFrameRendered
+    val anySheetOpen = optionsOpen || episodesOpen || tracksKind != null
+    LaunchedEffect(
+        controlsVisible,
+        isPlaying,
+        playbackState,
+        hasError,
+        firstFrameRendered,
+        locked,
+        anySheetOpen,
+        scrubbing,
+        interactionNonce,
+    ) {
+        val touchExploration = accessibilityManager?.isTouchExplorationEnabled == true
+        if (!controlsVisible || locked || anySheetOpen || scrubbing || hasError ||
+            !isPlaying || playbackState != PlayerPlaybackState.Ready || !firstFrameRendered || touchExploration
+        ) {
+            return@LaunchedEffect
+        }
+        delay(3_000L)
+        controlsVisible = false
+    }
     LaunchedEffect(playbackState, safeIndex, autoplay) {
         if (autoplay && playbackState == PlayerPlaybackState.Ended && safeIndex < episodes.lastIndex) {
             index = safeIndex + 1
         }
     }
 
-    // 4 Hz position poll isolated to transport.positionMs (only PlayerTimeline reads it).
+    // 4 Hz position & buffer poll isolated to transport MutableLongStates (only PlayerTimeline reads them).
     LaunchedEffect(player, isPlaying) {
         val engine = player ?: return@LaunchedEffect
         if (!isPlaying) return@LaunchedEffect
@@ -613,6 +661,7 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
         while (isActive) {
             delay(250)
             transport.positionMs.longValue = engine.currentPosition.coerceAtLeast(0L)
+            transport.bufferedPositionMs.longValue = engine.bufferedPosition.coerceAtLeast(0L)
             if (++ticks % 60 == 0 && transport.snapshot.seekable) {
                 progress.edit().putLong(episode.key, transport.positionMs.longValue).apply()
             }
@@ -627,7 +676,20 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
                     useController = false
                     this.player = player
                     this.resizeMode = resizeMode
-                    subtitleView?.setFractionalTextSize(subtitleScale)
+                    subtitleView?.apply {
+                        setFractionalTextSize(subtitleScale)
+                        setStyle(
+                            CaptionStyleCompat(
+                                android.graphics.Color.WHITE,
+                                android.graphics.Color.TRANSPARENT,
+                                android.graphics.Color.TRANSPARENT,
+                                CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW,
+                                android.graphics.Color.BLACK,
+                                null,
+                            ),
+                        )
+                        setBottomPaddingFraction(if (controlsVisible && !locked) 0.16f else 0.06f)
+                    }
                     surface.view = this
                 }
             },
@@ -635,6 +697,8 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
             update = {
                 if (it.player !== player) it.player = player
                 if (it.resizeMode != resizeMode) it.resizeMode = resizeMode
+                it.subtitleView?.setFractionalTextSize(subtitleScale)
+                it.subtitleView?.setBottomPaddingFraction(if (controlsVisible && !locked) 0.16f else 0.06f)
             },
             onRelease = {
                 it.player = null
@@ -650,19 +714,68 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
             controlsVisible = controlsVisible,
             locked = locked,
             isFullscreen = isLandscape,
+            sideGesturesEnabled = sideGestures,
             feedbackMessage = feedbackMessage,
             feedbackNonce = feedbackNonce,
-            onToggleControls = { controlsVisible = !controlsVisible },
+            onToggleControls = {
+                controlsVisible = !controlsVisible
+                if (controlsVisible) bumpInteraction()
+            },
+            onUserInteraction = bumpInteraction,
+            onScrubbingChanged = { scrubbing = it },
+            onAdjustBrightness = { deltaFraction ->
+                val window = activity?.window
+                if (window != null) {
+                    val base = if (currentBrightness in 0f..1f) currentBrightness else 0.5f
+                    val next = (base + deltaFraction).coerceIn(0.05f, 1f)
+                    currentBrightness = next
+                    val attrs = window.attributes
+                    attrs.screenBrightness = next
+                    window.attributes = attrs
+                    showFeedback("Brightness ${(next * 100).toInt()}%")
+                }
+            },
+            onAdjustVolume = { deltaFraction ->
+                val manager = audioManager
+                if (manager != null) {
+                    val max = manager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                    val current = manager.getStreamVolume(AudioManager.STREAM_MUSIC)
+                    val step = if (deltaFraction > 0f) {
+                        kotlin.math.max(1, (deltaFraction * max).toInt())
+                    } else {
+                        kotlin.math.min(-1, (deltaFraction * max).toInt())
+                    }
+                    val next = (current + step).coerceIn(0, max)
+                    if (next != current) {
+                        manager.setStreamVolume(AudioManager.STREAM_MUSIC, next, 0)
+                    }
+                    val pct = (next * 100f / max).toInt()
+                    showFeedback("Volume $pct%")
+                }
+            },
             onFeedback = showFeedback,
             onBack = close,
-            onOpenTracks = { kind -> tracksKindName = kind.name },
-            onOpenOptions = { optionsOpen = true },
-            onOpenEpisodes = { episodesOpen = true },
+            onOpenTracks = { kind ->
+                bumpInteraction()
+                tracksKindName = kind.name
+            },
+            onOpenOptions = {
+                bumpInteraction()
+                optionsOpen = true
+            },
+            onOpenEpisodes = {
+                bumpInteraction()
+                episodesOpen = true
+            },
             onToggleLock = {
                 locked = !locked
-                if (!locked) controlsVisible = true
+                if (!locked) {
+                    controlsVisible = true
+                    bumpInteraction()
+                }
             },
             onToggleFullscreen = {
+                bumpInteraction()
                 if (activity != null) {
                     activity.requestedOrientation = if (isLandscape) {
                         ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
@@ -674,6 +787,7 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
                 }
             },
             onSelectEpisode = { nextIndex ->
+                bumpInteraction()
                 index = nextIndex.coerceIn(0, episodes.lastIndex)
                 episodesOpen = false
                 tracksKindName = null
@@ -686,7 +800,10 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
             speed = transport.snapshot.speed,
             fitMode = fitMode,
             onSelectSpeed = { rate -> transport.setSpeed(rate) },
-            onSelectFit = { mode -> fitModeName = mode.name },
+            onSelectFit = { mode ->
+                fitModeName = mode.name
+                settings.edit().putString("fit", mode.name).apply()
+            },
             onDismiss = { optionsOpen = false },
         )
     }

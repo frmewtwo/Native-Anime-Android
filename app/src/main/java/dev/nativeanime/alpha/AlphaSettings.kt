@@ -20,6 +20,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -109,6 +110,14 @@ internal fun AlphaSettings(
     var subtitles by remember { mutableStateOf(preferences.getString("subtitles", null).orEmpty()) }
     var subtitleSize by remember { mutableStateOf(preferences.getString("subtitle_size", "Medium") ?: "Medium") }
     var fit by remember { mutableStateOf(preferences.getString("fit", "Fit") ?: "Fit") }
+    var sideGestures by remember { mutableStateOf(preferences.getBoolean("side_gestures", true)) }
+    var diskCacheBytes by remember { mutableStateOf<Long?>(null) }
+    LaunchedEffect(page) {
+        if (page == SettingsPage.Storage) {
+            val loader = SingletonImageLoader.get(context)
+            diskCacheBytes = withContext(Dispatchers.IO) { loader.diskCache?.size ?: 0L }
+        }
+    }
     val groups = listOf("Watching" to SettingsPage.entries.take(4), "App" to SettingsPage.entries.drop(4))
 
     Column(
@@ -194,7 +203,11 @@ internal fun AlphaSettings(
                         fit = it
                         preferences.edit().putString("fit", it).apply()
                     }
-                    SettingsText("On-screen seek skips 10 seconds.", color = alphaMuted)
+                    SettingsSwitch("Side gestures", sideGestures) {
+                        sideGestures = it
+                        preferences.edit().putBoolean("side_gestures", it).apply()
+                    }
+                    SettingsText("Double-tap sides to seek 10s. Drag left/right sides for brightness and volume.", color = alphaMuted)
                 }
                 SettingsPage.Tracks -> {
                     SettingsText("Preferred audio", weight = FontWeight.SemiBold)
@@ -260,6 +273,9 @@ internal fun AlphaSettings(
                 }
                 SettingsPage.Storage -> {
                     SettingsText("Image and metadata cache", weight = FontWeight.SemiBold)
+                    diskCacheBytes?.let { bytes ->
+                        SettingsText("Artwork cache · ${formatCacheBytes(bytes)}", color = alphaMuted)
+                    }
                     SettingsText("Clearing cached data keeps playback progress and preferences.", color = alphaMuted)
                     SettingsButton(if (clearing) "Clearing cache…" else "Clear cache") {
                         if (!clearing) {
@@ -271,6 +287,7 @@ internal fun AlphaSettings(
                                     clearCatalogCache()
                                 }
                                 loader.memoryCache?.clear()
+                                diskCacheBytes = withContext(Dispatchers.IO) { loader.diskCache?.size ?: 0L }
                                 result = if (cleared) "Cache cleared" else "Could not clear all cached data"
                                 clearing = false
                             }
@@ -287,6 +304,12 @@ internal fun AlphaSettings(
             }
         }
     }
+}
+
+private fun formatCacheBytes(bytes: Long): String = when {
+    bytes < 1024L -> "$bytes B"
+    bytes < 1024L * 1024L -> String.format(java.util.Locale.US, "%.1f KB", bytes / 1024.0)
+    else -> String.format(java.util.Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
 }
 
 private fun languageCode(label: String): String = when (label) {

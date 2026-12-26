@@ -63,6 +63,7 @@ internal data class PlayerPlaybackSnapshot(
 internal interface PlayerTransport {
     val snapshot: PlayerPlaybackSnapshot
     val positionMs: MutableLongState
+    val bufferedPositionMs: MutableLongState
 
     fun play()
     fun pause()
