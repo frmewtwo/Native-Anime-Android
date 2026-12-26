@@ -23,7 +23,9 @@ import androidx.compose.material3.Slider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableLongState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -56,6 +58,8 @@ import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -94,10 +98,9 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
     var decoder by remember { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var tracks by remember { mutableStateOf(Tracks.EMPTY) }
-    var position by remember { mutableLongStateOf(0L) }
+    val position = remember { mutableLongStateOf(0L) }
     var duration by remember { mutableLongStateOf(0L) }
     var seekable by remember { mutableStateOf(false) }
-    var scrubbing by remember { mutableStateOf<Float?>(null) }
     var panel by remember { mutableIntStateOf(C.TRACK_TYPE_UNKNOWN) }
     var playIntent by rememberSaveable { mutableStateOf(true) }
 
@@ -106,7 +109,7 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
     }
 
     DisposableEffect(lifecycle, episode) {
-        position = progress.getLong(episode.key, 0)
+        position.longValue = progress.getLong(episode.key, 0)
         duration = 0
         playing = false
         error = null
@@ -115,7 +118,6 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
         decoder = null
         tracks = Tracks.EMPTY
         seekable = false
-        scrubbing = null
 
         fun open() {
             if (player != null) return
@@ -127,7 +129,11 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
                     decoders.filter { it.softwareOnly }.ifEmpty { decoders }
                 }
             }
-            val engine = ExoPlayer.Builder(context.applicationContext, renderers).build()
+            val sourceFactory = DefaultMediaSourceFactory(context.applicationContext)
+                .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(1))
+            val engine = ExoPlayer.Builder(context.applicationContext, renderers)
+                .setMediaSourceFactory(sourceFactory)
+                .build()
             player = engine
             state = Player.STATE_BUFFERING
             engine.setAudioAttributes(AudioAttributes.DEFAULT, true)
@@ -143,6 +149,27 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
                 }
             })
             engine.addListener(object : Player.Listener {
+                override fun onEvents(active: Player, events: Player.Events) {
+                    if (player !== active) return
+                    if (events.containsAny(
+                            Player.EVENT_TIMELINE_CHANGED,
+                            Player.EVENT_AVAILABLE_COMMANDS_CHANGED,
+                            Player.EVENT_PLAYBACK_STATE_CHANGED,
+                        )
+                    ) {
+                        duration = active.duration.coerceAtLeast(0)
+                        seekable = active.isCurrentMediaItemSeekable
+                    }
+                    if (events.containsAny(
+                            Player.EVENT_POSITION_DISCONTINUITY,
+                            Player.EVENT_IS_PLAYING_CHANGED,
+                            Player.EVENT_PLAYBACK_STATE_CHANGED,
+                        )
+                    ) {
+                        position.longValue = active.currentPosition.coerceAtLeast(0)
+                    }
+                }
+
                 override fun onCues(cueGroup: CueGroup) {
                     if (player === engine && cueGroup.cues.isNotEmpty()) captionReceived = true
                 }
@@ -193,16 +220,16 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
                     ),
                 )
             }
-            engine.setMediaItem(item.build(), position)
+            engine.setMediaItem(item.build(), position.longValue)
             engine.playWhenReady = playIntent
             engine.prepare()
         }
 
         fun release() {
             val engine = player ?: return
-            position = engine.currentPosition.coerceAtLeast(0)
+            position.longValue = engine.currentPosition.coerceAtLeast(0)
             if (engine.playbackState != Player.STATE_ENDED && engine.isCurrentMediaItemSeekable) {
-                progress.edit().putLong(episode.key, position).apply()
+                progress.edit().putLong(episode.key, position.longValue).apply()
             }
             playIntent = engine.playWhenReady
             player = null
@@ -229,19 +256,17 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
         onDispose { window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
     }
 
-    LaunchedEffect(player, playing, state) {
+    LaunchedEffect(player, playing) {
         val engine = player ?: return@LaunchedEffect
+        if (!playing) return@LaunchedEffect
         var ticks = 0
-        do {
-            position = engine.currentPosition.coerceAtLeast(0)
-            duration = engine.duration.coerceAtLeast(0)
-            seekable = engine.isCurrentMediaItemSeekable
-            if (!playing) break
-            if (++ticks % 60 == 0 && seekable) {
-                progress.edit().putLong(episode.key, position).apply()
-            }
+        while (isActive) {
             delay(250)
-        } while (isActive)
+            position.longValue = engine.currentPosition.coerceAtLeast(0)
+            if (++ticks % 60 == 0 && seekable) {
+                progress.edit().putLong(episode.key, position.longValue).apply()
+            }
+        }
     }
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
@@ -282,25 +307,15 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
                 if (firstFrame) PlaybackLabel("Video ready")
                 if (captionReceived) PlaybackLabel("Caption received")
                 decoder?.let { PlaybackLabel(it) }
-                val range = maxOf(1L, duration).toFloat()
-                Slider(
-                    value = (scrubbing ?: position.toFloat()).coerceIn(0f, range),
-                    onValueChange = { scrubbing = it },
-                    onValueChangeFinished = {
-                        scrubbing?.let {
-                            player?.seekTo(it.toLong())
-                            position = it.toLong()
-                        }
-                        scrubbing = null
-                    },
-                    valueRange = 0f..range,
-                    enabled = seekable && duration > 0,
-                )
-                PlaybackLabel("${position / 1000}s / ${duration / 1000}s")
+                key(episode.key, player) {
+                    PlaybackTimeline(position, duration, seekable) { target -> player?.seekTo(target) }
+                }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
                     if (index > 0) PlaybackButton("Previous") { index-- }
                     PlaybackButton("Back 10s") {
-                        player?.seekTo((position - 10000).coerceAtLeast(0))
+                        player?.let {
+                            if (seekable) it.seekTo((it.currentPosition - 10_000).coerceAtLeast(0))
+                        }
                     }
                     PlaybackButton(if (playing) "Pause" else "Play") {
                         player?.let {
@@ -311,7 +326,9 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
                         }
                     }
                     PlaybackButton("Ahead 10s") {
-                        player?.seekTo((position + 10000).coerceAtMost(duration))
+                        player?.let {
+                            if (seekable) it.seekTo((it.currentPosition + 10_000).coerceAtMost(duration))
+                        }
                     }
                     if (index < episodes.lastIndex) PlaybackButton("Next") { index++ }
                 }
@@ -349,6 +366,29 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
             }
         }
     }
+}
+
+@Composable
+private fun PlaybackTimeline(
+    position: MutableLongState,
+    duration: Long,
+    seekable: Boolean,
+    seekTo: (Long) -> Unit,
+) {
+    var scrubbing by remember { mutableStateOf<Float?>(null) }
+    val range = maxOf(1L, duration).toFloat()
+    val displayed = (scrubbing ?: position.longValue.toFloat()).coerceIn(0f, range)
+    Slider(
+        value = displayed,
+        onValueChange = { scrubbing = it },
+        onValueChangeFinished = {
+            scrubbing?.let { seekTo(it.toLong()) }
+            scrubbing = null
+        },
+        valueRange = 0f..range,
+        enabled = seekable && duration > 0,
+    )
+    PlaybackLabel("${displayed.toLong() / 1000}s / ${duration / 1000}s")
 }
 
 @Composable
