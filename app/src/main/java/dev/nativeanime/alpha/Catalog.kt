@@ -53,6 +53,7 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.native_anime_core.AnimeSummary
@@ -179,44 +180,70 @@ internal fun CatalogApp(onPlaybackTest: (() -> Unit)? = null) {
     }
 }
 
-private class VisiblePosters(private val token: String, private val scope: CoroutineScope) {
-    private class Pending(val request: Deferred<Result<String?>>, var readers: Int = 0)
+private class VisiblePosters(
+    private val token: String,
+    private val scope: CoroutineScope,
+    private val elapsedMillis: () -> Long = { System.nanoTime() / 1_000_000L },
+) {
+    private data class Entry(val url: String?, val retryAt: Long? = null)
+    private class Pending(val request: Deferred<Unit>, var readers: Int = 0)
 
-    private val values = mutableStateMapOf<UInt, String?>()
+    private val values = mutableStateMapOf<UInt, Entry>()
     private val pending = mutableMapOf<UInt, Pending>()
 
     fun cache(id: UInt, url: String?) {
+        val retryAt = if (url == null) elapsedMillis() + 24 * 60 * 60 * 1_000L else null
+        store(id, Entry(url, retryAt))
+    }
+
+    private fun store(id: UInt, entry: Entry) {
+        if (entry.url == null && values[id]?.url != null) return
         if (values.size >= 256 && id !in values) {
             values.keys.firstOrNull()?.let(values::remove)
         }
-        values[id] = url
+        values[id] = entry
+    }
+
+    private fun canLoad(id: UInt): Boolean {
+        val entry = values[id] ?: return true
+        val retryAt = entry.retryAt ?: return false
+        return elapsedMillis() >= retryAt
     }
 
     @Composable
     fun visible(anime: AnimeSummary): String? {
-        val present = values.containsKey(anime.id)
-        val url = values[anime.id]
-        LaunchedEffect(this, anime.id, present) {
-            if (token.isBlank() || present) return@LaunchedEffect
+        val id = anime.id
+        val url = values[id]?.url
+        LaunchedEffect(this, id) {
+            if (token.isBlank() || !canLoad(id)) return@LaunchedEffect
             delay(120)
-            val job = pending.getOrPut(anime.id) {
+            if (!canLoad(id)) return@LaunchedEffect
+            val job = pending.getOrPut(id) {
                 Pending(scope.async {
-                    try {
-                        Result.success(withContext(Dispatchers.IO) { loadPoster(anime, token) })
-                    } catch (error: CancellationException) {
-                        throw error
-                    } catch (error: Exception) {
-                        Result.failure(error)
+                    val result = withContext(Dispatchers.IO) {
+                        try {
+                            Entry(loadPoster(anime, token))
+                        } catch (error: CancellationException) {
+                            throw error
+                        } catch (_: Exception) {
+                            Entry(null, elapsedMillis() + 30_000L)
+                        }
+                    }
+                    ensureActive()
+                    if (result.retryAt == null) {
+                        cache(id, result.url)
+                    } else if (canLoad(id)) {
+                        store(id, result)
                     }
                 })
             }
             job.readers++
             try {
-                job.request.await().onSuccess { cache(anime.id, it) }
+                job.request.await()
             } finally {
                 job.readers--
                 if (job.readers == 0) {
-                    pending.remove(anime.id)
+                    pending.remove(id)
                     job.request.cancel()
                 }
             }
