@@ -6,6 +6,17 @@ plugins {
 val nativeAbi = providers.gradleProperty("nativeAbi").orElse("arm64-v8a").get()
 require(nativeAbi in setOf("arm64-v8a", "x86_64")) { "Unsupported Android ABI: $nativeAbi" }
 
+val releaseSigning = listOf(
+    "STILL_KEYSTORE",
+    "STILL_KEYSTORE_PASSWORD",
+    "STILL_KEY_ALIAS",
+    "STILL_KEY_PASSWORD",
+).associateWith { providers.environmentVariable(it).orNull }
+val signRelease = releaseSigning.values.any { it != null }
+require(!signRelease || releaseSigning.values.all { !it.isNullOrEmpty() }) {
+    "Provide all four Still release signing environment variables together."
+}
+
 android {
     namespace = "dev.nativeanime.alpha"
     compileSdk {
@@ -30,8 +41,18 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
+    if (signRelease) {
+        signingConfigs.create("privateRelease") {
+            storeFile = file(releaseSigning.getValue("STILL_KEYSTORE")!!)
+            storePassword = releaseSigning.getValue("STILL_KEYSTORE_PASSWORD")
+            keyAlias = releaseSigning.getValue("STILL_KEY_ALIAS")
+            keyPassword = releaseSigning.getValue("STILL_KEY_PASSWORD")
+        }
+    }
+
     buildTypes {
         release {
+            if (signRelease) signingConfig = signingConfigs.getByName("privateRelease")
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
