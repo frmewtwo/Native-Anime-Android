@@ -14,7 +14,7 @@ The independent project has a Kotlin/Compose shell, a Rust library, UniFFI Kotli
 | ARM64-v8a Rust and UniFFI code generation | Passed in CI |
 | Android lint | Passed in the ARM64 build |
 | ARM64 APK signing and ELF/ZIP 16 KiB checks | Passed for all three packaged native libraries |
-| Runtime native round trip | Minified app launch check queued on the 16 KiB emulator |
+| Runtime native round trip | Passed on the Android 16 x86_64 emulator with 16 KiB pages |
 | Instrumented cancellation test | Retained for the debug test variant outside the minimum release gate |
 | POCO install and 16 KiB runtime | Pending physical/emulator evidence |
 | User-facing artwork and playback | Later phases |
@@ -45,3 +45,5 @@ The ARM64 build completed Rust compilation, binding generation, and Kotlin/Compo
 The smaller emulator partition and unused-NDK cleanup resolved the hosted runner's disk failure. The Android 16 emulator booted and passed the `PAGE_SIZE = 16384` assertion. The production app variant passed R8 on that runner. Instrumentation APK shrinking exposed two absent AndroidX Test annotations, so the test configuration now supplies the Error Prone annotations jar. The ARM64 packaging job assembles only the APK it publishes. The current run checks both artifacts on the same revision. [16 KiB boot and test build log](https://github.com/frmewtwo/Native-Anime-Android/actions/runs/51843580433) · [Current ARM64 and smoke run](https://github.com/frmewtwo/Native-Anime-Android/actions/runs/51845432233)
 
 The ARM64 job produced a 2 MiB minified APK at `11a9d7a`, signed with the CI smoke key. APK signature and ZIP alignment passed. ELF checks passed for the Rust core, JNA dispatch and AndroidX graphics path library. The downloaded APK matched the published checksum. The POCO has yet to run this build. The minimum runtime gate now installs the minified emulator variant, launches it, and asserts the UI received protocol 1 from a real Rust call. This avoids shrinking a second app solely to host the test harness. [Verified ARM64 artifact](https://github.com/frmewtwo/Native-Anime-Android/actions/runs/51845432233) · [Direct native smoke](https://github.com/frmewtwo/Native-Anime-Android/actions/runs/51900632760)
+
+**Phase 0 complete.** The direct smoke job installed and launched the minified app and observed Kotlin receive protocol 1 from Rust. The ARM64 artifact already passed build, signing, and both alignment checks. The physical POCO install remains a separate device check. [Passing runtime smoke](https://github.com/frmewtwo/Native-Anime-Android/actions/runs/51900632760)
