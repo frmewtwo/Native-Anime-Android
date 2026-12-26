@@ -1,24 +1,35 @@
 package dev.nativeanime.alpha
 
 import android.text.Html
+import android.content.Context
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Switch
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -28,21 +39,32 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import coil3.SingletonImageLoader
 import coil3.compose.AsyncImage
+import coil3.request.ImageRequest
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -54,6 +76,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.native_anime_core.AnimeSummary
@@ -79,12 +102,21 @@ internal fun CatalogApp(onPlaybackTest: (() -> Unit)? = null) {
     val context = LocalContext.current
     val credential = remember(context.applicationContext) { ArtworkCredential(context.applicationContext) }
     val scope = rememberCoroutineScope()
+    val preferences = remember(context.applicationContext) {
+        context.applicationContext.getSharedPreferences("appearance", Context.MODE_PRIVATE)
+    }
+    var blur by remember { mutableStateOf(true) }
+    LaunchedEffect(preferences) {
+        blur = withContext(Dispatchers.IO) { preferences.getBoolean("blur", true) }
+    }
     var token by remember { mutableStateOf("") }
     var catalogReady by remember { mutableStateOf(false) }
-    var settings by rememberSaveable { mutableStateOf(false) }
-    var searching by rememberSaveable { mutableStateOf(false) }
+    var tabHistory by rememberSaveable { mutableStateOf(arrayListOf(CatalogTab.Home.name)) }
+    val tab = CatalogTab.valueOf(tabHistory.last())
     var animeId by rememberSaveable { mutableStateOf<Long?>(null) }
     var query by rememberSaveable { mutableStateOf("") }
+    val search = remember(query) { CatalogSearch(query) }
+    val tabState = rememberSaveableStateHolder()
     var credentialError by remember { mutableStateOf(false) }
     var savingCredential by remember { mutableStateOf(false) }
     val posters = remember(token) { VisiblePosters(token, scope) }
@@ -114,72 +146,74 @@ internal fun CatalogApp(onPlaybackTest: (() -> Unit)? = null) {
     }
 
     val back: () -> Unit = {
-        when {
-            settings -> settings = false
-            animeId != null -> animeId = null
-            searching -> searching = false
-            else -> Unit
+        if (animeId != null) {
+            animeId = null
+        } else if (tabHistory.size > 1) {
+            tabHistory = ArrayList(tabHistory.dropLast(1))
         }
     }
-    BackHandler(settings || animeId != null || searching, onBack = back)
+    BackHandler(animeId != null || tabHistory.size > 1, onBack = back)
+    val keyboardVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
 
-    Column(Modifier.fillMaxSize().background(background).safeDrawingPadding()) {
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            if (settings || animeId != null || searching) {
-                Action("Back", back)
-            }
-            Label(
-                when {
-                    settings -> "Settings"
-                    animeId != null -> "Anime details"
-                    searching -> "Search"
-                    else -> "still."
-                },
-                Modifier.weight(1f).padding(horizontal = 6.dp),
-                size = 22,
-            )
-            if (!settings && animeId == null && !searching) {
-                Action("Search") { searching = true }
-                Action("Settings") { settings = true }
-            }
-        }
-        when {
-            settings -> ArtworkSettings(
-                configured = token.isNotEmpty(),
-                error = credentialError,
-                saving = savingCredential,
-                onPlaybackTest = onPlaybackTest,
-            ) { value ->
-                if (!savingCredential) {
-                    savingCredential = true
-                    credentialError = false
-                    scope.launch {
-                        try {
-                            withContext(Dispatchers.IO) { credential.save(value) }
-                            token = value
-                        } catch (error: CancellationException) {
-                            throw error
-                        } catch (_: Exception) {
-                            credentialError = true
-                        } finally {
-                            savingCredential = false
+    Column(Modifier.fillMaxSize().background(background).safeDrawingPadding().imePadding()) {
+        Box(Modifier.weight(1f).fillMaxWidth()) {
+            val detailsId = animeId
+            if (detailsId != null) {
+                if (catalogReady) DetailsScreen(
+                    id = detailsId.toUInt(),
+                    token = token,
+                    back = back,
+                    blur = blur,
+                    open = { animeId = it.toLong() },
+                    rememberPoster = { id, url -> posters.cache(id, url) },
+                )
+            } else tabState.SaveableStateProvider(tab.name) {
+                when (tab) {
+                    CatalogTab.Home -> HomeScreen(home, homeError, { homeRetry++ }, posters) { animeId = it.toLong() }
+                    CatalogTab.Search -> if (catalogReady) {
+                        SearchScreen(query, { query = it.take(160) }, search, posters) { animeId = it.toLong() }
+                    }
+                    CatalogTab.Settings -> ArtworkSettings(
+                        configured = token.isNotEmpty(),
+                        error = credentialError,
+                        saving = savingCredential,
+                        blur = blur,
+                        onBlur = { enabled ->
+                            blur = enabled
+                            scope.launch(Dispatchers.IO) { preferences.edit().putBoolean("blur", enabled).apply() }
+                        },
+                        onPlaybackTest = onPlaybackTest,
+                    ) { value ->
+                        if (!savingCredential) {
+                            savingCredential = true
+                            credentialError = false
+                            scope.launch {
+                                try {
+                                    withContext(Dispatchers.IO) { credential.save(value) }
+                                    token = value
+                                } catch (error: CancellationException) {
+                                    throw error
+                                } catch (_: Exception) {
+                                    credentialError = true
+                                } finally {
+                                    savingCredential = false
+                                }
+                            }
                         }
                     }
                 }
             }
-            animeId != null && catalogReady -> DetailsScreen(
-                id = requireNotNull(animeId).toUInt(),
-                token = token,
-                open = { animeId = it.toLong() },
-                rememberPoster = { id, url ->
-                    posters.cache(id, url)
+        }
+        if (animeId == null && !keyboardVisible) {
+            AlphaNavigation(
+                selected = tab,
+                select = { selected ->
+                    if (selected != tab) {
+                        tabHistory = ArrayList(tabHistory.filterNot { it == selected.name } + selected.name)
+                    }
                 },
+                modifier = Modifier.align(Alignment.CenterHorizontally).padding(horizontal = 16.dp, vertical = 8.dp),
             )
-            searching && catalogReady -> SearchScreen(query, { query = it }, posters) { animeId = it.toLong() }
-            else -> HomeScreen(home, homeError, { homeRetry++ }, posters) { animeId = it.toLong() }
         }
     }
 }
@@ -221,39 +255,51 @@ private class VisiblePosters(
         LaunchedEffect(this, id) {
             if (token.isBlank() || !canLoad(id)) return@LaunchedEffect
             delay(120)
-            if (!canLoad(id)) return@LaunchedEffect
-            val job = pending.getOrPut(id) {
-                Pending(scope.async {
-                    val result = withContext(Dispatchers.IO) {
-                        try {
-                            Entry(loadPoster(anime, token))
-                        } catch (error: CancellationException) {
-                            throw error
-                        } catch (_: Exception) {
-                            Entry(null, elapsedMillis() + 30_000L)
-                        }
-                    }
-                    ensureActive()
-                    if (result.retryAt == null) {
-                        cache(id, result.url)
-                    } else if (canLoad(id)) {
-                        store(id, result)
-                    }
-                })
-            }
-            job.readers++
-            try {
-                job.request.await()
-            } finally {
-                job.readers--
-                if (job.readers == 0) {
-                    pending.remove(id)
-                    job.request.cancel()
-                }
-            }
+            load(anime)
         }
         return url
     }
+
+    suspend fun prefetch(anime: AnimeSummary): String? {
+        if (token.isBlank() || pending.isNotEmpty()) return null
+        load(anime)
+        return values[anime.id]?.url
+    }
+
+    private suspend fun load(anime: AnimeSummary) {
+        val id = anime.id
+        if (!canLoad(id)) return
+        val job = pending.getOrPut(id) {
+            Pending(scope.async {
+                val result = withContext(Dispatchers.IO) {
+                    try {
+                        Entry(loadPoster(anime, token))
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (_: Exception) {
+                        Entry(null, elapsedMillis() + 30_000L)
+                    }
+                }
+                ensureActive()
+                if (result.retryAt == null) {
+                    cache(id, result.url)
+                } else if (canLoad(id)) {
+                    store(id, result)
+                }
+            })
+        }
+        job.readers++
+        try {
+            job.request.await()
+        } finally {
+            job.readers--
+            if (job.readers == 0) {
+                pending.remove(id)
+                job.request.cancel()
+            }
+        }
+    }
+
 }
 
 @Composable
@@ -264,13 +310,23 @@ private fun HomeScreen(
     posters: VisiblePosters,
     open: (UInt) -> Unit,
 ) {
-    if (home == null) {
-        Loading(error, retry)
-        return
-    }
-    LazyColumn(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-        item("trending") { Shelf("Trending", home.trending.media, posters, open) }
-        item("seasonal") { Shelf("This season", home.seasonal.media, posters, open) }
+    val state = rememberLazyListState()
+    LazyColumn(state = state, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        item("hero", contentType = "hero") {
+            val featured = home?.trending?.media?.firstOrNull() ?: home?.seasonal?.media?.firstOrNull()
+            AlphaHero(
+                title = featured?.title?.display(),
+                metadata = featured?.let { titleMetadata(it.averageScore?.toInt(), it.seasonYear?.toInt(), it.episodes?.toInt()) }.orEmpty(),
+                brand = true,
+                onDetails = featured?.let { { open(it.id) } },
+            )
+        }
+        if (home == null) {
+            item("loading", contentType = "status") { Loading(error, retry) }
+        } else {
+            item("trending", contentType = "shelf") { Shelf("Trending", home.trending.media, posters, open) }
+            item("seasonal", contentType = "shelf") { Shelf("This season", home.seasonal.media, posters, open) }
+        }
     }
 }
 
@@ -281,18 +337,106 @@ private fun Shelf(
     posters: VisiblePosters,
     open: (UInt) -> Unit,
 ) {
-    Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Label(name, size = 20)
-        if (entries.isEmpty()) Label("No titles available", muted = true)
-        LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            items(entries.distinctBy { it.id }, key = { it.id.toLong() }) { anime ->
+    val unique = remember(entries) { entries.distinctBy { it.id } }
+    val list = rememberLazyListState()
+    val context = LocalContext.current
+    val density = LocalDensity.current
+    val width = with(density) { 116.dp.roundToPx() }
+    val height = with(density) { 164.dp.roundToPx() }
+    LaunchedEffect(list, unique, posters, width, height) {
+        snapshotFlow { list.layoutInfo.visibleItemsInfo.lastOrNull()?.index }
+            .collectLatest { last ->
+                val next = last?.let { unique.getOrNull(it + 1) } ?: return@collectLatest
+                delay(300)
+                val url = posters.prefetch(next) ?: return@collectLatest
+                SingletonImageLoader.get(context).execute(
+                    ImageRequest.Builder(context).data(url).size(width, height).build(),
+                )
+            }
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Label(name, Modifier.padding(horizontal = 20.dp), size = 20, weight = FontWeight.SemiBold)
+        if (entries.isEmpty()) Label("No titles available", Modifier.padding(horizontal = 20.dp), muted = true)
+        LazyRow(
+            state = list,
+            horizontalArrangement = Arrangement.spacedBy(11.dp),
+            contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 20.dp),
+        ) {
+            items(unique, key = { it.id.toLong() }, contentType = { "poster" }) { anime ->
                 Column(
-                    Modifier.size(width = 132.dp, height = 220.dp)
-                        .clickable(role = Role.Button) { open(anime.id) },
+                    Modifier.width(116.dp).clickable(role = Role.Button) { open(anime.id) },
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Poster(posters.visible(anime), Modifier.fillMaxWidth().height(172.dp))
-                    Label(anime.title.display(), maxLines = 2)
+                    Poster(posters.visible(anime), Modifier.fillMaxWidth().height(164.dp))
+                    Label(anime.title.display(), maxLines = 2, weight = FontWeight.SemiBold)
+                    anime.seasonYear?.let { Label(it.toString(), muted = true) }
+                }
+            }
+        }
+    }
+}
+
+private class CatalogSearch(val query: String) {
+    var rows by mutableStateOf<List<AnimeSummary>>(emptyList())
+    var page by mutableIntStateOf(1)
+    var completed by mutableIntStateOf(0)
+    var retry by mutableIntStateOf(0)
+    var hasMore by mutableStateOf(false)
+    var loading by mutableStateOf(query.isNotBlank())
+    var failed by mutableStateOf(false)
+}
+
+@Composable
+private fun SearchScreen(
+    query: String,
+    onQuery: (String) -> Unit,
+    search: CatalogSearch,
+    posters: VisiblePosters,
+    open: (UInt) -> Unit,
+) {
+    val page = search.page
+    LaunchedEffect(search, page, search.retry) {
+        val term = search.query.trim()
+        if (term.isEmpty() || search.completed == page) return@LaunchedEffect
+        search.failed = false
+        search.loading = true
+        if (page == 1) delay(300)
+        val result = catalogCall { searchAnime(term, page.toUInt()) }
+        if (result == null) {
+            search.failed = true
+        } else {
+            search.rows = (search.rows + result.media).distinctBy { it.id }
+            search.hasMore = result.pageInfo.hasNextPage
+            search.completed = page
+        }
+        search.loading = false
+    }
+
+    Column {
+        Label("Search", Modifier.padding(horizontal = 20.dp, vertical = 16.dp), size = 32, weight = FontWeight.SemiBold)
+        SearchField(query, onQuery)
+        LazyColumn(state = rememberLazyListState()) {
+            items(search.rows, key = { it.id.toLong() }, contentType = { "result" }) { entry ->
+                Row(
+                    Modifier.fillMaxWidth().clickable(role = Role.Button) { open(entry.id) }
+                        .padding(horizontal = 20.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    Poster(posters.visible(entry), Modifier.size(44.dp, 62.dp))
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Label(entry.title.display(), weight = FontWeight.SemiBold)
+                        entry.seasonYear?.let { Label(it.toString(), muted = true) }
+                    }
+                    AlphaGlyph(AlphaIcon.Right, secondary, Modifier.size(18.dp))
+                }
+            }
+            item("search-status", contentType = "status") {
+                when {
+                    search.loading -> Label("Searching…", Modifier.padding(20.dp), muted = true)
+                    search.failed -> Action("Search failed. Retry") { search.retry++ }
+                    search.hasMore -> Action("More results") { search.page++ }
+                    query.isNotBlank() && search.rows.isEmpty() -> Label("No matches", Modifier.padding(20.dp), muted = true)
                 }
             }
         }
@@ -300,56 +444,31 @@ private fun Shelf(
 }
 
 @Composable
-private fun SearchScreen(
-    query: String,
-    onQuery: (String) -> Unit,
-    posters: VisiblePosters,
-    open: (UInt) -> Unit,
-) {
-    var rows by remember(query) { mutableStateOf<List<AnimeSummary>>(emptyList()) }
-    var page by remember(query) { mutableIntStateOf(1) }
-    var retry by remember(query) { mutableIntStateOf(0) }
-    var hasMore by remember(query) { mutableStateOf(false) }
-    var loading by remember(query) { mutableStateOf(query.isNotBlank()) }
-    var failed by remember(query) { mutableStateOf(false) }
-
-    LaunchedEffect(query, page, retry) {
-        val term = query.trim()
-        if (term.isEmpty()) return@LaunchedEffect
-        failed = false
-        loading = true
-        if (page == 1) delay(300)
-        val result = catalogCall { searchAnime(term, page.toUInt()) }
-        if (result == null) {
-            failed = true
-        } else {
-            rows = (rows + result.media).distinctBy { it.id }
-            hasMore = result.pageInfo.hasNextPage
-        }
-        loading = false
-    }
-
-    Column {
-        Input(query, { onQuery(it.take(160)) }, "Search anime")
-        LazyColumn {
-            items(rows, key = { it.id.toLong() }) { entry ->
-                Row(
-                    Modifier.fillMaxWidth().clickable(role = Role.Button) { open(entry.id) }
-                        .padding(horizontal = 16.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Poster(posters.visible(entry), Modifier.size(44.dp, 62.dp))
-                    Label(entry.title.display(), Modifier.padding(horizontal = 8.dp, vertical = 12.dp))
+private fun SearchField(value: String, change: (String) -> Unit) {
+    val focus = remember { androidx.compose.ui.focus.FocusRequester() }
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 6.dp)
+            .heightIn(min = 54.dp).background(panel, RoundedCornerShape(27.dp)).padding(start = 17.dp, end = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        AlphaGlyph(AlphaIcon.Search, secondary, Modifier.size(20.dp))
+        BasicTextField(
+            value = value,
+            onValueChange = change,
+            modifier = Modifier.weight(1f).padding(horizontal = 12.dp, vertical = 10.dp).focusRequester(focus),
+            singleLine = true,
+            textStyle = TextStyle(color = foreground, fontSize = 16.sp),
+            cursorBrush = SolidColor(alphaAccent),
+            decorationBox = { field ->
+                Box {
+                    if (value.isEmpty()) Label("Search anime", muted = true)
+                    field()
                 }
-            }
-            item {
-                when {
-                    loading -> Label("Searching…", Modifier.padding(16.dp), muted = true)
-                    failed -> Action("Search failed. Retry") { retry++ }
-                    hasMore -> Action("More results") { page++ }
-                    query.isNotBlank() && rows.isEmpty() -> Label("No matches", Modifier.padding(16.dp))
-                }
-            }
+            },
+        )
+        if (value.isNotEmpty()) AlphaAction(AlphaIcon.Close, "Clear search") {
+            change("")
+            focus.requestFocus()
         }
     }
 }
@@ -358,6 +477,8 @@ private fun SearchScreen(
 private fun DetailsScreen(
     id: UInt,
     token: String,
+    back: () -> Unit,
+    blur: Boolean,
     open: (UInt) -> Unit,
     rememberPoster: (UInt, String) -> Unit,
 ) {
@@ -373,70 +494,50 @@ private fun DetailsScreen(
     }
     var logoFailed by remember(id, artwork?.logo) { mutableStateOf(false) }
     LaunchedEffect(details, token) {
-        val anime = details ?: return@LaunchedEffect
-        if (token.isBlank()) return@LaunchedEffect
-        artwork = catalogCall { loadArtwork(anime, token) }
-        artwork?.poster?.let { rememberPoster(id, it) }
-    }
-
-    val anime = details
+        val anime = details
     if (anime == null) {
-        Loading(error) { retry++ }
+        Column {
+            AlphaAction(AlphaIcon.Back, "Back", back)
+            Loading(error) { retry++ }
+        }
         return
     }
     val episodeImages = remember(artwork) { artwork?.episodes.orEmpty().associate { it.number to it.url } }
     val synopsis = remember(anime.description) {
         anime.description?.let { Html.fromHtml(it, Html.FROM_HTML_MODE_LEGACY).toString().trim() }
     }
-    val heroHeight = (LocalConfiguration.current.screenHeightDp * 0.6f).coerceAtMost(480f).dp
-    LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        item("hero") {
-            Box(Modifier.fillMaxWidth().height(heroHeight).background(panel)) {
-                artwork?.backdrop?.let { Poster(it, Modifier.fillMaxSize()) }
-                Column(
-                    Modifier.align(Alignment.BottomStart).fillMaxWidth()
-                        .background(Color.Black.copy(alpha = 0.65f)).padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Row(verticalAlignment = Alignment.Bottom) {
-                        artwork?.poster?.let { Poster(it, Modifier.size(94.dp, 132.dp)) }
-                        val logo = artwork?.logo
-                        if (logo == null || logoFailed) {
-                            Label(anime.title.display(), Modifier.padding(start = 10.dp), size = 27)
-                        } else {
-                            AsyncImage(
-                                model = logo,
-                                contentDescription = anime.title.display(),
-                                onError = { logoFailed = true },
-                                modifier = Modifier.height(76.dp).weight(1f),
-                                contentScale = ContentScale.Fit,
-                            )
-                        }
-                    }
-                    Label(
-                        listOfNotNull(
-                            anime.averageScore?.let { "$it%" },
-                            anime.startDate.year?.toString(),
-                            anime.episodes?.let { "$it episodes" },
-                        ).joinToString(" · "),
-                        muted = true,
-                    )
-                }
-            }
-        }
-        if (anime.genres.isNotEmpty()) {
-            item("genres") { Label(anime.genres.joinToString(" · "), Modifier.padding(horizontal = 16.dp), muted = true) }
+    val list = rememberLazyListState()
+    val scope = rememberCoroutineScope()
+    val episodeCount = anime.episodes?.toInt()?.coerceAtLeast(0) ?: 0
+    var descending by rememberSaveable(id.toLong()) { mutableStateOf(false) }
+    var watchEpisode by rememberSaveable(id.toLong()) { mutableStateOf<Int?>(null) }
+    val episodeAnchor = 1 + (if (!synopsis.isNullOrBlank()) 1 else 0) +
+        (if (anime.related.isNotEmpty()) 1 else 0) + (if (anime.nextAiringEpisode != null) 1 else 0)
+
+    LazyColumn(state = list, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        item("hero", contentType = "hero") {
+            AlphaHero(
+                title = anime.title.display(),
+                metadata = titleMetadata(anime.averageScore?.toInt(), anime.startDate.year?.toInt(), anime.episodes?.toInt()),
+                backdrop = artwork?.backdrop,
+                logo = artwork?.logo?.takeUnless { logoFailed },
+                onLogoError = { logoFailed = true },
+                back = back,
+                onWatch = if (episodeCount > 0) ({ watchEpisode = 1 }) else null,
+                onEpisodes = if (episodeCount > 0) ({ scope.launch { list.animateScrollToItem(episodeAnchor) } }) else null,
+            )
         }
         anime.nextAiringEpisode?.let { next ->
-            item("airing") {
+            item("airing", contentType = "metadata") {
                 val date = Instant.ofEpochSecond(next.airingAt).atZone(ZoneId.systemDefault())
                     .format(DateTimeFormatter.ofPattern("MMM d, HH:mm"))
-                Label("Episode ${next.episode} airs $date", Modifier.padding(horizontal = 16.dp))
+                Label("Episode ${next.episode} airs $date", Modifier.padding(horizontal = 20.dp), muted = true)
             }
         }
         if (!synopsis.isNullOrBlank()) {
-            item("synopsis") {
-                Column(Modifier.padding(horizontal = 16.dp)) {
+            item("synopsis", contentType = "synopsis") {
+                Column(Modifier.padding(horizontal = 20.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (anime.genres.isNotEmpty()) Label(anime.genres.joinToString(" · "), muted = true)
                     Label(synopsis, maxLines = if (expanded) Int.MAX_VALUE else 4)
                     if (synopsis.length > 180 || expanded) {
                         Action(if (expanded) "Show less" else "Read more") { expanded = !expanded }
@@ -445,27 +546,161 @@ private fun DetailsScreen(
             }
         }
         if (anime.related.isNotEmpty()) {
-            item("seasons") {
-                Column(Modifier.padding(horizontal = 16.dp)) {
-                    Label("Seasons and related titles", size = 18)
-                    LazyRow {
-                        items(anime.related, key = { it.id.toLong() }) { related ->
-                            Action(related.title.display()) { open(related.id) }
+            item("seasons", contentType = "seasons") {
+                Column(Modifier.padding(horizontal = 20.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Label("Seasons and related titles", size = 20, weight = FontWeight.SemiBold)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(anime.related, key = { it.id.toLong() }, contentType = { "season" }) { related ->
+                            Box(Modifier.background(panel, RoundedCornerShape(12.dp))) {
+                                Action(related.title.display()) { open(related.id) }
+                            }
                         }
                     }
                 }
             }
         }
-        anime.episodes?.takeIf { it > 0u }?.let { count ->
-            item("episodes") { Label("Episodes", Modifier.padding(horizontal = 16.dp), size = 18) }
-            items(count.toLong().coerceAtMost(Int.MAX_VALUE.toLong()).toInt(), key = { "episode-$it" }) {
-                val number = (it + 1).toUInt()
-                Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-                    episodeImages[number]?.let { url -> Poster(url, Modifier.size(96.dp, 54.dp)) }
-                    Label("Episode $number", Modifier.padding(horizontal = 10.dp, vertical = 10.dp))
+        if (episodeCount > 0) {
+            item("episode-heading", contentType = "episode-heading") {
+                Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Label("Episodes", Modifier.weight(1f), size = 20, weight = FontWeight.SemiBold)
+                    Action(if (descending) "Newest first" else "Oldest first") { descending = !descending }
+                }
+            }
+            items(episodeCount, key = { if (descending) episodeCount - it else it + 1 }, contentType = { "episode" }) { index ->
+                val number = if (descending) episodeCount - index else index + 1
+                Row(
+                    Modifier.fillMaxWidth().clickable(role = Role.Button) { watchEpisode = number }
+                        .heightIn(min = 70.dp).padding(horizontal = 20.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(13.dp),
+                ) {
+                    Label(number.toString().padStart(2, '0'), Modifier.width(32.dp), muted = true)
+                    episodeImages[number.toUInt()]?.let { Poster(it, Modifier.size(96.dp, 54.dp)) }
+                    Label("Episode $number", Modifier.weight(1f), weight = FontWeight.SemiBold)
+                    AlphaGlyph(AlphaIcon.Play, alphaAccent, Modifier.size(23.dp))
                 }
             }
         }
+    }
+    val selected = watchEpisode
+    if (selected != null) {
+        AlphaSheet(onDismiss = { watchEpisode = null }, blur = blur) {
+            Label("Episode $selected", size = 24, weight = FontWeight.SemiBold)
+            Label(anime.title.display(), muted = true)
+            Label("AniKoto", weight = FontWeight.SemiBold)
+            Label("Native playback is currently unavailable for this source.", muted = true)
+        }
+    }
+}
+
+private fun titleMetadata(score: Int?, year: Int?, episodeCount: Int?): String =
+    listOfNotNull(score?.let { "$it%" }, year?.toString(), episodeCount?.let { "$it episodes" })
+        .joinToString(" · ")
+
+@Composable
+private fun AlphaHero(
+    title: String?,
+    metadata: String,
+    brand: Boolean = false,
+    backdrop: String? = null,
+    logo: String? = null,
+    onLogoError: () -> Unit = {},
+    back: (() -> Unit)? = null,
+    onWatch: (() -> Unit)? = null,
+    onEpisodes: (() -> Unit)? = null,
+    onDetails: (() -> Unit)? = null,
+) {
+    val screen = LocalConfiguration.current
+    val heroHeight = (screen.screenHeightDp * .60f).dp
+    val artHeight = (heroHeight * .66f).coerceAtMost(340.dp)
+    var backdropFailed by remember(backdrop) { mutableStateOf(false) }
+    val showArt = backdrop != null && !backdropFailed
+    Box(Modifier.fillMaxWidth().then(if (showArt) Modifier.height(heroHeight) else Modifier)) {
+        if (showArt) {
+            AsyncImage(
+                model = backdrop,
+                contentDescription = null,
+                modifier = Modifier.fillMaxWidth().height(artHeight),
+                contentScale = ContentScale.Crop,
+                onError = { backdropFailed = true },
+            )
+            Box(Modifier.fillMaxWidth().height(artHeight).background(
+                Brush.verticalGradient(0f to Color(0x9410181B), .3f to Color.Transparent, .62f to Color.Transparent, 1f to background),
+            ))
+        }
+        Column(
+            Modifier.fillMaxWidth().then(if (showArt) Modifier.height(heroHeight) else Modifier)
+                .padding(start = 20.dp, end = 20.dp, top = 5.dp, bottom = 12.dp),
+        ) {
+            if (brand) {
+                Row(
+                    Modifier.heightIn(min = 56.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                ) {
+                    AlphaGlyph(AlphaIcon.Brand, alphaAccent, Modifier.size(25.dp))
+                    Label("still.", size = 25, weight = FontWeight.SemiBold)
+                }
+            } else if (back != null) {
+                AlphaAction(AlphaIcon.Back, "Back", back)
+            }
+            if (showArt) {
+                androidx.compose.foundation.layout.Spacer(Modifier.weight(1f))
+            } else if (title != null) {
+                androidx.compose.foundation.layout.Spacer(Modifier.height(20.dp))
+            }
+            if (title != null) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (logo == null) {
+                        Label(title, size = 32, maxLines = 3, weight = FontWeight.SemiBold)
+                    } else {
+                        AsyncImage(
+                            model = logo,
+                            contentDescription = title,
+                            modifier = Modifier.fillMaxWidth(.8f).height(85.dp),
+                            contentScale = ContentScale.Fit,
+                            alignment = Alignment.BottomStart,
+                            onError = { onLogoError() },
+                        )
+                    }
+                    if (metadata.isNotEmpty()) Label(metadata, muted = true)
+                    Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                        if (onWatch != null) HeroButton("Watch", AlphaIcon.Play, true, onWatch)
+                        if (onEpisodes != null) HeroButton("Episodes", AlphaIcon.List, false, onEpisodes)
+                        if (onDetails != null) HeroButton("Details", AlphaIcon.Info, true, onDetails)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HeroButton(text: String, glyph: AlphaIcon, primary: Boolean, action: () -> Unit) {
+    val tint = if (primary) alphaOnAccent else foreground
+    val shape = if (primary) RoundedCornerShape(20.dp, 7.dp, 7.dp, 20.dp)
+        else RoundedCornerShape(7.dp, 20.dp, 20.dp, 7.dp)
+    Box(Modifier.heightIn(min = 48.dp).clickable(role = Role.Button, onClick = action), contentAlignment = Alignment.Center) {
+        Row(
+            Modifier.background(if (primary) alphaAccent else Color(0xFF29383A), shape)
+                .heightIn(min = 40.dp).padding(horizontal = 13.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            AlphaGlyph(glyph, tint, Modifier.size(17.dp))
+            BasicText(text, style = TextStyle(color = tint, fontSize = 13.sp, fontWeight = FontWeight.SemiBold))
+        }
+    }
+}
+
+@Composable
+private fun AlphaAction(glyph: AlphaIcon, description: String, onClick: () -> Unit) {
+    Box(
+        Modifier.size(48.dp).clip(RoundedCornerShape(20.dp)).background(Color(0xEB17272D))
+            .clickable(role = Role.Button, onClick = onClick).semantics { contentDescription = description },
+        contentAlignment = Alignment.Center,
+    ) {
+        AlphaGlyph(glyph, foreground, Modifier.size(21.dp))
     }
 }
 
@@ -474,12 +709,20 @@ private fun ArtworkSettings(
     configured: Boolean,
     error: Boolean,
     saving: Boolean,
+    blur: Boolean,
+    onBlur: (Boolean) -> Unit,
     onPlaybackTest: (() -> Unit)?,
     save: (String) -> Unit,
 ) {
     var value by remember { mutableStateOf("") }
-    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Label("TMDB artwork", size = 21)
+    Column(
+        Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(20.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Label("Settings", size = 32, weight = FontWeight.SemiBold)
+        Label("Sources", size = 20, weight = FontWeight.SemiBold)
+        Label("AniKoto · native playback unavailable", muted = true)
+        Label("TMDB artwork", size = 20, weight = FontWeight.SemiBold)
         Label(
             if (configured) "Artwork token configured" else "Enter a TMDB API Read Access Token to show artwork.",
             muted = true,
@@ -521,7 +764,7 @@ private fun Input(value: String, change: (String) -> Unit, hint: String, secret:
 
 @Composable
 private fun Poster(url: String?, modifier: Modifier) {
-    Box(modifier.background(panel)) {
+    Box(modifier.clip(RoundedCornerShape(10.dp)).background(panel)) {
         if (url != null) {
             AsyncImage(url, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
         }
@@ -551,11 +794,12 @@ private fun Label(
     size: Int = 15,
     muted: Boolean = false,
     maxLines: Int = Int.MAX_VALUE,
+    weight: FontWeight = FontWeight.Normal,
 ) {
     BasicText(
         text,
         modifier,
-        style = TextStyle(color = if (muted) secondary else foreground, fontSize = size.sp),
+        style = TextStyle(color = if (muted) secondary else foreground, fontSize = size.sp, fontWeight = weight),
         maxLines = maxLines,
         overflow = TextOverflow.Ellipsis,
     )
