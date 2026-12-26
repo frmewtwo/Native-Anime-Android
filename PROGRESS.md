@@ -12,9 +12,10 @@ The independent project has a Kotlin/Compose shell, a Rust library, UniFFI Kotli
 | Gradle configuration | Gradle 9.6.0 offline help passed from Android |
 | Kotlin and Jetpack Compose compilation | Passed in the minified ARM64 build's Kotlin compilation task |
 | ARM64-v8a Rust and UniFFI code generation | Passed in CI |
-| Android lint | Pending the complete build |
-| ARM64 APK signing and ELF/ZIP 16 KiB checks | Pending after the narrow R8 fix |
-| Runtime native round trip and cancellation | Emulator run pending |
+| Android lint | Passed in the ARM64 build |
+| ARM64 APK signing and ELF/ZIP 16 KiB checks | Passed for all three packaged native libraries |
+| Runtime native round trip | Minified app launch check queued on the 16 KiB emulator |
+| Instrumented cancellation test | Retained for the debug test variant outside the minimum release gate |
 | POCO install and 16 KiB runtime | Pending physical/emulator evidence |
 | User-facing artwork and playback | Later phases |
 
@@ -42,3 +43,5 @@ The original Alpha 04 references are still missing from the shared workspace. Fu
 The ARM64 build completed Rust compilation, binding generation, and Kotlin/Compose compilation. R8 stopped before packaging on four desktop AWT references from JNA. Commit `73673d1` suppresses those four warnings only. The next run verifies APK assembly/signing, 16 KiB ELF/ZIP alignment, and a real Kotlin-to-Rust call with the smoke test. MPV/FFmpeg, performance benchmarks, Baseline Profiles, advanced caching, production optimization, and UI polish are outside this phase. [Build that exposed R8 failure](https://github.com/frmewtwo/Native-Anime-Android/actions/runs/51842019779) · [Corrected build](https://github.com/frmewtwo/Native-Anime-Android/actions/runs/51843019207)
 
 The smaller emulator partition and unused-NDK cleanup resolved the hosted runner's disk failure. The Android 16 emulator booted and passed the `PAGE_SIZE = 16384` assertion. The production app variant passed R8 on that runner. Instrumentation APK shrinking exposed two absent AndroidX Test annotations, so the test configuration now supplies the Error Prone annotations jar. The ARM64 packaging job assembles only the APK it publishes. The current run checks both artifacts on the same revision. [16 KiB boot and test build log](https://github.com/frmewtwo/Native-Anime-Android/actions/runs/51843580433) · [Current ARM64 and smoke run](https://github.com/frmewtwo/Native-Anime-Android/actions/runs/51845432233)
+
+The ARM64 job produced a 2 MiB minified APK at `11a9d7a`, signed with the CI smoke key. APK signature and ZIP alignment passed. ELF checks passed for the Rust core, JNA dispatch and AndroidX graphics path library. The downloaded APK matched the published checksum. The POCO has yet to run this build. The minimum runtime gate now installs the minified emulator variant, launches it, and asserts the UI received protocol 1 from a real Rust call. This avoids shrinking a second app solely to host the test harness. [Verified ARM64 artifact](https://github.com/frmewtwo/Native-Anime-Android/actions/runs/51845432233) · [Direct native smoke](https://github.com/frmewtwo/Native-Anime-Android/actions/runs/51900632760)
