@@ -1,0 +1,195 @@
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::{
+    collections::HashMap,
+    fs::{self, File, OpenOptions},
+    hash::{DefaultHasher, Hash, Hasher},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, OnceLock, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+
+const DIRECTORY: &str = "catalog-v1";
+const ENTRY_LIMIT: usize = 256 * 1024;
+const FILE_LIMIT: usize = 128;
+static DIRECTORY_ROOT: OnceLock<PathBuf> = OnceLock::new();
+static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
+static WRITES: Mutex<()> = Mutex::new(());
+static REQUESTS: OnceLock<Mutex<HashMap<String, Weak<AsyncMutex<()>>>>> = OnceLock::new();
+
+#[uniffi::export]
+pub fn configure_catalog_cache(cache_dir: String) {
+    let root = PathBuf::from(cache_dir);
+    if root.is_absolute() {
+        let _ = DIRECTORY_ROOT.set(root.join(DIRECTORY));
+    }
+}
+
+pub(crate) async fn request(key: &str) -> OwnedMutexGuard<()> {
+    let gate = {
+        let mut requests = REQUESTS
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap();
+        if let Some(gate) = requests.get(key).and_then(Weak::upgrade) {
+            gate
+        } else {
+            requests.retain(|_, gate| gate.strong_count() > 0);
+            let gate = Arc::new(AsyncMutex::new(()));
+            requests.insert(key.to_owned(), Arc::downgrade(&gate));
+            gate
+        }
+    };
+    gate.lock_owned().await
+}
+
+pub(crate) async fn get<T: DeserializeOwned + Send + 'static>(key: &str) -> Option<(T, Duration)> {
+    let root = DIRECTORY_ROOT.get()?;
+    let key = key.to_owned();
+    tokio::task::spawn_blocking(move || read(root, &key, timestamp()?))
+        .await
+        .ok()
+        .flatten()
+}
+
+pub(crate) async fn put<T: Serialize + Send + 'static>(key: &str, value: T, lifetime: Duration) {
+    if let Some(root) = DIRECTORY_ROOT.get() {
+        let key = key.to_owned();
+        let _ = tokio::task::spawn_blocking(move || {
+            let Some(now) = timestamp() else { return };
+            let Some(expires) = now.checked_add(lifetime.as_secs()) else {
+                return;
+            };
+            let _ = write(root, &key, value, now, expires);
+        })
+        .await;
+    }
+}
+
+fn timestamp() -> Option<u64> {
+    Some(SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs())
+}
+
+#[derive(Serialize, Deserialize)]
+struct Stored<T> {
+    key: String,
+    created: u64,
+    expires: u64,
+    value: T,
+}
+
+pub(crate) fn fingerprint(value: impl Hash) -> u64 {
+    let mut hash = DefaultHasher::new();
+    value.hash(&mut hash);
+    hash.finish()
+}
+
+fn path_for(root: &Path, key: &str) -> PathBuf {
+    root.join(format!("{:016x}.json", fingerprint(key)))
+}
+
+fn read<T: DeserializeOwned>(root: &Path, key: &str, now: u64) -> Option<(T, Duration)> {
+    let mut data = Vec::new();
+    File::open(path_for(root, key))
+        .ok()?
+        .take(ENTRY_LIMIT as u64 + 1)
+        .read_to_end(&mut data)
+        .ok()?;
+    if data.len() > ENTRY_LIMIT {
+        return None;
+    }
+    let entry: Stored<T> = serde_json::from_slice(&data).ok()?;
+    if entry.key != key || now < entry.created || now >= entry.expires {
+        return None;
+    }
+    Some((entry.value, Duration::from_secs(entry.expires - now)))
+}
+
+fn write<T: Serialize>(
+    root: &Path,
+    key: &str,
+    value: T,
+    created: u64,
+    expires: u64,
+) -> std::io::Result<()> {
+    let data = serde_json::to_vec(&Stored {
+        key: key.to_owned(),
+        created,
+        expires,
+        value,
+    })?;
+    if data.len() > ENTRY_LIMIT {
+        return Ok(());
+    }
+    let _write = WRITES.lock().unwrap();
+    fs::create_dir_all(root)?;
+    let target = path_for(root, key);
+    let temp = root.join(format!(
+        "{}-{}.partial",
+        std::process::id(),
+        NEXT_FILE.fetch_add(1, Ordering::Relaxed),
+    ));
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&temp)?;
+    let result = file.write_all(&data);
+    drop(file);
+    if let Err(error) = result.and_then(|()| fs::rename(&temp, &target)) {
+        let _ = fs::remove_file(temp);
+        return Err(error);
+    }
+
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(root)?.filter_map(Result::ok) {
+        let path = entry.path();
+        match path.extension().and_then(|ext| ext.to_str()) {
+            Some("json") => {
+                entries.push((
+                    entry
+                        .metadata()
+                        .and_then(|metadata| metadata.modified())
+                        .ok(),
+                    path,
+                ));
+            }
+            Some("partial") => {
+                let _ = fs::remove_file(path);
+            }
+            _ => {}
+        }
+    }
+    let excess = entries.len().saturating_sub(FILE_LIMIT);
+    if excess > 0 {
+        entries.sort_unstable();
+        for (_, path) in entries.into_iter().take(excess) {
+            let _ = fs::remove_file(path);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_only_exact_unexpired_entries_including_negative_results() {
+        let root = std::env::temp_dir().join(format!("still-cache-test-{}", std::process::id()));
+        write(&root, "artwork", None::<u32>, 100, 130).unwrap();
+        assert_eq!(
+            read::<Option<u32>>(&root, "artwork", 129),
+            Some((None, Duration::from_secs(1))),
+        );
+        assert!(read::<Option<u32>>(&root, "artwork", 130).is_none());
+        assert!(read::<Option<u32>>(&root, "artwork", 99).is_none());
+        assert!(read::<Option<u32>>(&root, "different", 101).is_none());
+        fs::write(path_for(&root, "artwork"), b"truncated").unwrap();
+        assert!(read::<Option<u32>>(&root, "artwork", 101).is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+}

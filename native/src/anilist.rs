@@ -1,6 +1,10 @@
-use crate::network::{self, CatalogError, Origin};
+use crate::{
+    cache,
+    network::{self, CatalogError, Origin},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::time::Duration;
 
 const DISCOVERY_QUERY: &str = r#"
 query Discovery($season: MediaSeason!, $year: Int!) {
@@ -268,18 +272,31 @@ impl From<DetailsResponse> for Details {
     }
 }
 
-async fn graphql<T: serde::de::DeserializeOwned>(body: Value) -> Result<T, CatalogError> {
+async fn graphql<T: serde::de::DeserializeOwned + Send + 'static>(
+    body: Value,
+    persisted: bool,
+) -> Result<T, CatalogError> {
+    let key = format!("anilist:{}", cache::fingerprint(body.to_string()));
+    let _request = cache::request(&key).await;
+    if persisted && let Some((data, _)) = cache::get::<T>(&key).await {
+        return Ok(data);
+    }
     let request = network::client()?.post(ENDPOINT).json(&body);
-    let response: Response<T> = network::json(Origin::AniList, request).await?;
+    let response: Response<Value> = network::json(Origin::AniList, request).await?;
     if !response.errors.is_empty() {
         return Err(CatalogError::InvalidResponse);
     }
-    response.data.ok_or(CatalogError::Unavailable)
+    let data = response.data.ok_or(CatalogError::Unavailable)?;
+    let parsed = T::deserialize(&data).map_err(|_| CatalogError::InvalidResponse)?;
+    if persisted {
+        cache::put(&key, data, Duration::from_secs(15 * 60)).await;
+    }
+    Ok(parsed)
 }
 
 #[uniffi::export(async_runtime = "tokio")]
 pub async fn load_discovery(season: Season, year: u16) -> Result<Discovery, CatalogError> {
-    graphql(discovery_request(season, year)).await
+    graphql(discovery_request(season, year), true).await
 }
 
 #[uniffi::export(async_runtime = "tokio")]
@@ -289,10 +306,13 @@ pub async fn search_anime(query: String, page: u32) -> Result<SearchResults, Cat
         #[serde(rename = "Page")]
         page: SearchResults,
     }
-    let data: SearchData = graphql(json!({
-        "query": SEARCH_QUERY,
-        "variables": { "search": query.trim(), "page": page.max(1) },
-    }))
+    let data: SearchData = graphql(
+        json!({
+            "query": SEARCH_QUERY,
+            "variables": { "search": query.trim(), "page": page.max(1) },
+        }),
+        false,
+    )
     .await?;
     Ok(data.page)
 }
@@ -304,10 +324,13 @@ pub async fn load_anime(id: u32) -> Result<Details, CatalogError> {
         #[serde(rename = "Media")]
         media: Option<DetailsResponse>,
     }
-    let data: DetailsData = graphql(json!({
-        "query": DETAILS_QUERY,
-        "variables": { "id": id },
-    }))
+    let data: DetailsData = graphql(
+        json!({
+            "query": DETAILS_QUERY,
+            "variables": { "id": id },
+        }),
+        true,
+    )
     .await?;
     data.media
         .map(Details::from)

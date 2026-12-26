@@ -62,6 +62,7 @@ import uniffi.native_anime_core.Details
 import uniffi.native_anime_core.Discovery
 import uniffi.native_anime_core.Season
 import uniffi.native_anime_core.Titles
+import uniffi.native_anime_core.configureCatalogCache
 import uniffi.native_anime_core.loadAnime
 import uniffi.native_anime_core.loadArtwork
 import uniffi.native_anime_core.loadDiscovery
@@ -79,6 +80,7 @@ internal fun CatalogApp(onPlaybackTest: (() -> Unit)? = null) {
     val credential = remember(context.applicationContext) { ArtworkCredential(context.applicationContext) }
     val scope = rememberCoroutineScope()
     var token by remember { mutableStateOf("") }
+    var catalogReady by remember { mutableStateOf(false) }
     var settings by rememberSaveable { mutableStateOf(false) }
     var searching by rememberSaveable { mutableStateOf(false) }
     var animeId by rememberSaveable { mutableStateOf<Long?>(null) }
@@ -91,10 +93,12 @@ internal fun CatalogApp(onPlaybackTest: (() -> Unit)? = null) {
     var homeRetry by remember { mutableIntStateOf(0) }
 
     LaunchedEffect(credential) {
+        withContext(Dispatchers.IO) { configureCatalogCache(context.cacheDir.absolutePath) }
+        catalogReady = true
         token = withContext(Dispatchers.IO) { runCatching { credential.read() }.getOrDefault("") }
     }
-    LaunchedEffect(homeRetry) {
-        if (home != null) return@LaunchedEffect
+    LaunchedEffect(catalogReady, homeRetry) {
+        if (!catalogReady || home != null) return@LaunchedEffect
         homeError = false
         home = catalogCall {
             val today = LocalDate.now()
@@ -166,7 +170,7 @@ internal fun CatalogApp(onPlaybackTest: (() -> Unit)? = null) {
                     }
                 }
             }
-            animeId != null -> DetailsScreen(
+            animeId != null && catalogReady -> DetailsScreen(
                 id = requireNotNull(animeId).toUInt(),
                 token = token,
                 open = { animeId = it.toLong() },
@@ -174,7 +178,7 @@ internal fun CatalogApp(onPlaybackTest: (() -> Unit)? = null) {
                     posters.cache(id, url)
                 },
             )
-            searching -> SearchScreen(query, { query = it }, posters) { animeId = it.toLong() }
+            searching && catalogReady -> SearchScreen(query, { query = it }, posters) { animeId = it.toLong() }
             else -> HomeScreen(home, homeError, { homeRetry++ }, posters) { animeId = it.toLong() }
         }
     }
