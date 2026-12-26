@@ -8,6 +8,7 @@ use std::{
 use tokio::sync::Semaphore;
 
 const BODY_LIMIT: usize = 2 * 1024 * 1024;
+const ATTEMPT_BUDGET: Duration = Duration::from_secs(10);
 static CLIENT: OnceLock<Result<Client, reqwest::Error>> = OnceLock::new();
 static ANILIST: Budget = Budget::new(24);
 static TMDB: Budget = Budget::new(30);
@@ -76,8 +77,9 @@ impl Budget {
     }
 
     fn cool_down(&self, seconds: u64) {
-        self.state.lock().unwrap().1 =
-            Some(Instant::now() + Duration::from_secs(seconds.clamp(1, 600)));
+        let until = Instant::now() + Duration::from_secs(seconds.clamp(1, 600));
+        let mut state = self.state.lock().unwrap();
+        state.1 = Some(state.1.map_or(until, |previous| previous.max(until)));
     }
 }
 
@@ -89,7 +91,7 @@ pub(crate) fn client() -> Result<&'static Client, CatalogError> {
                 .https_only(true)
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(3))
-                .timeout(Duration::from_secs(10))
+                .timeout(ATTEMPT_BUDGET)
                 .build()
         })
         .as_ref()
@@ -104,13 +106,60 @@ pub(crate) async fn json<T: DeserializeOwned>(
         Origin::AniList => &ANILIST,
         Origin::Tmdb => &TMDB,
     };
+    // Callers submit read-only GETs and AniList query POSTs. A retry is safe for these operations.
+    let retry = request.try_clone();
+    tokio::time::timeout(ATTEMPT_BUDGET, async {
+        match fetch(budget, request).await {
+            Err(FetchError::Transient(error)) => {
+                let Some(retry) = retry else {
+                    return Err(error);
+                };
+                tokio::time::sleep(Duration::from_millis(220)).await;
+                fetch(budget, retry).await.map_err(FetchError::into_catalog)
+            }
+            result => result.map_err(FetchError::into_catalog),
+        }
+    })
+    .await
+    .map_err(|_| CatalogError::Offline)?
+}
+
+enum FetchError {
+    Permanent(CatalogError),
+    Transient(CatalogError),
+}
+
+impl FetchError {
+    fn into_catalog(self) -> CatalogError {
+        match self {
+            Self::Permanent(error) | Self::Transient(error) => error,
+        }
+    }
+}
+
+impl From<CatalogError> for FetchError {
+    fn from(error: CatalogError) -> Self {
+        Self::Permanent(error)
+    }
+}
+
+async fn fetch<T: DeserializeOwned>(
+    budget: &Budget,
+    request: RequestBuilder,
+) -> Result<T, FetchError> {
     let _permit = budget
         .slots
         .acquire()
         .await
         .map_err(|_| CatalogError::Unavailable)?;
     budget.admit()?;
-    let mut response = request.send().await.map_err(|_| CatalogError::Offline)?;
+    let mut response = request.send().await.map_err(|error| {
+        if error.is_connect() || error.is_timeout() {
+            FetchError::Transient(CatalogError::Offline)
+        } else {
+            FetchError::Permanent(CatalogError::Offline)
+        }
+    })?;
     match response.status() {
         StatusCode::TOO_MANY_REQUESTS => {
             let seconds = response
@@ -119,10 +168,15 @@ pub(crate) async fn json<T: DeserializeOwned>(
                 .and_then(|value| value.to_str().ok()?.parse().ok())
                 .unwrap_or(60);
             budget.cool_down(seconds);
-            return Err(CatalogError::RateLimited);
+            return Err(CatalogError::RateLimited.into());
         }
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => return Err(CatalogError::Unauthorized),
-        status if !status.is_success() => return Err(CatalogError::Unavailable),
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+            return Err(CatalogError::Unauthorized.into());
+        }
+        StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT => {
+            return Err(FetchError::Transient(CatalogError::Unavailable));
+        }
+        status if !status.is_success() => return Err(CatalogError::Unavailable.into()),
         _ => {}
     }
 
@@ -130,14 +184,37 @@ pub(crate) async fn json<T: DeserializeOwned>(
         .content_length()
         .is_some_and(|length| length > BODY_LIMIT as u64)
     {
-        return Err(CatalogError::InvalidResponse);
+        return Err(CatalogError::InvalidResponse.into());
     }
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| CatalogError::Offline)? {
         if chunk.len() > BODY_LIMIT - body.len() {
-            return Err(CatalogError::InvalidResponse);
+            return Err(CatalogError::InvalidResponse.into());
         }
         body.extend_from_slice(&chunk);
     }
-    serde_json::from_slice(&body).map_err(|_| CatalogError::InvalidResponse)
+    serde_json::from_slice(&body).map_err(|_| CatalogError::InvalidResponse.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn later_response_cannot_shorten_server_cooldown() {
+        let budget = Budget::new(2);
+        budget.cool_down(120);
+        let original = budget.state.lock().unwrap().1;
+        budget.cool_down(1);
+        assert_eq!(budget.state.lock().unwrap().1, original);
+        assert!(matches!(budget.admit(), Err(CatalogError::RateLimited)));
+    }
+
+    #[test]
+    fn admission_stops_at_request_budget() {
+        let budget = Budget::new(2);
+        assert!(budget.admit().is_ok());
+        assert!(budget.admit().is_ok());
+        assert!(matches!(budget.admit(), Err(CatalogError::RateLimited)));
+    }
 }

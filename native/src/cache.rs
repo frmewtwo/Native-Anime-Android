@@ -70,6 +70,17 @@ pub(crate) async fn put<T: Serialize + Send + 'static>(key: &str, value: T, life
     }
 }
 
+pub(crate) async fn remove(key: &str) {
+    if let Some(root) = DIRECTORY_ROOT.get() {
+        let path = path_for(root, key);
+        let _ = tokio::task::spawn_blocking(move || {
+            let _write = WRITES.lock().unwrap();
+            let _ = fs::remove_file(path);
+        })
+        .await;
+    }
+}
+
 fn timestamp() -> Option<u64> {
     Some(SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs())
 }

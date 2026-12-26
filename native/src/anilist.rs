@@ -4,7 +4,15 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{
+    collections::VecDeque,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+
+const SEARCH_CACHE_LIMIT: usize = 16;
+const SEARCH_CACHE_TTL: Duration = Duration::from_secs(60);
+static SEARCH_CACHE: Mutex<VecDeque<(String, Instant, Value)>> = Mutex::new(VecDeque::new());
 
 const DISCOVERY_QUERY: &str = r#"
 query Discovery($season: MediaSeason!, $year: Int!) {
@@ -276,10 +284,19 @@ async fn graphql<T: serde::de::DeserializeOwned + Send + 'static>(
     body: Value,
     persisted: bool,
 ) -> Result<T, CatalogError> {
-    let key = format!("anilist:{}", cache::fingerprint(body.to_string()));
+    let key = format!("anilist:{body}");
     let _request = cache::request(&key).await;
-    if persisted && let Some((data, _)) = cache::get::<T>(&key).await {
-        return Ok(data);
+    if persisted {
+        if let Some((data, _)) = cache::get::<T>(&key).await {
+            return Ok(data);
+        }
+    } else {
+        let mut search = SEARCH_CACHE.lock().unwrap();
+        let now = Instant::now();
+        search.retain(|(_, inserted, _)| now.duration_since(*inserted) < SEARCH_CACHE_TTL);
+        if let Some((_, _, data)) = search.iter().find(|(entry, _, _)| entry == &key) {
+            return T::deserialize(data).map_err(|_| CatalogError::InvalidResponse);
+        }
     }
     let request = network::client()?.post(ENDPOINT).json(&body);
     let response: Response<Value> = network::json(Origin::AniList, request).await?;
@@ -290,6 +307,12 @@ async fn graphql<T: serde::de::DeserializeOwned + Send + 'static>(
     let parsed = T::deserialize(&data).map_err(|_| CatalogError::InvalidResponse)?;
     if persisted {
         cache::put(&key, data, Duration::from_secs(15 * 60)).await;
+    } else {
+        let mut search = SEARCH_CACHE.lock().unwrap();
+        if search.len() >= SEARCH_CACHE_LIMIT {
+            search.pop_front();
+        }
+        search.push_back((key, Instant::now(), data));
     }
     Ok(parsed)
 }

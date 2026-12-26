@@ -195,7 +195,7 @@ async fn lookup_artwork(
     let result = if let Some(entry) = reviewed.iter().find(|entry| entry.anilist_id == anime.id) {
         reviewed_artwork(entry, token).await?
     } else {
-        find_artwork(&anime, token, full).await?
+        find_artwork(&anime, token, full, &poster_key).await?
     };
     let ttl = Duration::from_secs(24 * 3600 * if result.is_some() { 30 } else { 1 });
     remember_artwork(anime.id, full, result.clone(), ttl);
@@ -276,11 +276,118 @@ async fn reviewed_artwork(entry: &Reviewed, token: &str) -> Result<Option<Artwor
     }))
 }
 
+#[derive(Clone, Deserialize, Serialize)]
+enum VerifiedLocator {
+    Movie {
+        id: u32,
+        poster: Option<String>,
+    },
+    Season {
+        id: u32,
+        number: u32,
+        premiere: Option<String>,
+        episode_count: u32,
+        poster: Option<String>,
+    },
+}
+
 async fn find_artwork(
     anime: &Details,
     token: &str,
     full: bool,
+    poster_key: &str,
 ) -> Result<Option<Artwork>, CatalogError> {
+    let key = format!(
+        "tmdb:identity:1:{}:{:016x}",
+        anime.id,
+        cache::fingerprint((
+            &anime.title.native,
+            &anime.title.english,
+            &anime.title.romaji,
+            &anime.synonyms,
+            &anime.format,
+            anime.start_date.year,
+            anime.start_date.month,
+            anime.start_date.day,
+            anime.episodes,
+            anime.has_prequel,
+        )),
+    );
+    let selected = match cache::get::<VerifiedLocator>(&key).await {
+        Some((locator, _)) => locator,
+        None => {
+            let Some(locator) = resolve_locator(anime, token).await? else {
+                return Ok(None);
+            };
+            cache::put(&key, locator.clone(), Duration::from_secs(30 * 24 * 3600)).await;
+            locator
+        }
+    };
+    let (poster, stills) = match selected {
+        VerifiedLocator::Movie { poster, .. } => (poster, Vec::new()),
+        VerifiedLocator::Season {
+            id,
+            number,
+            premiere,
+            episode_count,
+            poster,
+        } => {
+            let stills = if full
+                && full_episode_map(
+                    anime.episodes,
+                    episode_count,
+                    premiere
+                        .as_ref()
+                        .is_some_and(|date| date_string(&anime.start_date).as_ref() == Some(date)),
+                ) {
+                let season: TvSeason =
+                    tmdb(&format!("{API}/tv/{id}/season/{number}"), token, &[]).await?;
+                if season.season_number != number || season.air_date != premiere {
+                    cache::remove(&key).await;
+                    cache::remove(poster_key).await;
+                    return Ok(None);
+                }
+                if Some(season.episodes.len() as u32) == anime.episodes
+                    && season
+                        .episodes
+                        .iter()
+                        .enumerate()
+                        .all(|(index, ep)| ep.episode_number == index as u32 + 1)
+                {
+                    season.episodes
+                } else {
+                    // Still images require an exact episode crosswalk, even for a matched season.
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+            (poster, stills)
+        }
+    };
+    let config = configuration(token).await?;
+    Ok(Some(Artwork {
+        poster: image(&config.poster_sizes, "w342", poster.as_deref()),
+        backdrop: None,
+        logo: None,
+        episodes: stills
+            .into_iter()
+            .filter_map(|episode| {
+                image(&config.still_sizes, "w300", episode.still_path.as_deref()).map(|url| {
+                    EpisodeArtwork {
+                        number: episode.episode_number,
+                        url,
+                    }
+                })
+            })
+            .collect(),
+    }))
+}
+
+async fn resolve_locator(
+    anime: &Details,
+    token: &str,
+) -> Result<Option<VerifiedLocator>, CatalogError> {
     let movie = match anime.format.as_deref() {
         Some("MOVIE") => true,
         Some("TV" | "TV_SHORT") => false,
@@ -346,82 +453,49 @@ async fn find_artwork(
         return Ok(None);
     }
     let (id, candidate) = matches.into_iter().next().unwrap();
-    let (poster, stills) = if movie {
-        (candidate.poster_path, Vec::new())
-    } else {
-        let show: TvShow = tmdb(&format!("{API}/tv/{id}"), token, &[]).await?;
-        let seasons: Vec<_> = show
-            .seasons
-            .into_iter()
-            .filter(|season| {
-                season.season_number > 0
-                    && date.as_deref().map_or_else(
-                        || {
-                            !sequel
-                                && season.season_number == 1
-                                && season.air_date.as_deref().is_some_and(|value| {
-                                    value.get(..4) == Some(year.to_string().as_str())
-                                })
-                        },
-                        |date| season.air_date.as_deref() == Some(date),
-                    )
-                    && (season.episode_count == 0
-                        || anime
-                            .episodes
-                            .is_none_or(|count| count == season.episode_count))
-            })
-            .collect();
-        if seasons.len() != 1 {
-            return Ok(None);
-        }
-        let season = &seasons[0];
-        let poster = season.poster_path.clone().or_else(|| {
-            (season.season_number == 1)
-                .then_some(show.poster_path)
-                .flatten()
-        });
-        let stills =
-            if full && full_episode_map(anime.episodes, season.episode_count, date.is_some()) {
-                let detail: TvSeason = tmdb(
-                    &format!("{API}/tv/{id}/season/{}", season.season_number),
-                    token,
-                    &[],
+    if movie {
+        return Ok(Some(VerifiedLocator::Movie {
+            id,
+            poster: candidate.poster_path,
+        }));
+    }
+    let show: TvShow = tmdb(&format!("{API}/tv/{id}"), token, &[]).await?;
+    let seasons: Vec<_> = show
+        .seasons
+        .into_iter()
+        .filter(|season| {
+            season.season_number > 0
+                && date.as_deref().map_or_else(
+                    || {
+                        !sequel
+                            && season.season_number == 1
+                            && season.air_date.as_deref().is_some_and(|value| {
+                                value.get(..4) == Some(year.to_string().as_str())
+                            })
+                    },
+                    |date| season.air_date.as_deref() == Some(date),
                 )
-                .await?;
-                if detail.season_number == season.season_number
-                    && detail.air_date == season.air_date
-                    && Some(detail.episodes.len() as u32) == anime.episodes
-                    && detail
+                && (season.episode_count == 0
+                    || anime
                         .episodes
-                        .iter()
-                        .enumerate()
-                        .all(|(index, ep)| ep.episode_number == index as u32 + 1)
-                {
-                    detail.episodes
-                } else {
-                    Vec::new()
-                }
-            } else {
-                Vec::new()
-            };
-        (poster, stills)
-    };
-    let config = configuration(token).await?;
-    Ok(Some(Artwork {
-        poster: image(&config.poster_sizes, "w342", poster.as_deref()),
-        backdrop: None,
-        logo: None,
-        episodes: stills
-            .into_iter()
-            .filter_map(|episode| {
-                image(&config.still_sizes, "w300", episode.still_path.as_deref()).map(|url| {
-                    EpisodeArtwork {
-                        number: episode.episode_number,
-                        url,
-                    }
-                })
-            })
-            .collect(),
+                        .is_none_or(|count| count == season.episode_count))
+        })
+        .collect();
+    if seasons.len() != 1 {
+        return Ok(None);
+    }
+    let season = &seasons[0];
+    let poster = season.poster_path.clone().or_else(|| {
+        (season.season_number == 1)
+            .then_some(show.poster_path)
+            .flatten()
+    });
+    Ok(Some(VerifiedLocator::Season {
+        id,
+        number: season.season_number,
+        premiere: season.air_date.clone(),
+        episode_count: season.episode_count,
+        poster,
     }))
 }
 
