@@ -317,6 +317,7 @@ private class Media3PlayerTransport(
     }
 }
 
+@OptIn(UnstableApi::class)
 private fun PlayerFitMode.toResizeMode(): Int = when (this) {
     PlayerFitMode.Fit -> AspectRatioFrameLayout.RESIZE_MODE_FIT
     PlayerFitMode.Crop -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM

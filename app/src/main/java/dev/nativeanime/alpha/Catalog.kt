@@ -330,7 +330,7 @@ private fun CatalogBody(
     content: @Composable () -> Unit,
 ) {
     val navigationVisible = animeId == null && !keyboardVisible
-    val frosted = navigationVisible && blur && Build.VERSION.SDK_INT >= 31
+    val frosted = navigationVisible && blur && Build.VERSION.SDK_INT >= 31 && Build.HARDWARE != "ranchu"
     val source = rememberGraphicsLayer()
     val filtered = rememberGraphicsLayer()
     val radius = with(LocalDensity.current) { 22.dp.toPx() }

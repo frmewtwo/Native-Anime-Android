@@ -167,3 +167,41 @@ Paused local development to migrate to the Antigravity Cloud Android environment
 
 - `.gemini/` (local agent config), `/artifacts/` (local APKs & scratch dumps), `native/target/`, `.gradle/`, `.kotlin/`, `**/build/`, `local.properties`, and all `*.jks`/`*.keystore` files are **not** committed on this branch.
 - Secret scan on staged/unstaged handover diffs returned no matches.
+
+## Cloud-Local Verification & Fixes (`agy/cloud-handover`) — 2026-12-26
+
+Switched routine development/builds to the cloud-local Linux VM (`4` cores, `15 GiB` RAM, `84 GiB` free disk; no `/dev/kvm`, so emulator smoke stays on GitHub Actions). Persistent setup is captured in `/home/antigravity/env-setup.sh` (Android SDK 37.1, Build Tools 36.0.0, NDK r28c, Rust Android targets, `cargo-ndk 4.1.2`, `ffmpeg`, local Google Maven Central mirror init script to avoid shared-IP `429` limits).
+
+### Changes Committed After Handover (`552b68f`)
+
+1. **`1403e18` — Alpha 09 parity, timeline track, landscape width, smoke timeout:**
+   - `Catalog.kt`: Fixed Home hero `Details` button to use the secondary right-rounded split pill with trailing chevron when `Watch` is present (and full pill rounding when solo), matching `design/reference/alpha09-screens/home.png`. Added `year · genre` on Home shelf cards and `year · genre / genre` on Search rows.
+   - `native/src/anilist.rs`: Added `genres` (`#[serde(default)]`) to `AnimeSummary`, `DISCOVERY_QUERY`, and `SEARCH_QUERY` (preserving AniList as default and TMDB as optional). `cargo fmt --all --check && cargo test --locked` passed (`10/10`).
+   - `PlayerControls.kt`: Drew the full inactive track and buffered segment in one aligned `Canvas` behind a transparent `Slider` inactive track.
+   - `AlphaSettings.kt`: Centered and constrained Settings list width to `680.dp` on wide/landscape screens.
+   - `Playback.kt`: Removed unnecessary safe-call warning on `WindowInsetsControllerCompat`.
+   - `scripts/smoke-android.sh`: Added `adb get-state` check and `timeout 20` around `uiautomator dump` so emulator disconnects fail fast.
+2. **`78f684e` — Persistent SQLite storage & lazy `libmpv` fallback contract:**
+   - `StillDatabase.kt`: Added WAL-mode indexed SQLite store (`episode_progress`, 500-row bounded `artwork_mappings`) with one-time migration from `playback_progress` `SharedPreferences` and daemon-executor async writes (`saveProgressAsync` / `markCompletedAsync`) so exit checkpoints survive composition disposal.
+   - `MpvFallback.kt`: Added lazy `mpv_still` JNI probe and `MpvFallbackPolicy` per `PLAN.md` §7 (no eager library load, no engine loop, clear-media scheme guard). Wired into `PlayerTransport.kt`, `Playback.kt`, and `AlphaSettings.kt` without modifying Media3 playback behavior.
+3. **Lint & emulator stability fixes (current commit):**
+   - `Playback.kt`: Added `@OptIn(UnstableApi::class)` on `PlayerFitMode.toResizeMode()`, resolving all 3 `UnsafeOptInUsageError` lint failures seen in both local lint and CI run `51950688742`.
+   - `Catalog.kt`: Excluded `Build.HARDWARE == "ranchu"` from continuous frosted `GraphicsLayer` blur (physical devices retain full Alpha 09 frosted blur). Both CI runs `51947098839` and `51950688742` passed protocol-1 native smoke, then lost `emulator-5554` 77–94s after launching `CatalogApp`.
+
+### Cloud-Local Verification Status
+
+- **ARM64 QA APK:** `app/build/outputs/apk/smoke/app-smoke.apk` (`9.9 MiB`, CI debug smoke signing key).
+  - `:app:assembleSmoke` (R8 minified + resource shrunk): **PASS**
+  - `:app:lintSmoke`: **PASS** (0 errors)
+  - `scripts/verify-apk.sh` (ZIP alignment, APK signature, 16 KiB ELF alignment for `libandroidx.graphics.path.so`, `libjnidispatch.so`, and `libnative_anime_core.so`): **PASS**
+  - Rust `cargo fmt --all --check && cargo test --locked`: **PASS** (`10/10`)
+- **CI Status:** Run `51950688742` (`1403e18`) caught the 3 `UnsafeOptInUsageError` lint errors (now fixed) and confirmed `emulator-5554` disconnected after `CatalogApp` launched. Next step: run `phase-0.yml` on `agy/cloud-handover` with `run_arm64=false`, `run_emulator=true` to verify the `ranchu` blur guard and inspect captured Alpha 09 emulator screenshots.
+
+### Remaining Gates (unchanged / owner-dependent)
+
+- Live AniKoto integration remains gated on the operator-approved native contract (`PLAN.md` §6).
+- Private release signing requires `STILL_KEYSTORE`, `STILL_KEYSTORE_PASSWORD`, `STILL_KEY_ALIAS`, `STILL_KEY_PASSWORD`.
+- Optional TMDB live verification requires an authorized TMDB token and reviewed hero entries.
+- Phase 5 native `libmpv` binary build/licensing review (`libmpv_still.so`) remains open.
+- Physical POCO X6 Pro runtime, frame-pacing, decoder, gesture, and memory checks remain pending owner testing.
+
