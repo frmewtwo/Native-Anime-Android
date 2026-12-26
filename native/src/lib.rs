@@ -1,3 +1,5 @@
+pub mod anilist;
+
 use std::sync::atomic::{AtomicU32, Ordering};
 
 uniffi::setup_scaffolding!();
