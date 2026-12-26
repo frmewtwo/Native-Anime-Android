@@ -43,7 +43,6 @@ android {
             matchingFallbacks += "release"
         }
     }
-    testBuildType = "smoke"
     sourceSets.named("main") {
         jniLibs.directories += layout.buildDirectory.dir("generated/native/jniLibs").get().asFile.path
         kotlin.directories += layout.buildDirectory.dir("generated/native/kotlin").get().asFile.path
@@ -62,5 +61,4 @@ dependencies {
     }
     androidTestImplementation(libs.test.runner)
     androidTestImplementation(libs.test.junit)
-    androidTestImplementation(libs.errorprone.annotations)
 }
