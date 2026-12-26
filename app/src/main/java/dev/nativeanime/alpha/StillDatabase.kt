@@ -154,6 +154,7 @@ internal class StillDatabase private constructor(context: Context) :
                 values,
                 SQLiteDatabase.CONFLICT_REPLACE,
             )
+            progressVersionFlow.value = progressVersionFlow.value + 1L
         }.onFailure { error ->
             Log.w(TAG, "Failed saving episode progress", error)
         }
@@ -189,14 +190,24 @@ internal class StillDatabase private constructor(context: Context) :
         }
     }
 
+    /**
+     * Returns the most recent unfinished episode per anime for ordinary Continue Watching.
+     * Synthetic QA fixtures and entries lacking a playable anime identity are excluded.
+     */
     fun continueWatching(limit: Int = 12): List<EpisodeProgress> = runCatching {
         val capped = limit.coerceIn(1, 50)
         readableDatabase.rawQuery(
             """
-            SELECT episode_key, anime_id, title, position_ms, duration_ms, completed, updated_at_ms
-            FROM episode_progress
-            WHERE completed = 0 AND position_ms > 0
-            ORDER BY updated_at_ms DESC
+            SELECT p.episode_key, p.anime_id, p.title, p.position_ms, p.duration_ms, p.completed, p.updated_at_ms
+            FROM episode_progress p
+            INNER JOIN (
+                SELECT anime_id, MAX(updated_at_ms) AS max_updated
+                FROM episode_progress
+                WHERE completed = 0 AND position_ms > 0 AND anime_id IS NOT NULL AND episode_key NOT LIKE 'fixture-%'
+                GROUP BY anime_id
+            ) latest ON p.anime_id = latest.anime_id AND p.updated_at_ms = latest.max_updated
+            WHERE p.completed = 0 AND p.position_ms > 0 AND p.anime_id IS NOT NULL AND p.episode_key NOT LIKE 'fixture-%'
+            ORDER BY p.updated_at_ms DESC
             LIMIT ?
             """.trimIndent(),
             arrayOf(capped.toString()),
@@ -218,6 +229,56 @@ internal class StillDatabase private constructor(context: Context) :
             }
         }
     }.getOrDefault(emptyList())
+
+    fun progressForAnime(animeId: Long): Map<String, EpisodeProgress> = runCatching {
+        readableDatabase.rawQuery(
+            """
+            SELECT episode_key, anime_id, title, position_ms, duration_ms, completed, updated_at_ms
+            FROM episode_progress
+            WHERE anime_id = ? AND episode_key NOT LIKE 'fixture-%'
+            """.trimIndent(),
+            arrayOf(animeId.toString()),
+        ).use { cursor ->
+            val result = HashMap<String, EpisodeProgress>(cursor.count)
+            while (cursor.moveToNext()) {
+                val row = EpisodeProgress(
+                    episodeKey = cursor.getString(0),
+                    animeId = if (cursor.isNull(1)) null else cursor.getLong(1),
+                    title = cursor.getString(2),
+                    positionMs = cursor.getLong(3),
+                    durationMs = cursor.getLong(4),
+                    completed = cursor.getInt(5) != 0,
+                    updatedAtMs = cursor.getLong(6),
+                )
+                result[row.episodeKey] = row
+            }
+            result
+        }
+    }.getOrDefault(emptyMap())
+
+    fun latestEpisodeForAnime(animeId: Long): EpisodeProgress? = runCatching {
+        readableDatabase.rawQuery(
+            """
+            SELECT episode_key, anime_id, title, position_ms, duration_ms, completed, updated_at_ms
+            FROM episode_progress
+            WHERE anime_id = ? AND completed = 0 AND position_ms > 0 AND episode_key NOT LIKE 'fixture-%'
+            ORDER BY updated_at_ms DESC
+            LIMIT 1
+            """.trimIndent(),
+            arrayOf(animeId.toString()),
+        ).use { cursor ->
+            if (!cursor.moveToFirst()) return@use null
+            EpisodeProgress(
+                episodeKey = cursor.getString(0),
+                animeId = if (cursor.isNull(1)) null else cursor.getLong(1),
+                title = cursor.getString(2),
+                positionMs = cursor.getLong(3),
+                durationMs = cursor.getLong(4),
+                completed = cursor.getInt(5) != 0,
+                updatedAtMs = cursor.getLong(6),
+            )
+        }
+    }.getOrNull()
 
     fun saveArtworkMapping(mapping: StoredArtworkMapping) {
         val values = ContentValues().apply {
@@ -275,6 +336,9 @@ internal class StillDatabase private constructor(context: Context) :
         private const val DATABASE_VERSION = 1
         private const val LEGACY_PREFS = "playback_progress"
         private const val LEGACY_MIGRATED_KEY = "__migrated_to_sqlite_v1"
+
+        private val progressVersionFlow = kotlinx.coroutines.flow.MutableStateFlow(0L)
+        val progressVersion: kotlinx.coroutines.flow.StateFlow<Long> = progressVersionFlow
 
         private val writeExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { task ->
             Thread(task, "still-db-writer").apply { isDaemon = true }

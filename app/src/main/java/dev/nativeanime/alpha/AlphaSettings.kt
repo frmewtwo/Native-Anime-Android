@@ -6,6 +6,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -14,6 +16,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
@@ -33,12 +37,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusEvent
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -74,14 +80,20 @@ internal fun artworkFailure(error: CatalogException): ArtworkConnection = when (
     else -> ArtworkConnection.Unavailable
 }
 
-private enum class SettingsPage(val title: String, val subtitle: String, val icon: AlphaIcon, val tile: Color) {
-    Playback("Playback", "Quality, engine, autoplay", AlphaIcon.Play, Color(0xFF34484E)),
-    Controls("Player controls", "Seek and screen fit", AlphaIcon.Sliders, Color(0xFF4D4035)),
-    Tracks("Audio & subtitles", "Preferred languages and subtitle size", AlphaIcon.Captions, Color(0xFF443D51)),
-    Sources("Sources", "AniKoto and optional TMDB artwork", AlphaIcon.Layers, Color(0xFF374840)),
-    Appearance("Appearance", "Motion and blur", AlphaIcon.Palette, Color(0xFF443D51)),
-    Storage("Storage", "Image and metadata cache", AlphaIcon.Storage, Color(0xFF34484E)),
-    About("About", "Version, credits and licenses", AlphaIcon.Info, Color(0xFF34484E)),
+private enum class SettingsPage(
+    val title: String,
+    val subtitle: String,
+    val icon: AlphaIcon,
+    val tile: Color,
+    val keywords: String,
+) {
+    Playback("Playback", "Quality, engine, autoplay", AlphaIcon.Play, Color(0xFF2D4349), "engine media3 exoplayer auto next autoplay episode"),
+    Controls("Player controls", "Gestures, seek and screen fit", AlphaIcon.Sliders, Color(0xFF473A30), "fit crop stretch side gestures double tap brightness volume"),
+    Tracks("Audio & subtitles", "Preferred languages and subtitle size", AlphaIcon.Captions, Color(0xFF3E384B), "audio language japanese english subtitles captions size small medium large"),
+    Sources("Sources", "AniList artwork and playback status", AlphaIcon.Layers, Color(0xFF2E433B), "anikoto anilist tmdb token api key artwork enhancement"),
+    Appearance("Appearance", "Motion and blur", AlphaIcon.Palette, Color(0xFF3E384B), "expressive motion reduced animations background blur glass"),
+    Storage("Storage", "Image and metadata cache", AlphaIcon.Storage, Color(0xFF2D4349), "clear cache disk image metadata memory storage"),
+    About("About", "Version, credits and licenses", AlphaIcon.Info, Color(0xFF2D4349), "still version credits licenses anilist tmdb media3"),
 }
 
 @Composable
@@ -149,7 +161,10 @@ internal fun AlphaSettings(
             )
         }
         for ((heading, entries) in groups) {
-            val filtered = entries.filter { query.isBlank() || "${it.title} ${it.subtitle}".contains(query.trim(), ignoreCase = true) }
+            val filtered = entries.filter {
+                val needle = query.trim()
+                needle.isEmpty() || "${it.title} ${it.subtitle} ${it.keywords}".contains(needle, ignoreCase = true)
+            }
             if (filtered.isNotEmpty()) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     SettingsText(heading, size = 13, weight = FontWeight.SemiBold, color = alphaAccent)
@@ -206,12 +221,8 @@ internal fun AlphaSettings(
             when (selection) {
                 SettingsPage.Playback -> {
                     StillStatusCard(
-                        title = "Media3 ExoPlayer · Auto quality",
-                        subtitle = if (MpvEngineBridge.isAvailable) {
-                            "Compatibility engine (libmpv) is packaged and available on decoder failure."
-                        } else {
-                            "Compatibility engine (libmpv) is not packaged in this build; Media3 handles all playback."
-                        },
+                        title = "Media3 ExoPlayer",
+                        subtitle = "Automatic adaptive quality.",
                     )
                     SettingsSwitch("Autoplay next episode", autoNext) {
                         autoNext = it
@@ -249,8 +260,8 @@ internal fun AlphaSettings(
                 }
                 SettingsPage.Sources -> {
                     StillStatusCard(
-                        title = "AniKoto · Native playback unavailable",
-                        subtitle = "Direct native stream access requires an operator-approved contract and authorized test episode (PLAN.md §6).",
+                        title = "Streaming unavailable",
+                        subtitle = "Playback is currently unavailable. Please try again later.",
                     )
                     SettingsText("Artwork", weight = FontWeight.SemiBold)
                     SettingsText("AniList artwork is included by default. TMDB can enhance verified matches when configured.", color = alphaMuted)
@@ -266,17 +277,33 @@ internal fun AlphaSettings(
                         }
                     }
                     if (changingToken) {
-                        SettingsField(
-                            value = tokenInput, onChange = { tokenInput = it.take(4096) },
-                            hint = "TMDB API read token", secret = true,
-                            modifier = Modifier.fillMaxWidth().background(alphaPanel, RoundedCornerShape(12.dp)).padding(12.dp),
-                        )
-                        if (tokenInput.isNotBlank() && !saving) SettingsButton("Validate and save") {
-                            val value = tokenInput.trim()
-                            tokenInput = ""
-                            scope.launch {
-                                result = onToken(value)
-                                changingToken = false
+                        val bringIntoView = remember { BringIntoViewRequester() }
+                        Column(
+                            Modifier.fillMaxWidth().bringIntoViewRequester(bringIntoView),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            SettingsField(
+                                value = tokenInput,
+                                onChange = { tokenInput = it.take(4096) },
+                                hint = "TMDB API read token",
+                                secret = true,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .onFocusEvent { focusState ->
+                                        if (focusState.isFocused) {
+                                            scope.launch { bringIntoView.bringIntoView() }
+                                        }
+                                    }
+                                    .background(alphaPanel, RoundedCornerShape(12.dp))
+                                    .padding(14.dp),
+                            )
+                            if (tokenInput.isNotBlank() && !saving) SettingsButton("Validate and save") {
+                                val value = tokenInput.trim()
+                                tokenInput = ""
+                                scope.launch {
+                                    result = onToken(value)
+                                    changingToken = false
+                                }
                             }
                         }
                     }
@@ -319,7 +346,7 @@ internal fun AlphaSettings(
                     result?.let { SettingsText(it, color = alphaMuted) }
                 }
                 SettingsPage.About -> {
-                    SettingsText("still. · Alpha 09", weight = FontWeight.SemiBold)
+                    SettingsText("still.", weight = FontWeight.SemiBold)
                     SettingsText("Anime metadata and default artwork provided by AniList.", color = alphaMuted)
                     SettingsText("This product uses the TMDB API but is not endorsed or certified by TMDB.", color = alphaMuted)
                     SettingsText("Playback powered by AndroidX Media3.", color = alphaMuted)
@@ -349,9 +376,13 @@ private fun languageLabel(code: String): String = when (code) {
     else -> "Auto"
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun Choices(entries: List<String>, selected: String, onSelect: (String) -> Unit) {
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
         entries.forEach { entry ->
             StillChip(label = entry, selected = entry == selected, onClick = { onSelect(entry) })
         }
@@ -382,7 +413,11 @@ private fun SettingsField(
     BasicTextField(
         value = value, onValueChange = onChange, modifier = modifier, singleLine = true,
         visualTransformation = if (secret) PasswordVisualTransformation() else VisualTransformation.None,
-        keyboardOptions = if (secret) KeyboardOptions(keyboardType = KeyboardType.Password) else KeyboardOptions.Default,
+        keyboardOptions = if (secret) {
+            KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done)
+        } else {
+            KeyboardOptions(imeAction = ImeAction.Search)
+        },
         textStyle = TextStyle(color = alphaInk, fontSize = 14.sp), cursorBrush = SolidColor(alphaAccent),
         decorationBox = { field ->
             Box {

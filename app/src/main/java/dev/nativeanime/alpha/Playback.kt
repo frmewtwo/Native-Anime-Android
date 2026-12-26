@@ -67,6 +67,7 @@ internal data class PlayableEpisode(
     val title: String,
     val uri: Uri,
     val subtitle: Uri? = null,
+    val animeId: Long? = null,
 )
 
 internal val TEST_EPISODES = (1..2).map { index ->
@@ -515,6 +516,7 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
                         database.markCompletedAsync(
                             episode.key,
                             durationMs = engine.duration.coerceAtLeast(0L),
+                            animeId = episode.animeId,
                             title = episode.title,
                         )
                     }
@@ -581,6 +583,7 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
                     episode.key,
                     positionMs = transport.positionMs.longValue,
                     durationMs = engine.duration.coerceAtLeast(0L),
+                    animeId = episode.animeId,
                     title = episode.title,
                 )
             }
@@ -685,6 +688,7 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
                     episode.key,
                     positionMs = transport.positionMs.longValue,
                     durationMs = transport.snapshot.durationMs,
+                    animeId = episode.animeId,
                     title = episode.title,
                 )
             }

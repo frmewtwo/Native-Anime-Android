@@ -1,5 +1,8 @@
 package dev.nativeanime.alpha
 
+import android.content.Context
+import android.content.SharedPreferences
+import android.os.Build
 import android.os.Bundle
 import android.util.Log
 import androidx.activity.ComponentActivity
@@ -16,6 +19,7 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -39,19 +43,32 @@ class MainActivity : ComponentActivity() {
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
         )
-        if (android.os.Build.VERSION.SDK_INT >= 29) {
+        if (Build.VERSION.SDK_INT >= 29) {
             window.isNavigationBarContrastEnforced = false
         }
         val smokeBuild = packageName.endsWith(".smoke")
         val nativeSmoke = smokeBuild && intent.getBooleanExtra("nativeSmoke", false)
         setContent {
+            val appearancePrefs = remember(applicationContext) {
+                applicationContext.getSharedPreferences("appearance", Context.MODE_PRIVATE)
+            }
+            var motion by remember { mutableStateOf(appearancePrefs.getBoolean("motion", true)) }
+            DisposableEffect(appearancePrefs) {
+                val listener = SharedPreferences.OnSharedPreferenceChangeListener { prefs, key ->
+                    if (key == "motion") motion = prefs.getBoolean("motion", true)
+                }
+                appearancePrefs.registerOnSharedPreferenceChangeListener(listener)
+                onDispose { appearancePrefs.unregisterOnSharedPreferenceChangeListener(listener) }
+            }
             var playbackTest by rememberSaveable {
                 mutableStateOf(smokeBuild && intent.getBooleanExtra("playbackSmoke", false))
             }
-            when {
-                nativeSmoke -> FoundationStatus()
-                playbackTest -> PlaybackScreen(TEST_EPISODES) { playbackTest = false }
-                else -> CatalogApp(onPlaybackTest = if (smokeBuild) ({ playbackTest = true }) else null)
+            StillTheme(motionEnabled = motion) {
+                when {
+                    nativeSmoke -> FoundationStatus()
+                    playbackTest -> PlaybackScreen(TEST_EPISODES) { playbackTest = false }
+                    else -> CatalogApp(onPlaybackTest = if (smokeBuild) ({ playbackTest = true }) else null)
+                }
             }
         }
     }
@@ -81,7 +98,7 @@ private fun FoundationStatus() {
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color(0xFF141416))
+            .background(StillColors.background)
             .windowInsetsPadding(WindowInsets.safeDrawing)
             .padding(24.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),

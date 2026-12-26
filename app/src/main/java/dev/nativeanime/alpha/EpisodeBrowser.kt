@@ -119,7 +119,6 @@ internal fun EpisodeBrowserRow(
         }
         item.positionMs > 0L -> "Resume from ${formatPlayerTime(item.positionMs)}"
         item.durationMs > 0L -> formatPlayerTime(item.durationMs)
-        item.isFixture -> "Local QA fixture"
         else -> null
     }
 
@@ -129,7 +128,7 @@ internal fun EpisodeBrowserRow(
             .stillSpringPress(interaction, pressedScale = 0.985f)
             .clip(RoundedCornerShape(14.dp))
             .background(containerColor)
-            .border(1.dp, borderColor, RoundedCornerShape(14.dp))
+            .then(if (item.isCurrent) Modifier.border(1.dp, borderColor, RoundedCornerShape(14.dp)) else Modifier)
             .clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),

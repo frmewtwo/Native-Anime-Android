@@ -240,4 +240,54 @@ Evolved Alpha 09 into a unified, Material 3 Expressive alpha candidate verified 
 - **Private release signing:** Requires owner-supplied `STILL_KEYSTORE`, `STILL_KEYSTORE_PASSWORD`, `STILL_KEY_ALIAS`, `STILL_KEY_PASSWORD`.
 - **Optional TMDB artwork:** Works strictly when an authorized token is configured; AniList remains the default metadata and artwork provider with no key required.
 
+## Final Alpha — Complete Corrections & Polish (`agy/cloud-handover`) — 2026-12-26
+
+Completed the targeted functional and visual fixes identified during physical testing on the POCO X6 Pro (keeping `main` untouched).
+
+### Key Changes
+
+- **Root `StillTheme` & fast AniList artwork (`MainActivity.kt`, `StillApplication.kt`, `Catalog.kt`):**
+  - Hoisted `StillTheme` (`MaterialExpressiveTheme` + `MotionScheme.expressive()`) to `MainActivity` root with live `SharedPreferences` observation for `motion`, covering both Catalog and standalone Playback.
+  - Configured Coil 3 with a shared `OkHttpClient` (`ConnectionPool(8, 5m)`, bounded dispatch `16` total / `6` per host on standard devices and `8` / `4` low-RAM, `6s` connect / `12s` read timeout, `retryOnConnectionFailure`), hardware bitmaps, `160 ms` crossfade, explicit `memoryCacheKey`/`diskCacheKey`, and non-blocking 2-item `enqueue` prefetch in shelves.
+- **Home hero scrolling & carousel (`Catalog.kt`):**
+  - Converted the Home hero into a `HorizontalPager` carousel (up to 5 featured titles) inside the single vertically scrolling `LazyColumn` with natural vertical drag priority, `55%` adaptive portrait height (`320..480 dp`), adaptive landscape height, and page indicator dots.
+- **Smoked-glass floating nav & iOS-style draggable pill (`AlphaChrome.kt`, `Catalog.kt`):**
+  - Removed the bright top specular border, hard outline, and hardcoded `316.dp` width.
+  - Derived `LocalCatalogBottomPadding` from the measured rendered capsule height + margins + nav bar insets.
+  - Preserved icons at large accessibility font scales; standardized `AlphaGlyph` paths on uniform geometric curves.
+  - Implemented horizontal drag pill tracking with `Animatable`, `VelocityTracker`, subtle drag scale (`1.045×`), interpolated icon/label tints, boundary haptics, cancel recovery, and commit on release.
+- **TMDB keyboard & expressive sheets (`AlphaSheet.kt`, `AlphaSettings.kt`):**
+  - Fixed keyboard occlusion with `SOFT_INPUT_ADJUST_RESIZE`, `imePadding()`, `navigationBarsPadding()`, `displayCutoutPadding()`, `BringIntoViewRequester`, and `ImeAction.Done` / `ImeAction.Search`.
+  - Added spring sheet entrance and velocity-aware vertical drag-to-dismiss handle.
+  - Wrapped `Choices` chips in `FlowRow` and added keyword search across nested preference pages.
+- **Player redesign & disabled control fix (`PlayerControls.kt`, `Playback.kt`):**
+  - Replaced `Slider` with a single-geometry expressive wavy `PlayerTimeline` (animated wave while playing when motion is enabled, flattens smoothly when paused/scrubbing/reduced motion, expanding pill thumb, aligned buffered track, tap-to-toggle remaining time, full progress semantics).
+  - Fixed missing `enabled = enabled` on `CompactToolButton` and `ToolButton`.
+  - Added `stillSpringPress` to `RoundIconButton` and `SeekStepButton`.
+  - Restricted diagnostic badges (`Video ready`, `Caption received`) strictly to QA fixture episodes and removed `"Test media"` and raw codec strings from ordinary playback UI.
+- **Continue Watching, Resume & clean copy (`StillDatabase.kt`, `Catalog.kt`, `EpisodeBrowser.kt`, `AlphaSettings.kt`):**
+  - Added `progressVersion` `StateFlow`, `progressForAnime`, and `latestEpisodeForAnime`; excluded `fixture-%` and null `anime_id` rows from Continue Watching; passed `animeId` on every `Playback.kt` checkpoint.
+  - Connected Continue Watching cards directly to resume and Details to show real per-episode watched/progress bars + `"Resume E$n"`.
+  - Removed `PLAN.md §6`, `"operator-approved contract"`, `"Local QA fixture"`, and internal engine jargon from user-facing UI.
+- **Unit tests (`app/src/test/java/dev/nativeanime/alpha/StillLogicTest.kt`):**
+  - Added JVM unit tests for sliding nav snap/velocity resolution, episode range splitting, and player time/speed formatting.
+
+### Cloud-Local Verification
+
+- **Rust:** `cargo fmt --all --check && cargo test --locked` — **PASS (`10/10`)**
+- **JVM Unit Tests:** `:app:testDebugUnitTest` — **PASS**
+- **R8 ARM64 Build:** `:app:assembleSmoke` — **PASS**
+- **Android Lint:** `:app:lintSmoke` — **PASS (`0` errors)**
+- **Signature & 16 KiB Alignment:** `scripts/verify-apk.sh` — **PASS** (`libandroidx.graphics.path.so`, `libjnidispatch.so`, `libnative_anime_core.so`)
+- **Verified APK:** `app/build/outputs/apk/smoke/app-smoke.apk` (`11 MiB`, debug smoke signature)
+- **SHA-256:** `35dd0d59e77831314738ac87f46dcdbb26b51750b2c7a53ab78e57d93221210f`
+
+### Remaining External Blockers (unchanged)
+
+- **Live AniKoto playback:** Still externally gated on an operator-approved direct native contract and authorized test episode (`PLAN.md` §6). UI shows an honest unavailable state without inventing or bypassing sources.
+- **Native `libmpv` binary:** Lazy probe and fallback policy exist (`MpvFallback.kt`), but the compiled LGPL `libmpv_still.so` binary and licensing review remain open. Media3 ExoPlayer is the active engine.
+- **Emulator visual checks & physical device validation:** Cloud VM has no `/dev/kvm`; prior API 36 `google_apis_ps16k` CI runs passed protocol-1 native smoke before `emulator-5554` disconnected after launching `CatalogApp`. Final physical validation (backdrop blur, Home hero scroll, iOS drag pill, TMDB keyboard, wavy timeline, and warm/cold artwork latency) belongs on the POCO X6 Pro.
+- **Private release signing & optional TMDB live token:** Require owner-supplied `STILL_KEYSTORE*` variables and an optional TMDB API read token (AniList works as default with no credentials).
+
+
 

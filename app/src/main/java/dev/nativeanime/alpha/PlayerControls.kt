@@ -1,12 +1,22 @@
 package dev.nativeanime.alpha
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -33,8 +43,6 @@ import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.LoadingIndicator
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
@@ -60,12 +68,16 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -73,7 +85,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.sin
 import kotlinx.coroutines.delay
 
 @Immutable
@@ -490,13 +504,7 @@ internal fun PlayerControlsOverlay(
                                     fontWeight = FontWeight.SemiBold,
                                 ),
                             )
-                            val subtitle = buildString {
-                                append("Episode ")
-                                append(currentIndex + 1)
-                                append(" of ")
-                                append(episodes.size)
-                                if (episode.isFixture) append(" · Test media")
-                            }
+                            val subtitle = "Episode ${currentIndex + 1} of ${episodes.size}"
                             BasicText(
                                 text = subtitle,
                                 maxLines = 1,
@@ -520,15 +528,14 @@ internal fun PlayerControlsOverlay(
                         }
                     }
 
-                    // Compact status badges preserving exact UIAutomator smoke labels.
-                    if (snapshot.firstFrameRendered || snapshot.captionReceived || snapshot.decoderName != null) {
+                    // Restrict technical/smoke badges strictly to QA fixture episodes.
+                    if (episode.isFixture && (snapshot.firstFrameRendered || snapshot.captionReceived)) {
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
                             if (snapshot.firstFrameRendered) PlayerStatusBadge("Video ready")
                             if (snapshot.captionReceived) PlayerStatusBadge("Caption received")
-                            snapshot.decoderName?.let { PlayerStatusBadge(it) }
                         }
                     }
                 }
@@ -709,6 +716,7 @@ internal fun PlayerControlsOverlay(
                             bufferedPositionMs = transport.bufferedPositionMs,
                             durationMs = snapshot.durationMs,
                             seekable = snapshot.seekable,
+                            isPlaying = snapshot.isPlaying && snapshot.state == PlayerPlaybackState.Ready,
                             onScrubbingChanged = onScrubbingChanged,
                             onSeek = { target ->
                                 onUserInteraction()
@@ -853,8 +861,9 @@ internal fun PlayerControlsOverlay(
 }
 
 /**
- * Isolated leaf composable for 4 Hz position & buffer updates so reading [positionMs]
- * or [bufferedPositionMs] never recomposes the rest of the player overlay or video surface.
+ * Isolated leaf composable for 4 Hz position & buffer updates with a single-geometry
+ * expressive wavy played-progress track. Reading [positionMs] or [bufferedPositionMs]
+ * never recomposes the player overlay or video surface.
  */
 @Composable
 private fun PlayerTimeline(
@@ -862,13 +871,59 @@ private fun PlayerTimeline(
     bufferedPositionMs: MutableLongState,
     durationMs: Long,
     seekable: Boolean,
+    isPlaying: Boolean,
     onScrubbingChanged: (Boolean) -> Unit,
     onSeek: (Long) -> Unit,
 ) {
+    val motion = LocalStillMotionEnabled.current
     var scrubbing by remember { mutableStateOf<Float?>(null) }
+    var showRemaining by remember { mutableStateOf(false) }
+    var trackWidthPx by remember { mutableIntStateOf(1) }
+    val enabled = seekable && durationMs > 0L
     val range = maxOf(1L, durationMs).toFloat()
     val displayed = (scrubbing ?: positionMs.longValue.toFloat()).coerceIn(0f, range)
-    val bufferedFraction = (bufferedPositionMs.longValue.toFloat() / range).coerceIn(0f, 1f)
+    val playedFraction = if (durationMs > 0L) (displayed / range).coerceIn(0f, 1f) else 0f
+    val bufferedFraction = if (durationMs > 0L) (bufferedPositionMs.longValue.toFloat() / range).coerceIn(0f, 1f) else 0f
+    val animateWave = isPlaying && motion && scrubbing == null && enabled
+
+    val phase = if (animateWave) {
+        val transition = rememberInfiniteTransition(label = "Timeline wave")
+        transition.animateFloat(
+            initialValue = 0f,
+            targetValue = (2.0 * PI).toFloat(),
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1500, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart,
+            ),
+            label = "Timeline wave phase",
+        ).value
+    } else {
+        0f
+    }
+    val waveAmpFactor by animateFloatAsState(
+        targetValue = if (animateWave) 1f else 0f,
+        animationSpec = if (motion) tween(260) else tween(0),
+        label = "Timeline wave amplitude",
+    )
+    val thumbWidth by animateDpAsState(
+        targetValue = if (scrubbing != null) 6.dp else 4.dp,
+        animationSpec = if (motion) StillMotion.dpSpatial else tween(0),
+        label = "Timeline thumb width",
+    )
+    val thumbHeight by animateDpAsState(
+        targetValue = if (scrubbing != null) 22.dp else 16.dp,
+        animationSpec = if (motion) StillMotion.dpSpatial else tween(0),
+        label = "Timeline thumb height",
+    )
+
+    val wavePath = remember { Path() }
+    val remainingText = if (showRemaining && durationMs > 0L) {
+        "-" + formatPlayerTime((durationMs - displayed.toLong()).coerceAtLeast(0L))
+    } else if (durationMs > 0L) {
+        formatPlayerTime(durationMs)
+    } else {
+        "--:--"
+    }
 
     Row(
         Modifier.fillMaxWidth(),
@@ -883,51 +938,137 @@ private fun PlayerTimeline(
             style = TextStyle(
                 color = PlayerInk,
                 fontSize = 12.sp,
+                fontWeight = if (scrubbing != null) FontWeight.SemiBold else FontWeight.Medium,
                 fontFeatureSettings = "tnum",
             ),
         )
-        Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
-            Canvas(Modifier.fillMaxWidth().height(4.dp).padding(horizontal = 8.dp)) {
-                val radius = CornerRadius(size.height / 2f, size.height / 2f)
-                drawRoundRect(
-                    color = if (seekable && durationMs > 0L) Color(0x44EDF1F1) else Color(0x33AEB8BB),
-                    size = size,
-                    cornerRadius = radius,
-                )
-                if (durationMs > 0L && bufferedFraction > 0f) {
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .height(34.dp)
+                .onSizeChanged { trackWidthPx = it.width.coerceAtLeast(1) }
+                .semantics {
+                    progressBarRangeInfo = ProgressBarRangeInfo(playedFraction, 0f..1f)
+                    if (enabled) {
+                        setProgress { target ->
+                            onSeek((target.coerceIn(0f, 1f) * durationMs).toLong())
+                            true
+                        }
+                    }
+                }
+                .pointerInput(enabled, durationMs, trackWidthPx) {
+                    if (!enabled) return@pointerInput
+                    detectTapGestures { offset ->
+                        val fraction = (offset.x / trackWidthPx.toFloat()).coerceIn(0f, 1f)
+                        onSeek((fraction * durationMs).toLong())
+                    }
+                }
+                .pointerInput(enabled, durationMs, trackWidthPx) {
+                    if (!enabled) return@pointerInput
+                    detectHorizontalDragGestures(
+                        onDragStart = { offset ->
+                            onScrubbingChanged(true)
+                            val fraction = (offset.x / trackWidthPx.toFloat()).coerceIn(0f, 1f)
+                            scrubbing = fraction * range
+                        },
+                        onDragCancel = {
+                            scrubbing = null
+                            onScrubbingChanged(false)
+                        },
+                        onDragEnd = {
+                            scrubbing?.let { onSeek(it.toLong()) }
+                            scrubbing = null
+                            onScrubbingChanged(false)
+                        },
+                        onHorizontalDrag = { change, _ ->
+                            change.consume()
+                            val fraction = (change.position.x / trackWidthPx.toFloat()).coerceIn(0f, 1f)
+                            scrubbing = fraction * range
+                        },
+                    )
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+            Canvas(Modifier.fillMaxWidth().height(28.dp)) {
+                val trackH = 4.dp.toPx()
+                val cy = size.height / 2f
+                val corner = CornerRadius(trackH / 2f, trackH / 2f)
+                val w = size.width
+                val thumbX = (w * playedFraction).coerceIn(0f, w)
+                val gap = if (enabled) 5.dp.toPx() else 0f
+
+                // Unplayed base track
+                val inactiveColor = if (enabled) Color(0x47EDF1F1) else Color(0x2EAEB8BB)
+                val inactiveStart = (thumbX + gap).coerceAtMost(w)
+                if (w - inactiveStart > 0f) {
                     drawRoundRect(
-                        color = Color(0x66D1E6E2),
-                        size = Size(size.width * bufferedFraction, size.height),
-                        cornerRadius = radius,
+                        color = inactiveColor,
+                        topLeft = Offset(inactiveStart, cy - trackH / 2f),
+                        size = Size(w - inactiveStart, trackH),
+                        cornerRadius = corner,
                     )
                 }
+
+                // Buffered track aligned to exact same centerline
+                val bufferedX = (w * bufferedFraction).coerceIn(0f, w)
+                if (bufferedX > inactiveStart) {
+                    drawRoundRect(
+                        color = Color(0x6ED1E6E2),
+                        topLeft = Offset(inactiveStart, cy - trackH / 2f),
+                        size = Size(bufferedX - inactiveStart, trackH),
+                        cornerRadius = corner,
+                    )
+                }
+
+                // Played wavy track (smoothly flattens when paused / scrubbing / reduced motion)
+                val playedEnd = (thumbX - gap).coerceAtLeast(0f)
+                if (playedEnd > 0f) {
+                    val activeColor = if (enabled) StillColors.accent else Color(0x66AEB8BB)
+                    val amp = 2.6.dp.toPx() * waveAmpFactor
+                    if (amp < 0.25f) {
+                        drawRoundRect(
+                            color = activeColor,
+                            topLeft = Offset(0f, cy - trackH / 2f),
+                            size = Size(playedEnd, trackH),
+                            cornerRadius = corner,
+                        )
+                    } else {
+                        wavePath.reset()
+                        val wavelength = 24.dp.toPx()
+                        val step = 3.dp.toPx()
+                        var x = 0f
+                        while (x <= playedEnd) {
+                            val taper = ((playedEnd - x) / 10.dp.toPx()).coerceIn(0f, 1f)
+                            val y = cy + sin((x / wavelength) * (2.0 * PI) - phase).toFloat() * amp * taper
+                            if (x == 0f) wavePath.moveTo(x, y) else wavePath.lineTo(x, y)
+                            x += step
+                        }
+                        wavePath.lineTo(playedEnd, cy)
+                        drawPath(
+                            path = wavePath,
+                            color = activeColor,
+                            style = Stroke(width = trackH, cap = StrokeCap.Round, join = StrokeJoin.Round),
+                        )
+                    }
+                }
+
+                // Expressive vertical pill thumb
+                val tw = thumbWidth.toPx()
+                val th = thumbHeight.toPx()
+                drawRoundRect(
+                    color = if (enabled) StillColors.accent else Color(0x88AEB8BB),
+                    topLeft = Offset((thumbX - tw / 2f).coerceIn(0f, (w - tw).coerceAtLeast(0f)), cy - th / 2f),
+                    size = Size(tw, th),
+                    cornerRadius = CornerRadius(tw / 2f, tw / 2f),
+                )
             }
-            Slider(
-                value = displayed,
-                onValueChange = {
-                    if (scrubbing == null) onScrubbingChanged(true)
-                    scrubbing = it
-                },
-                onValueChangeFinished = {
-                    scrubbing?.let { onSeek(it.toLong()) }
-                    scrubbing = null
-                    onScrubbingChanged(false)
-                },
-                valueRange = 0f..range,
-                enabled = seekable && durationMs > 0L,
-                modifier = Modifier.fillMaxWidth(),
-                colors = SliderDefaults.colors(
-                    thumbColor = alphaAccent,
-                    activeTrackColor = alphaAccent,
-                    inactiveTrackColor = Color.Transparent,
-                    disabledThumbColor = Color(0x66AEB8BB),
-                    disabledActiveTrackColor = Color(0x66AEB8BB),
-                    disabledInactiveTrackColor = Color.Transparent,
-                ),
-            )
         }
         BasicText(
-            text = formatPlayerTime(durationMs),
+            text = remainingText,
+            modifier = Modifier
+                .clip(RoundedCornerShape(6.dp))
+                .clickable(enabled = durationMs > 0L) { showRemaining = !showRemaining }
+                .padding(horizontal = 2.dp, vertical = 2.dp),
             style = TextStyle(
                 color = PlayerMuted,
                 fontSize = 12.sp,
@@ -943,12 +1084,14 @@ private fun RoundIconButton(
     onClick: () -> Unit,
     content: @Composable () -> Unit,
 ) {
+    val interaction = remember { MutableInteractionSource() }
     Box(
         modifier = Modifier
             .size(48.dp)
+            .stillSpringPress(interaction, pressedScale = 0.90f)
             .clip(CircleShape)
             .background(PlayerButtonFill)
-            .clickable(role = Role.Button, onClick = onClick)
+            .clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = onClick)
             .semantics { contentDescription = description },
         contentAlignment = Alignment.Center,
     ) {
@@ -963,11 +1106,13 @@ private fun SeekStepButton(
     enabled: Boolean,
     onClick: () -> Unit,
 ) {
+    val interaction = remember { MutableInteractionSource() }
     Column(
         modifier = Modifier
-            .alpha(if (enabled) 1f else 0.45f)
+            .alpha(if (enabled) 1f else 0.42f)
+            .stillSpringPress(interaction, pressedScale = 0.90f)
             .clip(RoundedCornerShape(16.dp))
-            .clickable(role = Role.Button, enabled = enabled, onClick = onClick)
+            .clickable(interactionSource = interaction, indication = null, role = Role.Button, enabled = enabled, onClick = onClick)
             .padding(horizontal = 4.dp, vertical = 2.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -1012,12 +1157,14 @@ private fun CompactToolButton(
     onClick: () -> Unit,
     icon: (@Composable () -> Unit)? = null,
 ) {
+    val interaction = remember { MutableInteractionSource() }
     Column(
         modifier = modifier
             .heightIn(min = 48.dp)
             .alpha(if (enabled) 1f else 0.42f)
+            .stillSpringPress(interaction, pressedScale = 0.92f)
             .clip(RoundedCornerShape(12.dp))
-            .clickable(role = Role.Button, onClick = onClick)
+            .clickable(interactionSource = interaction, indication = null, role = Role.Button, enabled = enabled, onClick = onClick)
             .then(
                 if (description != null) Modifier.semantics { contentDescription = description }
                 else Modifier,
@@ -1051,13 +1198,15 @@ private fun ToolButton(
     onClick: () -> Unit,
     icon: (@Composable () -> Unit)? = null,
 ) {
+    val interaction = remember { MutableInteractionSource() }
     Row(
         modifier = Modifier
             .widthIn(min = 48.dp)
             .heightIn(min = 48.dp)
             .alpha(if (enabled) 1f else 0.42f)
+            .stillSpringPress(interaction, pressedScale = 0.94f)
             .clip(RoundedCornerShape(14.dp))
-            .clickable(role = Role.Button, onClick = onClick)
+            .clickable(interactionSource = interaction, indication = null, role = Role.Button, enabled = enabled, onClick = onClick)
             .then(
                 if (description != null) Modifier.semantics { contentDescription = description }
                 else Modifier,

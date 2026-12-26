@@ -89,6 +89,7 @@ dependencies {
             type = "aar"
         }
     }
+    testImplementation("junit:junit:4.13.2")
     androidTestImplementation(libs.test.runner)
     androidTestImplementation(libs.test.junit)
 }
