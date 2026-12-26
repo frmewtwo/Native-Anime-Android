@@ -550,8 +550,12 @@ private fun Shelf(
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Poster(anime.coverImage?.forWidth(width), Modifier.fillMaxWidth().height(164.dp), posters.visible(anime))
-                    Label(anime.title.display(), maxLines = 2, weight = FontWeight.SemiBold)
-                    anime.seasonYear?.let { Label(it.toString(), muted = true) }
+                    Label(anime.title.display(), maxLines = 1, weight = FontWeight.SemiBold)
+                    val meta = listOfNotNull(
+                        anime.seasonYear?.toString(),
+                        anime.genres.firstOrNull()?.takeIf(String::isNotBlank),
+                    ).joinToString(" · ")
+                    if (meta.isNotEmpty()) Label(meta, size = 12, muted = true, maxLines = 1)
                 }
             }
         }
@@ -622,7 +626,11 @@ private fun SearchScreen(
                     Poster(entry.coverImage?.forWidth(thumbPx), Modifier.size(60.dp, 85.dp), posters.visible(entry))
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Label(entry.title.display(), weight = FontWeight.SemiBold)
-                        entry.seasonYear?.let { Label(it.toString(), muted = true) }
+                        val meta = listOfNotNull(
+                            entry.seasonYear?.toString(),
+                            entry.genres.take(2).takeIf { it.isNotEmpty() }?.joinToString(" / "),
+                        ).joinToString(" · ")
+                        if (meta.isNotEmpty()) Label(meta, size = 13, muted = true, maxLines = 1)
                     }
                     AlphaGlyph(AlphaIcon.Right, secondary, Modifier.size(18.dp))
                 }
@@ -907,9 +915,17 @@ private fun AlphaHero(
                 }
                 if (metadata.isNotEmpty()) Label(metadata, muted = true)
                 Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                    if (onWatch != null) HeroButton("Watch", AlphaIcon.Play, true, onWatch)
-                    if (onEpisodes != null) HeroButton("Episodes", AlphaIcon.List, false, onEpisodes)
-                    if (onDetails != null) HeroButton("Details", AlphaIcon.Info, true, onDetails)
+                    val hasPair = listOfNotNull(onWatch, onEpisodes, onDetails).size >= 2
+                    if (onWatch != null) HeroButton("Watch", AlphaIcon.Play, primary = true, solo = !hasPair, action = onWatch)
+                    if (onEpisodes != null) HeroButton("Episodes", AlphaIcon.List, primary = false, solo = !hasPair, action = onEpisodes)
+                    if (onDetails != null) HeroButton(
+                        text = "Details",
+                        glyph = AlphaIcon.Right,
+                        primary = onWatch == null,
+                        solo = !hasPair,
+                        trailingIcon = true,
+                        action = onDetails,
+                    )
                 }
             }
         }
@@ -917,10 +933,20 @@ private fun AlphaHero(
 }
 
 @Composable
-private fun HeroButton(text: String, glyph: AlphaIcon, primary: Boolean, action: () -> Unit) {
+private fun HeroButton(
+    text: String,
+    glyph: AlphaIcon,
+    primary: Boolean,
+    solo: Boolean = false,
+    trailingIcon: Boolean = false,
+    action: () -> Unit,
+) {
     val tint = if (primary) alphaOnAccent else foreground
-    val shape = if (primary) RoundedCornerShape(20.dp, 7.dp, 7.dp, 20.dp)
-        else RoundedCornerShape(7.dp, 20.dp, 20.dp, 7.dp)
+    val shape = when {
+        solo -> RoundedCornerShape(20.dp)
+        primary -> RoundedCornerShape(20.dp, 7.dp, 7.dp, 20.dp)
+        else -> RoundedCornerShape(7.dp, 20.dp, 20.dp, 7.dp)
+    }
     Box(Modifier.heightIn(min = 48.dp).clickable(role = Role.Button, onClick = action), contentAlignment = Alignment.Center) {
         Row(
             Modifier.background(if (primary) alphaAccent else Color(0xFF29383A), shape)
@@ -928,8 +954,9 @@ private fun HeroButton(text: String, glyph: AlphaIcon, primary: Boolean, action:
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            AlphaGlyph(glyph, tint, Modifier.size(17.dp))
+            if (!trailingIcon) AlphaGlyph(glyph, tint, Modifier.size(17.dp))
             BasicText(text, style = TextStyle(color = tint, fontSize = 13.sp, fontWeight = FontWeight.SemiBold))
+            if (trailingIcon) AlphaGlyph(glyph, tint, Modifier.size(15.dp))
         }
     }
 }

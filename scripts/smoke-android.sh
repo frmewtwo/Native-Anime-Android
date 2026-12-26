@@ -14,16 +14,20 @@ adb shell am start -W -n "$package/dev.nativeanime.alpha.MainActivity" --ez nati
 
 wait_for_text() {
     expected=$1
-    for attempt in 1 2 3 4 5 6; do
-        if adb shell uiautomator dump "$window" >/dev/null &&
-           adb shell cat "$window" | grep -Fq "$expected"; then
+    for attempt in 1 2 3 4 5 6 7 8; do
+        if ! adb get-state >/dev/null 2>&1; then
+            printf '%s\n' "FAIL: emulator disconnected while waiting for: $expected" >&2
+            return 1
+        fi
+        if timeout 20 adb shell uiautomator dump "$window" >/dev/null 2>&1 &&
+           adb shell cat "$window" 2>/dev/null | grep -Fq "$expected"; then
             return 0
         fi
         sleep 2
     done
-    adb shell cat "$window" || true
-    adb logcat -d -b crash
-    adb logcat -d -s NativeAnime:E StillPlayback:W AndroidRuntime:E
+    adb shell cat "$window" 2>/dev/null || true
+    adb logcat -d -b crash 2>/dev/null || true
+    adb logcat -d -s NativeAnime:E StillPlayback:W AndroidRuntime:E 2>/dev/null || true
     return 1
 }
 

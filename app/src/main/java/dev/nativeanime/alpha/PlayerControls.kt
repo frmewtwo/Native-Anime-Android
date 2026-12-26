@@ -858,12 +858,18 @@ private fun PlayerTimeline(
             ),
         )
         Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
-            if (durationMs > 0L && bufferedFraction > 0f) {
-                Canvas(Modifier.fillMaxWidth().height(4.dp).padding(horizontal = 8.dp)) {
+            Canvas(Modifier.fillMaxWidth().height(4.dp).padding(horizontal = 8.dp)) {
+                val radius = CornerRadius(size.height / 2f, size.height / 2f)
+                drawRoundRect(
+                    color = if (seekable && durationMs > 0L) Color(0x44EDF1F1) else Color(0x33AEB8BB),
+                    size = size,
+                    cornerRadius = radius,
+                )
+                if (durationMs > 0L && bufferedFraction > 0f) {
                     drawRoundRect(
                         color = Color(0x66D1E6E2),
                         size = Size(size.width * bufferedFraction, size.height),
-                        cornerRadius = CornerRadius(size.height / 2f, size.height / 2f),
+                        cornerRadius = radius,
                     )
                 }
             }
@@ -884,10 +890,10 @@ private fun PlayerTimeline(
                 colors = SliderDefaults.colors(
                     thumbColor = alphaAccent,
                     activeTrackColor = alphaAccent,
-                    inactiveTrackColor = Color(0x44EDF1F1),
+                    inactiveTrackColor = Color.Transparent,
                     disabledThumbColor = Color(0x66AEB8BB),
                     disabledActiveTrackColor = Color(0x66AEB8BB),
-                    disabledInactiveTrackColor = Color(0x33AEB8BB),
+                    disabledInactiveTrackColor = Color.Transparent,
                 ),
             )
         }

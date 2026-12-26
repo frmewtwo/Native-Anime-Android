@@ -36,6 +36,7 @@ fragment AnimeSummary on Media {
   title { english romaji native }
   seasonYear
   format
+  genres
   startDate { year month day }
   averageScore
   episodes
@@ -86,6 +87,8 @@ pub struct AnimeSummary {
     pub title: Titles,
     pub season_year: Option<u16>,
     pub format: Option<String>,
+    #[serde(default)]
+    pub genres: Vec<String>,
     pub start_date: Option<ReleaseDate>,
     pub average_score: Option<u8>,
     pub episodes: Option<u32>,
@@ -133,7 +136,7 @@ query Search($search: String!, $page: Int!) {
     pageInfo { hasNextPage }
     media(type: ANIME, isAdult: false, search: $search, sort: [SEARCH_MATCH]) {
       id title { english romaji native } seasonYear averageScore episodes
-      format startDate { year month day }
+      format genres startDate { year month day }
       coverImage { medium large extraLarge }
       bannerImage
     }

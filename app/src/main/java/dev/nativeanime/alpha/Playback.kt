@@ -595,7 +595,7 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
         controller?.hide(WindowInsetsCompat.Type.systemBars())
         onDispose {
             controller?.show(WindowInsetsCompat.Type.systemBars())
-            if (previous != null) controller?.systemBarsBehavior = previous
+            if (previous != null) controller.systemBarsBehavior = previous
         }
     }
 
