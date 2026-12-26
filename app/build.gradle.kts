@@ -54,6 +54,8 @@ dependencies {
     implementation(libs.compose.foundation)
     implementation(libs.activity.compose)
     implementation(libs.coroutines.android)
+    implementation(libs.coil.compose)
+    implementation(libs.coil.network)
     implementation(libs.jna) {
         artifact {
             type = "aar"

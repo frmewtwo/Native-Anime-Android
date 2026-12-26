@@ -9,6 +9,8 @@ testRunner = "1.7.0"
 androidJunit = "1.3.0"
 
 [libraries]
+coil-compose = { module = "io.coil-kt.coil3:coil-compose", version = "3.7.0" }
+coil-network = { module = "io.coil-kt.coil3:coil-network-okhttp", version = "3.7.0" }
 activity-compose = { module = "androidx.activity:activity-compose", version.ref = "activity" }
 compose-bom = { module = "androidx.compose:compose-bom", version.ref = "compose" }
 compose-foundation = { module = "androidx.compose.foundation:foundation" }

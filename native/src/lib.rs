@@ -1,4 +1,6 @@
 pub mod anilist;
+mod artwork;
+mod network;
 
 use std::sync::atomic::{AtomicU32, Ordering};
 

@@ -7,6 +7,10 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
+      refresh_cargo_lock:
+        description: Prepare the Cargo lockfile and formatted Rust sources before checks
+        type: boolean
+        default: false
       host_checks_only:
         description: Run the existing Rust host checks without Android jobs
         type: boolean
@@ -31,6 +35,19 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Prepare reviewed Cargo changes
+        if: github.event_name == 'workflow_dispatch' && inputs.refresh_cargo_lock
+        working-directory: native
+        run: |
+          cargo generate-lockfile
+          cargo fmt --all
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: github.event_name == 'workflow_dispatch' && inputs.refresh_cargo_lock
+        with:
+          name: cargo-preparation
+          path: |
+            native/Cargo.lock
+            native/src/
       - name: Check Rust
         working-directory: native
         run: |
@@ -65,14 +82,14 @@ jobs:
           ./gradlew --no-daemon :app:assembleSmoke :app:lintSmoke
           scripts/verify-apk.sh app/build/outputs/apk/smoke/app-smoke.apk
           cd app/build/outputs/apk/smoke
-          mv app-smoke.apk native-anime-phase-0-arm64.apk
-          sha256sum native-anime-phase-0-arm64.apk > SHA256SUMS
+          mv app-smoke.apk native-anime-phase-1-arm64.apk
+          sha256sum native-anime-phase-1-arm64.apk > SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: github.event_name != 'workflow_dispatch' || inputs.host_checks_only == false
         with:
-          name: phase-0-arm64
+          name: phase-1-arm64
           path: |
-            app/build/outputs/apk/smoke/native-anime-phase-0-arm64.apk
+            app/build/outputs/apk/smoke/native-anime-phase-1-arm64.apk
             app/build/outputs/apk/smoke/SHA256SUMS
           if-no-files-found: error
 

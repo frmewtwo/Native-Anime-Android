@@ -1,0 +1,60 @@
+package dev.nativeanime.alpha
+
+import android.content.Context
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+
+internal class ArtworkCredential(context: Context) {
+    private val settings = context.getSharedPreferences("artwork_credentials", Context.MODE_PRIVATE)
+
+    fun read(): String {
+        val ciphertext = settings.getString("ciphertext", null) ?: return ""
+        val nonce = settings.getString("nonce", null) ?: return ""
+        val key = keyStore().getKey(KEY_ALIAS, null) as? SecretKey ?: return ""
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, Base64.decode(nonce, Base64.NO_WRAP)))
+        return cipher.doFinal(Base64.decode(ciphertext, Base64.NO_WRAP)).decodeToString()
+    }
+
+    fun save(value: String) {
+        val editor = settings.edit()
+        if (value.isEmpty()) {
+            check(editor.clear().commit())
+            return
+        }
+        val store = keyStore()
+        val key = store.getKey(KEY_ALIAS, null) as? SecretKey
+            ?: KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").run {
+                init(
+                    KeyGenParameterSpec.Builder(
+                        KEY_ALIAS,
+                        KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+                    ).setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                        .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                        .build(),
+                )
+                generateKey()
+            }
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, key)
+        val encrypted = cipher.doFinal(value.encodeToByteArray())
+        check(
+            editor.putString("nonce", Base64.encodeToString(cipher.iv, Base64.NO_WRAP))
+                .putString("ciphertext", Base64.encodeToString(encrypted, Base64.NO_WRAP))
+                .commit(),
+        )
+    }
+
+    private fun keyStore(): KeyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+
+    private companion object {
+        const val KEY_ALIAS = "native_anime_tmdb"
+        const val TRANSFORMATION = "AES/GCM/NoPadding"
+    }
+}

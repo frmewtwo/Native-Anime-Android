@@ -10,7 +10,10 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
-uniffi = "=0.33.0"
+uniffi = { version = "=0.33.0", features = ["tokio"] }
+reqwest = { version = "=0.12.28", default-features = false, features = ["json", "rustls-tls-webpki-roots"] }
+tokio = { version = "=1.55.0", features = ["sync"] }
+unicode-normalization = "=0.1.26"
 
 [features]
 bindgen = ["uniffi/cli"]

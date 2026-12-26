@@ -34,7 +34,11 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        setContent { FoundationStatus() }
+        val nativeSmoke = packageName.endsWith(".smoke") &&
+            intent.getBooleanExtra("nativeSmoke", false)
+        setContent {
+            if (nativeSmoke) FoundationStatus() else CatalogApp()
+        }
     }
 }
 
