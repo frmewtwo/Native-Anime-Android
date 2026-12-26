@@ -43,6 +43,9 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -84,6 +87,10 @@ internal val TEST_EPISODES = (1..2).map { index ->
     )
 }
 
+private class PlaybackSurface {
+    var view: PlayerView? = null
+}
+
 @OptIn(UnstableApi::class)
 @kotlin.OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -96,6 +103,7 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
     var index by rememberSaveable { mutableIntStateOf(0) }
     val episode = episodes[index]
     var player by remember { mutableStateOf<ExoPlayer?>(null) }
+    val surface = remember { PlaybackSurface() }
     var playing by remember { mutableStateOf(false) }
     var state by remember { mutableIntStateOf(Player.STATE_IDLE) }
     var firstFrame by remember { mutableStateOf(false) }
@@ -258,6 +266,7 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
             }
             playIntent = engine.playWhenReady
             player = null
+            surface.view?.let { if (it.player === engine) it.player = null }
             engine.release()
         }
 
@@ -272,6 +281,18 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
         onDispose {
             lifecycle.removeObserver(observer)
             release()
+        }
+    }
+
+    DisposableEffect(context) {
+        val window = (context as? Activity)?.window
+        val controller = window?.let { WindowCompat.getInsetsController(it, it.decorView) }
+        val previous = controller?.systemBarsBehavior
+        controller?.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        controller?.hide(WindowInsetsCompat.Type.systemBars())
+        onDispose {
+            controller?.show(WindowInsetsCompat.Type.systemBars())
+            if (previous != null) controller?.systemBarsBehavior = previous
         }
     }
 
@@ -300,6 +321,7 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
                 PlayerView(viewContext).apply {
                     useController = false
                     this.player = player
+                    surface.view = this
                 }
             },
             modifier = Modifier.fillMaxSize(),
@@ -307,7 +329,10 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
                 if (it.player !== player) it.player = player
                 if (it.resizeMode != resizeMode) it.resizeMode = resizeMode
             },
-            onRelease = { it.player = null },
+            onRelease = {
+                it.player = null
+                if (surface.view === it) surface.view = null
+            },
         )
         Column(Modifier.fillMaxSize().safeDrawingPadding().padding(12.dp)) {
             Row(Modifier.fillMaxWidth().background(Color(0xCC151719)), verticalAlignment = Alignment.CenterVertically) {
