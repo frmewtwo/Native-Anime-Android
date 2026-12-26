@@ -181,7 +181,9 @@ async fn lookup_artwork(
         return Ok(value);
     }
     let full_key = format!("{key}:full");
-    if let Some((value, ttl)) = cache::get::<Option<Artwork>>(&full_key).await {
+    if let Some((value, ttl)) = cache::get::<Option<Artwork>>(&full_key).await
+        && (full || reusable_poster(value.as_ref()))
+    {
         remember_artwork(anime.id, true, value.clone(), ttl);
         return Ok(value);
     }
@@ -197,7 +199,10 @@ async fn lookup_artwork(
     } else {
         find_artwork(&anime, token, full, &poster_key).await?
     };
-    let ttl = Duration::from_secs(24 * 3600 * if result.is_some() { 30 } else { 1 });
+    let positive = result
+        .as_ref()
+        .is_some_and(|artwork| full || artwork.poster.is_some());
+    let ttl = Duration::from_secs(24 * 3600 * if positive { 30 } else { 1 });
     remember_artwork(anime.id, full, result.clone(), ttl);
     cache::put(
         if full { &full_key } else { &poster_key },
@@ -211,7 +216,18 @@ async fn lookup_artwork(
 fn cached_artwork(id: u32, full: bool) -> Option<Option<Artwork>> {
     let cache = CACHE.lock().unwrap();
     let entry = cache.get(&id)?;
-    (entry.expires > Instant::now() && (!full || entry.full)).then(|| entry.value.clone())
+    let covers_request = if full {
+        entry.full
+    } else {
+        !entry.full || reusable_poster(entry.value.as_ref())
+    };
+    (entry.expires > Instant::now() && covers_request).then(|| entry.value.clone())
+}
+
+// A details match can be valid while lacking a poster. Its longer lifetime
+// must not suppress the poster-only recheck after the negative cache expires.
+fn reusable_poster(artwork: Option<&Artwork>) -> bool {
+    artwork.is_none_or(|artwork| artwork.poster.is_some())
 }
 
 fn remember_artwork(id: u32, full: bool, value: Option<Artwork>, ttl: Duration) {
@@ -584,6 +600,20 @@ async fn tmdb<T: serde::de::DeserializeOwned>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn details_without_poster_do_not_suppress_poster_recheck() {
+        let mut artwork = Artwork {
+            poster: None,
+            backdrop: Some("reviewed-backdrop".to_owned()),
+            logo: None,
+            episodes: Vec::new(),
+        };
+        assert!(!reusable_poster(Some(&artwork)));
+        assert!(reusable_poster(None));
+        artwork.poster = Some("poster".to_owned());
+        assert!(reusable_poster(Some(&artwork)));
+    }
 
     #[test]
     fn title_matching_requires_an_exact_date_and_keeps_part_numbers() {
