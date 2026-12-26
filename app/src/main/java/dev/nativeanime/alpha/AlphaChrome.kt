@@ -39,9 +39,13 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-internal val alphaAccent = Color(0xFFC6E2EE)
-internal val alphaOnAccent = Color(0xFF152B36)
-private val navigationShape = RoundedCornerShape(24.dp)
+internal val alphaBackground = Color(0xFF12181B)
+internal val alphaPanel = Color(0xFF20292D)
+internal val alphaInk = Color(0xFFF2F4F1)
+internal val alphaMuted = Color(0xFFAEBCBF)
+internal val alphaAccent = Color(0xFFC4E7DE)
+internal val alphaOnAccent = Color(0xFF173A35)
+private val navigationShape = RoundedCornerShape(percent = 50)
 
 internal enum class AlphaIcon(val path: String, val filled: Boolean = false) {
     Brand("M8 3C4 3 2 8 2 13s2 8 5 8 5-4 5-9S12 3 8 3zm9 0c-3 0-5 4-5 9s1 9 5 9 5-5 5-10-2-8-5-8z", true),
@@ -53,6 +57,11 @@ internal enum class AlphaIcon(val path: String, val filled: Boolean = false) {
     Close("M6 6l12 12M18 6 6 18"),
     Play("M8 5l12 7-12 7z", true),
     Info("M12 3a9 9 0 1 1 0 18 9 9 0 0 1 0-18M12 11v5m0-8h.01"),
+    Sliders("M3 6h5m5 0h8M3 12h10m5 0h3M3 18h4m5 0h9M10.5 6a2.5 2.5 0 1 0 0 .01M15.5 12a2.5 2.5 0 1 0 0 .01M9.5 18a2.5 2.5 0 1 0 0 .01"),
+    Captions("M4 5h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Z M10 10H8a2 2 0 0 0 0 4h2m8-4h-2a2 2 0 0 0 0 4h2"),
+    Layers("M12 2 2 7l10 5 10-5-10-5zM2 12l10 5 10-5M2 17l10 5 10-5"),
+    Palette("M12 3a9 9 0 1 0 0 18c1 0 2-.5 2-1.5S13 18 13 17s1-2 2-2h3a3 3 0 0 0 3-3 9 9 0 0 0-9-9zM6 11h.01M9 7h.01m5 0h.01M18 10h.01"),
+    Storage("M4 4h16v6H4zM4 14h16v6H4zM7 7h.01M7 17h.01"),
     List("M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"),
 }
 
@@ -77,30 +86,38 @@ internal fun AlphaGlyph(icon: AlphaIcon, tint: Color, modifier: Modifier = Modif
 }
 
 @Composable
-internal fun AlphaNavigation(selected: CatalogTab, select: (CatalogTab) -> Unit, modifier: Modifier = Modifier) {
+internal fun AlphaNavigation(
+    selected: CatalogTab,
+    select: (CatalogTab) -> Unit,
+    modifier: Modifier = Modifier,
+    motion: Boolean = true,
+    backdrop: Modifier = Modifier,
+    frosted: Boolean = false,
+) {
     val tallLabels = LocalDensity.current.fontScale > 1.3f
     BoxWithConstraints(
         modifier = modifier
-            .width(326.dp)
-            .heightIn(min = if (tallLabels) 76.dp else 60.dp)
-            .background(Color(0xFF253034), navigationShape)
-            .border(1.dp, Color(0xFF39484B), navigationShape)
-            .padding(5.dp),
+            .width(310.dp)
+            .heightIn(min = if (tallLabels) 88.dp else 58.dp)
+            .then(backdrop)
+            .background(if (frosted) Color(0xC2192427) else Color(0xFF253236), navigationShape)
+            .border(1.dp, Color(0x26D1ECE7), navigationShape)
+            .padding(4.dp),
         contentAlignment = Alignment.CenterStart,
     ) {
         val spacing = 3.dp
         val cell = (maxWidth - spacing * 2) / CatalogTab.entries.size
         val position = animateDpAsState(
             targetValue = (cell + spacing) * selected.ordinal,
-            animationSpec = tween(300, easing = CubicBezierEasing(.2f, 1.35f, .4f, 1f)),
+            animationSpec = tween(if (motion) 300 else 0, easing = CubicBezierEasing(.2f, 1.35f, .4f, 1f)),
             label = "Alpha navigation selection",
         )
         Box(
             Modifier
                 .offset { IntOffset(position.value.roundToPx(), 0) }
                 .width(cell)
-                .height(if (tallLabels) 64.dp else 48.dp)
-                .background(alphaAccent, RoundedCornerShape(18.dp)),
+                .height(if (tallLabels) 76.dp else 48.dp)
+                .background(alphaAccent, navigationShape),
         )
         Row(
             Modifier.fillMaxWidth().selectableGroup(),

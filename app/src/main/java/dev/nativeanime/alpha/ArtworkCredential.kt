@@ -5,6 +5,7 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import java.security.KeyStore
+import java.util.UUID
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -21,6 +22,8 @@ internal class ArtworkCredential(context: Context) {
         cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, Base64.decode(nonce, Base64.NO_WRAP)))
         return cipher.doFinal(Base64.decode(ciphertext, Base64.NO_WRAP)).decodeToString()
     }
+
+    fun scope(): String = settings.getString("scope", null) ?: "legacy"
 
     fun save(value: String) {
         val editor = settings.edit()
@@ -45,7 +48,8 @@ internal class ArtworkCredential(context: Context) {
         cipher.init(Cipher.ENCRYPT_MODE, key)
         val encrypted = cipher.doFinal(value.encodeToByteArray())
         check(
-            editor.putString("nonce", Base64.encodeToString(cipher.iv, Base64.NO_WRAP))
+            editor.putString("scope", UUID.randomUUID().toString())
+                .putString("nonce", Base64.encodeToString(cipher.iv, Base64.NO_WRAP))
                 .putString("ciphertext", Base64.encodeToString(encrypted, Base64.NO_WRAP))
                 .commit(),
         )
