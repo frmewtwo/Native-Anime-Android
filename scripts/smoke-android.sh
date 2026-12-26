@@ -67,6 +67,8 @@ capture() {
     if [ -n "$evidence" ]; then adb exec-out screencap -p > "$evidence/$1.png"; fi
 }
 
+adb shell am force-stop com.google.android.gms 2>/dev/null || true
+adb shell am force-stop com.google.android.gms.unstable 2>/dev/null || true
 adb shell am force-stop "$package"
 adb shell am start -W -n "$package/dev.nativeanime.alpha.MainActivity"
 wait_for_text 'text="Trending anime"'
@@ -77,25 +79,13 @@ printf '%s\n' 'PASS: Home loaded live catalog and rendered default AniList artwo
 set -- $(screen_dims)
 W=$1
 H=$2
-# Swipe hero artwork horizontally, then scroll vertically starting on hero artwork.
-if [ -n "$evidence" ]; then
-    adb shell screenrecord --time-limit 4 /sdcard/still-nav.mp4 >/dev/null 2>&1 &
-    rec_pid=$!
-    sleep 0.5
-else
-    rec_pid=
-fi
+# Swipe hero artwork horizontally, capture mid-swipe/swiped, then scroll vertically starting on hero artwork.
 adb shell input swipe $((W * 4 / 5)) $((H / 4)) $((W / 5)) $((H / 4)) 260
 sleep 1
 capture home-hero-swiped
 adb shell input swipe $((W / 2)) $((H * 3 / 8)) $((W / 2)) $((H / 10)) 320
 sleep 1
 capture home-scrolled
-if [ -n "$rec_pid" ]; then
-    wait "$rec_pid" 2>/dev/null || true
-    adb pull /sdcard/still-nav.mp4 "$evidence/anim-home.mp4" 2>/dev/null || true
-    adb shell rm -f /sdcard/still-nav.mp4 2>/dev/null || true
-fi
 adb shell input swipe $((W / 2)) $((H / 4)) $((W / 2)) $((H * 3 / 4)) 280
 sleep 1
 

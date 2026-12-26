@@ -71,6 +71,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
@@ -681,21 +682,25 @@ private fun HomeHeroCarousel(
             val cover = item.coverImage?.best()
             val pageOffset = ((pagerState.currentPage - page) + pagerState.currentPageOffsetFraction)
                 .coerceIn(-1f, 1f)
-            LayeredArtwork(
-                base = safeBanner ?: cover,
-                enhancement = enhancements[item.id]?.backdrop,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .graphicsLayer {
-                        translationX = pageOffset * size.width * 0.18f
-                        alpha = (1f - abs(pageOffset) * 0.25f).coerceIn(0.45f, 1f)
+            Box(Modifier.fillMaxSize().clipToBounds()) {
+                LayeredArtwork(
+                    base = safeBanner ?: cover,
+                    enhancement = enhancements[item.id]?.backdrop,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            scaleX = 1.12f
+                            scaleY = 1.12f
+                            translationX = pageOffset * size.width * 0.08f
+                            alpha = (1f - abs(pageOffset) * 0.25f).coerceIn(0.45f, 1f)
+                        },
+                    baseScale = ContentScale.Crop,
+                    baseAlignment = Alignment.TopCenter,
+                    onBaseError = {
+                        if (safeBanner != null) failedBanners[item.id] = true
                     },
-                baseScale = ContentScale.Crop,
-                baseAlignment = Alignment.TopCenter,
-                onBaseError = {
-                    if (safeBanner != null) failedBanners[item.id] = true
-                },
-            )
+                )
+            }
         }
 
         // Layer 2: Stationary gradient scrims (status bar protection + bottom background blend).
@@ -747,10 +752,11 @@ private fun HomeHeroCarousel(
             ) { featured ->
                 val logo = enhancements[featured.id]?.logo
                 var logoLoaded by remember(featured.id, logo) { mutableStateOf(false) }
-                val metadata = titleMetadata(
-                    featured.averageScore?.toInt(),
-                    featured.seasonYear?.toInt(),
-                    featured.episodes?.toInt(),
+                val metadata = heroMetadata(
+                    score = featured.averageScore?.toInt(),
+                    year = featured.seasonYear?.toInt(),
+                    episodeCount = featured.episodes?.toInt(),
+                    genres = featured.genres,
                 )
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Box(Modifier.fillMaxWidth().heightIn(min = if (logo == null) 0.dp else 60.dp)) {
@@ -1457,6 +1463,11 @@ private fun DetailsScreen(
 private fun titleMetadata(score: Int?, year: Int?, episodeCount: Int?): String =
     listOfNotNull(score?.let { "$it%" }, year?.toString(), episodeCount?.let { "$it episodes" })
         .joinToString(" · ")
+
+internal fun heroMetadata(score: Int?, year: Int?, episodeCount: Int?, genres: List<String>): String =
+    titleMetadata(score, year, episodeCount).ifBlank {
+        genres.filter(String::isNotBlank).take(2).joinToString(" · ")
+    }
 
 @Composable
 private fun AlphaHero(

@@ -149,7 +149,7 @@ jobs:
           target: google_apis_ps16k
           disable-animations: true
           disk-size: 2048M
-          emulator-options: -no-window -gpu swiftshader_indirect -memory 3072 -no-snapshot -noaudio -no-boot-anim -partition-size 2048
+          emulator-options: -no-window -gpu swiftshader_indirect -memory 2048 -no-snapshot -noaudio -no-boot-anim -partition-size 2048
           emulator-boot-timeout: 240
           script: scripts/smoke-android.sh app/build/outputs/apk/smoke/app-smoke.apk artifacts/emulator-alpha09
       - name: Preserve emulator screens

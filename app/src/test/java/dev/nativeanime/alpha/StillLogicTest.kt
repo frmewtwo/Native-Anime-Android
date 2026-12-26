@@ -69,4 +69,20 @@ class StillLogicTest {
             }
         }
     }
+
+    @Test
+    fun heroMetadataFallsBackToGenresWhenStatsMissing() {
+        assertEquals(
+            "84% · 2026 · 12 episodes",
+            heroMetadata(score = 84, year = 2026, episodeCount = 12, genres = listOf("Action", "Drama")),
+        )
+        assertEquals(
+            "Action · Fantasy",
+            heroMetadata(score = null, year = null, episodeCount = null, genres = listOf("Action", "Fantasy", "Comedy")),
+        )
+        assertEquals(
+            "Sci-Fi",
+            heroMetadata(score = null, year = null, episodeCount = null, genres = listOf("", "Sci-Fi")),
+        )
+    }
 }
