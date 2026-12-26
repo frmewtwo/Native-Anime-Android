@@ -542,7 +542,8 @@ private fun DetailsScreen(
     val episodeCount = anime.episodes?.toInt()?.coerceAtLeast(0) ?: 0
     var descending by rememberSaveable(id.toLong()) { mutableStateOf(false) }
     var watchEpisode by rememberSaveable(id.toLong()) { mutableStateOf<Int?>(null) }
-    val episodeAnchor = 1 + (if (!synopsis.isNullOrBlank()) 1 else 0) +
+    val hasSynopsisSection = !synopsis.isNullOrBlank() || anime.genres.isNotEmpty()
+    val episodeAnchor = 1 + (if (hasSynopsisSection) 1 else 0) +
         (if (anime.related.isNotEmpty()) 1 else 0) + (if (anime.nextAiringEpisode != null) 1 else 0)
 
     LazyColumn(state = list, verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -565,13 +566,15 @@ private fun DetailsScreen(
                 Label("Episode ${next.episode} airs $date", Modifier.padding(horizontal = 20.dp), muted = true)
             }
         }
-        if (!synopsis.isNullOrBlank()) {
+        if (hasSynopsisSection) {
             item("synopsis", contentType = "synopsis") {
                 Column(Modifier.padding(horizontal = 20.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     if (anime.genres.isNotEmpty()) Label(anime.genres.joinToString(" · "), muted = true)
-                    Label(synopsis, maxLines = if (expanded) Int.MAX_VALUE else 4)
-                    if (synopsis.length > 180 || expanded) {
-                        Action(if (expanded) "Show less" else "Read more") { expanded = !expanded }
+                    if (!synopsis.isNullOrBlank()) {
+                        Label(synopsis, maxLines = if (expanded) Int.MAX_VALUE else 4)
+                        if (synopsis.length > 180 || expanded) {
+                            Action(if (expanded) "Show less" else "Read more") { expanded = !expanded }
+                        }
                     }
                 }
             }
