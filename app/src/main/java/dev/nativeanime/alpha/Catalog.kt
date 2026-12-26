@@ -105,10 +105,12 @@ internal fun CatalogApp(onPlaybackTest: (() -> Unit)? = null) {
     val preferences = remember(context.applicationContext) {
         context.applicationContext.getSharedPreferences("appearance", Context.MODE_PRIVATE)
     }
-    var blur by remember { mutableStateOf(true) }
+    var blurPreference by remember { mutableStateOf<Boolean?>(null) }
     LaunchedEffect(preferences) {
-        blur = withContext(Dispatchers.IO) { preferences.getBoolean("blur", true) }
+        val saved = withContext(Dispatchers.IO) { preferences.getBoolean("blur", true) }
+        if (blurPreference == null) blurPreference = saved
     }
+    val blur = blurPreference ?: true
     var token by remember { mutableStateOf("") }
     var catalogReady by remember { mutableStateOf(false) }
     var tabHistory by rememberSaveable { mutableStateOf(arrayListOf(CatalogTab.Home.name)) }
@@ -188,8 +190,8 @@ internal fun CatalogApp(onPlaybackTest: (() -> Unit)? = null) {
                         saving = savingCredential,
                         blur = blur,
                         onBlur = { enabled ->
-                            blur = enabled
-                            scope.launch(Dispatchers.IO) { preferences.edit().putBoolean("blur", enabled).apply() }
+                            blurPreference = enabled
+                            preferences.edit().putBoolean("blur", enabled).apply()
                         },
                         onPlaybackTest = onPlaybackTest,
                     ) { value ->

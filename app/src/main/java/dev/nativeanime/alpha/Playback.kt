@@ -62,6 +62,7 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy.LoadErrorInfo
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.delay
@@ -144,7 +145,11 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
                 }
             }
             val sourceFactory = DefaultMediaSourceFactory(context.applicationContext)
-                .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(1))
+                .setLoadErrorHandlingPolicy(object : DefaultLoadErrorHandlingPolicy(1) {
+                    override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorInfo): Long =
+                        if (loadErrorInfo.errorCount > 1) C.TIME_UNSET
+                        else super.getRetryDelayMsFor(loadErrorInfo)
+                })
             val engine = ExoPlayer.Builder(context.applicationContext, renderers)
                 .setMediaSourceFactory(sourceFactory)
                 .build()
