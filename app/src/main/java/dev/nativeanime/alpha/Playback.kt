@@ -175,8 +175,8 @@ private class Media3PlayerTransport(
         snapshot = snapshot.copy(decoderName = decoderName)
     }
 
-    fun updateError(message: String?) {
-        snapshot = snapshot.copy(errorMessage = message)
+    fun updateError(message: String?, fallbackAvailable: Boolean = false) {
+        snapshot = snapshot.copy(errorMessage = message, fallbackAvailable = fallbackAvailable)
     }
 
     fun updateTracks(tracks: Tracks) {
@@ -341,8 +341,8 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
     val context = LocalContext.current
     val activity = context as? Activity
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    val progress = remember(context.applicationContext) {
-        context.applicationContext.getSharedPreferences("playback_progress", Context.MODE_PRIVATE)
+    val database = remember(context.applicationContext) {
+        StillDatabase.get(context.applicationContext)
     }
     val settings = remember(context.applicationContext) {
         context.applicationContext.getSharedPreferences("playback_settings", Context.MODE_PRIVATE)
@@ -429,7 +429,7 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
 
     DisposableEffect(lifecycle, episode) {
         transport.resetForEpisode(
-            initialPositionMs = progress.getLong(episode.key, 0L),
+            initialPositionMs = database.getPositionMs(episode.key),
             speed = speed,
             preferAudio = preferAudio,
             preferText = preferText,
@@ -511,7 +511,11 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
                     if (player !== engine) return
                     transport.updateState(playbackState.toPlayerPlaybackState())
                     if (playbackState == Player.STATE_ENDED) {
-                        progress.edit().remove(episode.key).apply()
+                        database.markCompletedAsync(
+                            episode.key,
+                            durationMs = engine.duration.coerceAtLeast(0L),
+                            title = episode.title,
+                        )
                     }
                 }
 
@@ -530,16 +534,24 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
                 override fun onPlayerError(failure: PlaybackException) {
                     if (player !== engine) return
                     Log.w("StillPlayback", failure.errorCodeName)
+                    val fallback = MpvFallbackPolicy.shouldOfferFallback(
+                        currentEngine = PlayerEngineKind.Media3,
+                        alreadyAttempted = false,
+                        errorCode = failure.errorCode,
+                        uri = episode.uri,
+                    )
                     transport.updateError(
-                        when (failure.errorCode) {
+                        message = when (failure.errorCode) {
                             PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
                             PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ->
                                 "Connection interrupted. Retry playback."
                             PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
                             PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED ->
-                                "This device could not decode the video."
+                                if (fallback) "Decoder error. Compatibility fallback available."
+                                else "This device could not decode the video."
                             else -> "Playback failed. Retry playback."
                         },
+                        fallbackAvailable = fallback,
                     )
                 }
             })
@@ -564,7 +576,12 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
             val engine = player ?: return
             transport.positionMs.longValue = engine.currentPosition.coerceAtLeast(0L)
             if (engine.playbackState != Player.STATE_ENDED && engine.isCurrentMediaItemSeekable) {
-                progress.edit().putLong(episode.key, transport.positionMs.longValue).apply()
+                database.saveProgressAsync(
+                    episode.key,
+                    positionMs = transport.positionMs.longValue,
+                    durationMs = engine.duration.coerceAtLeast(0L),
+                    title = episode.title,
+                )
             }
             playIntent = engine.playWhenReady
             player = null
@@ -663,7 +680,12 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
             transport.positionMs.longValue = engine.currentPosition.coerceAtLeast(0L)
             transport.bufferedPositionMs.longValue = engine.bufferedPosition.coerceAtLeast(0L)
             if (++ticks % 60 == 0 && transport.snapshot.seekable) {
-                progress.edit().putLong(episode.key, transport.positionMs.longValue).apply()
+                database.saveProgressAsync(
+                    episode.key,
+                    positionMs = transport.positionMs.longValue,
+                    durationMs = transport.snapshot.durationMs,
+                    title = episode.title,
+                )
             }
         }
     }

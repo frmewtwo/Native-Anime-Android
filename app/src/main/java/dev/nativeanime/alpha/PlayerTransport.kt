@@ -46,6 +46,8 @@ internal data class PlayerPlaybackSnapshot(
     val speed: Float = 1f,
     val tracks: List<PlayerTrackOption> = emptyList(),
     val textDisabled: Boolean = false,
+    val engine: PlayerEngineKind = PlayerEngineKind.Media3,
+    val fallbackAvailable: Boolean = false,
 ) {
     val audioTracks: List<PlayerTrackOption>
         get() = tracks.filter { it.kind == PlayerTrackKind.Audio }

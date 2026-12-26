@@ -195,6 +195,7 @@ internal fun AlphaSettings(
                 SettingsPage.Playback -> {
                     SettingsText("Playback engine", weight = FontWeight.SemiBold)
                     SettingsText("Media3 ExoPlayer · Auto quality", color = alphaMuted)
+                    SettingsText("Compatibility fallback (libmpv) loads lazily when packaged.", size = 12, color = alphaMuted)
                     SettingsSwitch("Autoplay next episode", autoNext) {
                         autoNext = it
                         preferences.edit().putBoolean("auto_next", it).apply()
