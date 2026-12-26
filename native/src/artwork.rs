@@ -6,7 +6,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
-    sync::{LazyLock, Mutex},
+    sync::{LazyLock, Mutex, RwLock},
     time::{Duration, Instant},
 };
 use tokio::sync::OnceCell;
@@ -16,8 +16,13 @@ const API: &str = "https://api.themoviedb.org/3";
 const CONFIG: &str = "https://api.themoviedb.org/3/configuration";
 const CDN: &str = "https://image.tmdb.org/t/p/";
 static CONFIGURATION: OnceCell<ImageConfiguration> = OnceCell::const_new();
-static CACHE: LazyLock<Mutex<HashMap<u32, CachedArtwork>>> =
+static SCOPE: RwLock<String> = RwLock::new(String::new());
+static CACHE: LazyLock<Mutex<HashMap<String, CachedArtwork>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub(crate) fn clear_memory_cache() {
+    CACHE.lock().unwrap().clear();
+}
 
 #[derive(Clone, Deserialize, Serialize, uniffi::Record)]
 pub struct Artwork {
@@ -160,6 +165,17 @@ pub async fn load_artwork(
     lookup_artwork(anime, read_token, true).await
 }
 
+#[uniffi::export]
+pub fn set_tmdb_artwork_scope(scope: String) {
+    if scope.len() <= 64
+        && scope
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+    {
+        *SCOPE.write().unwrap() = scope;
+    }
+}
+
 async fn lookup_artwork(
     anime: Details,
     read_token: String,
@@ -169,29 +185,29 @@ async fn lookup_artwork(
     if token.is_empty() {
         return Ok(None);
     }
-    if let Some(value) = cached_artwork(anime.id, full) {
-        return Ok(value);
-    }
-
+    let scope = SCOPE.read().unwrap().clone();
     let key = format!(
-        "tmdb:1:{:016x}:{}",
+        "tmdb:2:{scope}:{:016x}:{}",
         cache::fingerprint(include_str!("reviewed_artwork.json")),
         anime.id,
     );
+    if let Some(value) = cached_artwork(&key, full) {
+        return Ok(value);
+    }
     let _request = cache::request(&key).await;
-    if let Some(value) = cached_artwork(anime.id, full) {
+    if let Some(value) = cached_artwork(&key, full) {
         return Ok(value);
     }
     let full_key = format!("{key}:full");
     if let Some((value, ttl)) = cache::get::<Option<Artwork>>(&full_key).await
         && (full || reusable_poster(value.as_ref()))
     {
-        remember_artwork(anime.id, true, value.clone(), ttl);
+        remember_artwork(&key, true, value.clone(), ttl);
         return Ok(value);
     }
     let poster_key = format!("{key}:poster");
     if !full && let Some((value, ttl)) = cache::get::<Option<Artwork>>(&poster_key).await {
-        remember_artwork(anime.id, false, value.clone(), ttl);
+        remember_artwork(&key, false, value.clone(), ttl);
         return Ok(value);
     }
     let reviewed: Vec<Reviewed> = serde_json::from_str(include_str!("reviewed_artwork.json"))
@@ -199,13 +215,13 @@ async fn lookup_artwork(
     let result = if let Some(entry) = reviewed.iter().find(|entry| entry.anilist_id == anime.id) {
         reviewed_artwork(entry, token).await?
     } else {
-        find_artwork(&anime, token, full, &poster_key).await?
+        find_artwork(&anime, token, full, &scope, &poster_key).await?
     };
     let positive = result
         .as_ref()
         .is_some_and(|artwork| full || artwork.poster.is_some());
     let ttl = Duration::from_secs(24 * 3600 * if positive { 30 } else { 1 });
-    remember_artwork(anime.id, full, result.clone(), ttl);
+    remember_artwork(&key, full, result.clone(), ttl);
     cache::put(
         if full { &full_key } else { &poster_key },
         result.clone(),
@@ -215,9 +231,9 @@ async fn lookup_artwork(
     Ok(result)
 }
 
-fn cached_artwork(id: u32, full: bool) -> Option<Option<Artwork>> {
+fn cached_artwork(key: &str, full: bool) -> Option<Option<Artwork>> {
     let cache = CACHE.lock().unwrap();
-    let entry = cache.get(&id)?;
+    let entry = cache.get(key)?;
     let covers_request = if full {
         entry.full
     } else {
@@ -232,19 +248,19 @@ fn reusable_poster(artwork: Option<&Artwork>) -> bool {
     artwork.is_none_or(|artwork| artwork.poster.is_some())
 }
 
-fn remember_artwork(id: u32, full: bool, value: Option<Artwork>, ttl: Duration) {
+fn remember_artwork(key: &str, full: bool, value: Option<Artwork>, ttl: Duration) {
     let mut cache = CACHE.lock().unwrap();
     if cache.len() >= 256
-        && !cache.contains_key(&id)
+        && !cache.contains_key(key)
         && let Some(oldest) = cache
             .iter()
             .min_by_key(|(_, item)| item.expires)
-            .map(|(id, _)| *id)
+            .map(|(id, _)| id.clone())
     {
         cache.remove(&oldest);
     }
     cache.insert(
-        id,
+        key.to_owned(),
         CachedArtwork {
             expires: Instant::now() + ttl,
             value,
@@ -324,10 +340,11 @@ async fn find_artwork(
     anime: &Details,
     token: &str,
     full: bool,
+    scope: &str,
     poster_key: &str,
 ) -> Result<Option<Artwork>, CatalogError> {
     let key = format!(
-        "tmdb:identity:1:{}:{:016x}",
+        "tmdb:identity:2:{scope}:{}:{:016x}",
         anime.id,
         cache::fingerprint((
             &anime.title.native,

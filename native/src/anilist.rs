@@ -14,6 +14,10 @@ const SEARCH_CACHE_LIMIT: usize = 16;
 const SEARCH_CACHE_TTL: Duration = Duration::from_secs(60);
 static SEARCH_CACHE: Mutex<VecDeque<(String, Instant, Value)>> = Mutex::new(VecDeque::new());
 
+pub(crate) fn clear_search_cache() {
+    SEARCH_CACHE.lock().unwrap().clear();
+}
+
 const DISCOVERY_QUERY: &str = r#"
 query Discovery($season: MediaSeason!, $year: Int!) {
   trending: Page(page: 1, perPage: 20) {
@@ -341,7 +345,22 @@ async fn graphql<T: serde::de::DeserializeOwned + Send + 'static>(
         }
     }
     let request = network::client()?.post(ENDPOINT).json(&body);
-    let response: Response<Value> = network::json(Origin::AniList, request).await?;
+    let response: Response<Value> = match network::json(Origin::AniList, request).await {
+        Ok(response) => response,
+        Err(error) => {
+            if persisted
+                && matches!(
+                    error,
+                    CatalogError::Offline | CatalogError::RateLimited | CatalogError::Unavailable
+                )
+                && let Some((data, _)) =
+                    cache::get_with_grace(&key, Duration::from_secs(7 * 24 * 3600)).await
+            {
+                return Ok(data);
+            }
+            return Err(error);
+        }
+    };
     if !response.errors.is_empty() {
         return Err(CatalogError::InvalidResponse);
     }

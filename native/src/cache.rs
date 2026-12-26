@@ -29,6 +29,20 @@ pub fn configure_catalog_cache(cache_dir: String) {
     }
 }
 
+#[uniffi::export]
+pub fn clear_catalog_cache() -> bool {
+    crate::anilist::clear_search_cache();
+    crate::artwork::clear_memory_cache();
+    let Some(root) = DIRECTORY_ROOT.get() else {
+        return true;
+    };
+    let _write = WRITES.lock().unwrap();
+    match fs::remove_dir_all(root) {
+        Ok(()) => true,
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
 pub(crate) async fn request(key: &str) -> OwnedMutexGuard<()> {
     let gate = {
         let mut requests = REQUESTS
@@ -48,9 +62,16 @@ pub(crate) async fn request(key: &str) -> OwnedMutexGuard<()> {
 }
 
 pub(crate) async fn get<T: DeserializeOwned + Send + 'static>(key: &str) -> Option<(T, Duration)> {
+    get_with_grace(key, Duration::ZERO).await
+}
+
+pub(crate) async fn get_with_grace<T: DeserializeOwned + Send + 'static>(
+    key: &str,
+    grace: Duration,
+) -> Option<(T, Duration)> {
     let root = DIRECTORY_ROOT.get()?;
     let key = key.to_owned();
-    tokio::task::spawn_blocking(move || read(root, &key, timestamp()?))
+    tokio::task::spawn_blocking(move || read(root, &key, timestamp()?, grace))
         .await
         .ok()
         .flatten()
@@ -103,7 +124,12 @@ fn path_for(root: &Path, key: &str) -> PathBuf {
     root.join(format!("{:016x}.json", fingerprint(key)))
 }
 
-fn read<T: DeserializeOwned>(root: &Path, key: &str, now: u64) -> Option<(T, Duration)> {
+fn read<T: DeserializeOwned>(
+    root: &Path,
+    key: &str,
+    now: u64,
+    grace: Duration,
+) -> Option<(T, Duration)> {
     let mut data = Vec::new();
     File::open(path_for(root, key))
         .ok()?
@@ -114,10 +140,16 @@ fn read<T: DeserializeOwned>(root: &Path, key: &str, now: u64) -> Option<(T, Dur
         return None;
     }
     let entry: Stored<T> = serde_json::from_slice(&data).ok()?;
-    if entry.key != key || now < entry.created || now >= entry.expires {
+    if entry.key != key
+        || now < entry.created
+        || now >= entry.expires.saturating_add(grace.as_secs())
+    {
         return None;
     }
-    Some((entry.value, Duration::from_secs(entry.expires - now)))
+    Some((
+        entry.value,
+        Duration::from_secs(entry.expires.saturating_sub(now)),
+    ))
 }
 
 fn write<T: Serialize>(
@@ -193,14 +225,19 @@ mod tests {
         let root = std::env::temp_dir().join(format!("still-cache-test-{}", std::process::id()));
         write(&root, "artwork", None::<u32>, 100, 130).unwrap();
         assert_eq!(
-            read::<Option<u32>>(&root, "artwork", 129),
+            read::<Option<u32>>(&root, "artwork", 129, Duration::ZERO),
             Some((None, Duration::from_secs(1))),
         );
-        assert!(read::<Option<u32>>(&root, "artwork", 130).is_none());
-        assert!(read::<Option<u32>>(&root, "artwork", 99).is_none());
-        assert!(read::<Option<u32>>(&root, "different", 101).is_none());
+        assert!(read::<Option<u32>>(&root, "artwork", 130, Duration::ZERO).is_none());
+        assert_eq!(
+            read::<Option<u32>>(&root, "artwork", 130, Duration::from_secs(1)),
+            Some((None, Duration::ZERO)),
+        );
+        assert!(read::<Option<u32>>(&root, "artwork", 131, Duration::from_secs(1)).is_none());
+        assert!(read::<Option<u32>>(&root, "artwork", 99, Duration::ZERO).is_none());
+        assert!(read::<Option<u32>>(&root, "different", 101, Duration::ZERO).is_none());
         fs::write(path_for(&root, "artwork"), b"truncated").unwrap();
-        assert!(read::<Option<u32>>(&root, "artwork", 101).is_none());
+        assert!(read::<Option<u32>>(&root, "artwork", 101, Duration::ZERO).is_none());
         fs::remove_dir_all(root).unwrap();
     }
 }
