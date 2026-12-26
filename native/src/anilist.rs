@@ -82,7 +82,8 @@ struct Response {
 }
 
 pub fn parse_discovery(body: &[u8]) -> Result<Discovery, DiscoveryError> {
-    let response: Response = serde_json::from_slice(body).map_err(DiscoveryError::InvalidResponse)?;
+    let response: Response =
+        serde_json::from_slice(body).map_err(DiscoveryError::InvalidResponse)?;
     if !response.errors.is_empty() {
         return Err(DiscoveryError::GraphQl);
     }
@@ -96,7 +97,10 @@ mod tests {
     #[test]
     fn builds_a_single_request_for_both_shelves() {
         let request = discovery_request(Season::Fall, 2026);
-        assert_eq!(request["variables"], json!({"season": "FALL", "year": 2026}));
+        assert_eq!(
+            request["variables"],
+            json!({"season": "FALL", "year": 2026})
+        );
         let query = request["query"].as_str().unwrap();
         assert!(query.contains("trending: Page"));
         assert!(query.contains("seasonal: Page"));
@@ -128,6 +132,9 @@ mod tests {
     #[test]
     fn distinguishes_graphql_errors_from_empty_shelves() {
         let body = br#"{"data":null,"errors":[{"message":"Too Many Requests"}]}"#;
-        assert!(matches!(parse_discovery(body), Err(DiscoveryError::GraphQl)));
+        assert!(matches!(
+            parse_discovery(body),
+            Err(DiscoveryError::GraphQl)
+        ));
     }
 }
