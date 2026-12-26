@@ -1,0 +1,1225 @@
+package dev.nativeanime.alpha
+
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableLongState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.scale
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
+
+@Immutable
+internal data class PlayerEpisodeItem(
+    val key: String,
+    val title: String,
+    val isFixture: Boolean = false,
+)
+
+private val PlayerInk = Color(0xFFF2F4F1)
+private val PlayerMuted = Color(0xFFD1DBDF)
+private val PlayerButtonFill = Color(0xB8101719)
+private val PlayerCenterFill = Color(0xB5141C20)
+private val PlayerPlayFill = Color(0xFFE1EEF2)
+private val PlayerPlayInk = Color(0xFF172B35)
+private val PlayerBadgeFill = Color(0xC9182124)
+private val PlayerFeedbackFill = Color(0xEE1E292F)
+private val PlayerSurface = Color(0xFF2B373B)
+private val PlayerDivider = Color(0xFF343B3E)
+
+private enum class PlayerGlyphKind {
+    Pause,
+    Rewind,
+    Forward,
+    Captions,
+    Audio,
+    Previous,
+    Next,
+    Lock,
+    Unlock,
+    Fullscreen,
+    Check,
+}
+
+@Composable
+private fun PlayerGlyph(
+    kind: PlayerGlyphKind,
+    tint: Color,
+    modifier: Modifier = Modifier,
+    strokeWidth: Float = 1.9f,
+) {
+    Canvas(modifier) {
+        val sx = size.width / 24f
+        val sy = size.height / 24f
+        val factor = minOf(sx, sy)
+        val stroke = Stroke(width = strokeWidth, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        scale(factor, factor, pivot = Offset.Zero) {
+            when (kind) {
+                PlayerGlyphKind.Pause -> {
+                    val barStroke = Stroke(width = 3.2f, cap = StrokeCap.Round)
+                    drawLine(tint, Offset(8f, 5f), Offset(8f, 19f), strokeWidth = barStroke.width, cap = StrokeCap.Round)
+                    drawLine(tint, Offset(16f, 5f), Offset(16f, 19f), strokeWidth = barStroke.width, cap = StrokeCap.Round)
+                }
+
+                PlayerGlyphKind.Rewind -> {
+                    drawArc(
+                        color = tint,
+                        startAngle = 186f,
+                        sweepAngle = 305f,
+                        useCenter = false,
+                        topLeft = Offset(3f, 3f),
+                        size = Size(18f, 18f),
+                        style = stroke,
+                    )
+                    drawLine(tint, Offset(3f, 4f), Offset(3f, 11f), strokeWidth = strokeWidth, cap = StrokeCap.Round)
+                    drawLine(tint, Offset(3f, 11f), Offset(10f, 11f), strokeWidth = strokeWidth, cap = StrokeCap.Round)
+                }
+
+                PlayerGlyphKind.Forward -> {
+                    drawArc(
+                        color = tint,
+                        startAngle = 354f,
+                        sweepAngle = -305f,
+                        useCenter = false,
+                        topLeft = Offset(3f, 3f),
+                        size = Size(18f, 18f),
+                        style = stroke,
+                    )
+                    drawLine(tint, Offset(21f, 4f), Offset(21f, 11f), strokeWidth = strokeWidth, cap = StrokeCap.Round)
+                    drawLine(tint, Offset(21f, 11f), Offset(14f, 11f), strokeWidth = strokeWidth, cap = StrokeCap.Round)
+                }
+
+                PlayerGlyphKind.Captions -> {
+                    drawRoundRect(
+                        color = tint,
+                        topLeft = Offset(3f, 5f),
+                        size = Size(18f, 14f),
+                        cornerRadius = CornerRadius(3f, 3f),
+                        style = stroke,
+                    )
+                    drawArc(
+                        color = tint,
+                        startAngle = 45f,
+                        sweepAngle = 270f,
+                        useCenter = false,
+                        topLeft = Offset(6.8f, 9.8f),
+                        size = Size(4.4f, 4.4f),
+                        style = stroke,
+                    )
+                    drawArc(
+                        color = tint,
+                        startAngle = 45f,
+                        sweepAngle = 270f,
+                        useCenter = false,
+                        topLeft = Offset(12.8f, 9.8f),
+                        size = Size(4.4f, 4.4f),
+                        style = stroke,
+                    )
+                }
+
+                PlayerGlyphKind.Audio -> {
+                    val speaker = Path().apply {
+                        moveTo(4f, 9f)
+                        lineTo(8f, 9f)
+                        lineTo(13f, 5f)
+                        lineTo(13f, 19f)
+                        lineTo(8f, 15f)
+                        lineTo(4f, 15f)
+                        close()
+                    }
+                    drawPath(speaker, tint, style = stroke)
+                    drawArc(
+                        color = tint,
+                        startAngle = -45f,
+                        sweepAngle = 90f,
+                        useCenter = false,
+                        topLeft = Offset(9.5f, 8.5f),
+                        size = Size(7f, 7f),
+                        style = stroke,
+                    )
+                    drawArc(
+                        color = tint,
+                        startAngle = -45f,
+                        sweepAngle = 90f,
+                        useCenter = false,
+                        topLeft = Offset(6.5f, 5.5f),
+                        size = Size(13f, 13f),
+                        style = stroke,
+                    )
+                }
+
+                PlayerGlyphKind.Next -> {
+                    val triangle = Path().apply {
+                        moveTo(6f, 5f)
+                        lineTo(15.5f, 12f)
+                        lineTo(6f, 19f)
+                        close()
+                    }
+                    drawPath(triangle, tint, style = stroke)
+                    drawLine(tint, Offset(19f, 5f), Offset(19f, 19f), strokeWidth = strokeWidth, cap = StrokeCap.Round)
+                }
+
+                PlayerGlyphKind.Previous -> {
+                    val triangle = Path().apply {
+                        moveTo(18f, 5f)
+                        lineTo(8.5f, 12f)
+                        lineTo(18f, 19f)
+                        close()
+                    }
+                    drawPath(triangle, tint, style = stroke)
+                    drawLine(tint, Offset(5f, 5f), Offset(5f, 19f), strokeWidth = strokeWidth, cap = StrokeCap.Round)
+                }
+
+                PlayerGlyphKind.Lock -> {
+                    drawRoundRect(
+                        color = tint,
+                        topLeft = Offset(5f, 10f),
+                        size = Size(14f, 11f),
+                        cornerRadius = CornerRadius(2.5f, 2.5f),
+                        style = stroke,
+                    )
+                    drawArc(
+                        color = tint,
+                        startAngle = 180f,
+                        sweepAngle = 180f,
+                        useCenter = false,
+                        topLeft = Offset(8f, 3f),
+                        size = Size(8f, 8f),
+                        style = stroke,
+                    )
+                    drawLine(tint, Offset(8f, 7f), Offset(8f, 10f), strokeWidth = strokeWidth, cap = StrokeCap.Round)
+                    drawLine(tint, Offset(16f, 7f), Offset(16f, 10f), strokeWidth = strokeWidth, cap = StrokeCap.Round)
+                }
+
+                PlayerGlyphKind.Unlock -> {
+                    drawRoundRect(
+                        color = tint,
+                        topLeft = Offset(5f, 10f),
+                        size = Size(14f, 11f),
+                        cornerRadius = CornerRadius(2.5f, 2.5f),
+                        style = stroke,
+                    )
+                    drawArc(
+                        color = tint,
+                        startAngle = 180f,
+                        sweepAngle = 165f,
+                        useCenter = false,
+                        topLeft = Offset(8f, 3f),
+                        size = Size(8f, 8f),
+                        style = stroke,
+                    )
+                    drawLine(tint, Offset(8f, 7f), Offset(8f, 10f), strokeWidth = strokeWidth, cap = StrokeCap.Round)
+                }
+
+                PlayerGlyphKind.Fullscreen -> {
+                    val corners = Path().apply {
+                        moveTo(4f, 9f); lineTo(4f, 4f); lineTo(9f, 4f)
+                        moveTo(15f, 4f); lineTo(20f, 4f); lineTo(20f, 9f)
+                        moveTo(20f, 15f); lineTo(20f, 20f); lineTo(15f, 20f)
+                        moveTo(9f, 20f); lineTo(4f, 20f); lineTo(4f, 15f)
+                    }
+                    drawPath(corners, tint, style = stroke)
+                }
+
+                PlayerGlyphKind.Check -> {
+                    val check = Path().apply {
+                        moveTo(5f, 12.5f)
+                        lineTo(9.5f, 17f)
+                        lineTo(19f, 7f)
+                    }
+                    drawPath(check, tint, style = stroke)
+                }
+            }
+        }
+    }
+}
+
+@kotlin.OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun PlayerControlsOverlay(
+    transport: PlayerTransport,
+    episodes: List<PlayerEpisodeItem>,
+    currentIndex: Int,
+    timelineKey: Any,
+    controlsVisible: Boolean,
+    locked: Boolean,
+    isFullscreen: Boolean,
+    feedbackMessage: String?,
+    feedbackNonce: Int,
+    onToggleControls: () -> Unit,
+    onFeedback: (String) -> Unit,
+    onBack: () -> Unit,
+    onOpenTracks: (PlayerTrackKind) -> Unit,
+    onOpenOptions: () -> Unit,
+    onOpenEpisodes: () -> Unit,
+    onToggleLock: () -> Unit,
+    onToggleFullscreen: () -> Unit,
+    onSelectEpisode: (Int) -> Unit,
+) {
+    val snapshot = transport.snapshot
+    val episode = episodes[currentIndex]
+    val hasPrevious = currentIndex > 0
+    val hasNext = currentIndex < episodes.lastIndex
+    var visibleFeedback by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(feedbackMessage, feedbackNonce) {
+        if (feedbackMessage == null) {
+            visibleFeedback = null
+            return@LaunchedEffect
+        }
+        visibleFeedback = feedbackMessage
+        delay(1200L)
+        visibleFeedback = null
+    }
+
+    val canvasInteraction = remember { MutableInteractionSource() }
+    val chromeVisible = controlsVisible && !locked
+
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxSize()
+            .clickable(interactionSource = canvasInteraction, indication = null) {
+                if (locked) onFeedback("Player locked") else onToggleControls()
+            },
+    ) {
+        val compact = maxWidth < 560.dp
+        val narrow = maxWidth < 360.dp
+        val edgePadding: Dp = when {
+            narrow -> 10.dp
+            compact -> 14.dp
+            else -> 22.dp
+        }
+
+        if (chromeVisible) {
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.verticalGradient(
+                            0f to Color(0xAA000000),
+                            0.30f to Color.Transparent,
+                            0.60f to Color.Transparent,
+                            1f to Color(0xCC000000),
+                        ),
+                    ),
+            )
+        }
+
+        Box(
+            Modifier
+                .fillMaxSize()
+                .safeDrawingPadding()
+                .padding(horizontal = edgePadding, vertical = if (compact) 10.dp else 8.dp),
+        ) {
+            // Top bar: round back, title, captions, options (hidden when locked or chrome hidden).
+            if (chromeVisible) {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .align(Alignment.TopCenter),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        RoundIconButton(
+                            description = "Back",
+                            onClick = onBack,
+                        ) {
+                            AlphaGlyph(AlphaIcon.Back, PlayerInk, Modifier.size(22.dp))
+                        }
+
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            BasicText(
+                                text = episode.title,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                style = TextStyle(
+                                    color = PlayerInk,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                ),
+                            )
+                            val subtitle = buildString {
+                                append("Episode ")
+                                append(currentIndex + 1)
+                                append(" of ")
+                                append(episodes.size)
+                                if (episode.isFixture) append(" · Test media")
+                            }
+                            BasicText(
+                                text = subtitle,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                style = TextStyle(color = PlayerMuted, fontSize = 12.sp),
+                            )
+                        }
+
+                        RoundIconButton(
+                            description = "Captions",
+                            onClick = { onOpenTracks(PlayerTrackKind.Text) },
+                        ) {
+                            PlayerGlyph(PlayerGlyphKind.Captions, PlayerInk, Modifier.size(22.dp))
+                        }
+
+                        RoundIconButton(
+                            description = "Options",
+                            onClick = onOpenOptions,
+                        ) {
+                            AlphaGlyph(AlphaIcon.Settings, PlayerInk, Modifier.size(22.dp))
+                        }
+                    }
+
+                    // Compact status badges preserving exact UIAutomator smoke labels.
+                    if (snapshot.firstFrameRendered || snapshot.captionReceived || snapshot.decoderName != null) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            if (snapshot.firstFrameRendered) PlayerStatusBadge("Video ready")
+                            if (snapshot.captionReceived) PlayerStatusBadge("Caption received")
+                            snapshot.decoderName?.let { PlayerStatusBadge(it) }
+                        }
+                    }
+                }
+            }
+
+            // Center state message (loading/ended/error) or rewind / play / forward controls.
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.Center),
+                contentAlignment = Alignment.Center,
+            ) {
+                when {
+                    snapshot.errorMessage != null -> {
+                        Column(
+                            modifier = Modifier
+                                .background(PlayerBadgeFill, RoundedCornerShape(16.dp))
+                                .padding(horizontal = 18.dp, vertical = 14.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            BasicText(
+                                text = snapshot.errorMessage,
+                                style = TextStyle(color = PlayerInk, fontSize = 14.sp, textAlign = TextAlign.Center),
+                            )
+                            SheetPillButton(text = "Retry", selected = true) { transport.retry() }
+                        }
+                    }
+
+                    chromeVisible -> {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(14.dp),
+                        ) {
+                            if (!snapshot.firstFrameRendered) {
+                                val message = if (snapshot.state == PlayerPlaybackState.Ended) {
+                                    "Episode ended"
+                                } else {
+                                    "Loading video…"
+                                }
+                                PlayerStatusBadge(message)
+                            }
+
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(if (compact) 28.dp else 64.dp),
+                            ) {
+                                SeekStepButton(
+                                    label = "Back 10s",
+                                    glyph = PlayerGlyphKind.Rewind,
+                                    enabled = snapshot.seekable,
+                                    onClick = {
+                                        if (snapshot.seekable) {
+                                            transport.seekBy(-10_000L)
+                                            onFeedback("-10s · ${formatPlayerTime(transport.positionMs.longValue)}")
+                                        }
+                                    },
+                                )
+
+                                Box(
+                                    modifier = Modifier
+                                        .size(68.dp)
+                                        .clip(CircleShape)
+                                        .background(PlayerPlayFill)
+                                        .clickable(role = Role.Button) {
+                                            transport.togglePlayPause()
+                                        }
+                                        .semantics {
+                                            contentDescription = if (snapshot.isPlaying) "Pause" else "Play"
+                                        },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    if (snapshot.isPlaying) {
+                                        PlayerGlyph(PlayerGlyphKind.Pause, PlayerPlayInk, Modifier.size(28.dp))
+                                    } else {
+                                        AlphaGlyph(AlphaIcon.Play, PlayerPlayInk, Modifier.size(28.dp))
+                                    }
+                                }
+
+                                SeekStepButton(
+                                    label = "Ahead 10s",
+                                    glyph = PlayerGlyphKind.Forward,
+                                    enabled = snapshot.seekable,
+                                    onClick = {
+                                        if (snapshot.seekable) {
+                                            transport.seekBy(10_000L)
+                                            onFeedback("+10s · ${formatPlayerTime(transport.positionMs.longValue)}")
+                                        }
+                                    },
+                                )
+                            }
+                        }
+                    }
+
+                    !snapshot.firstFrameRendered && !locked -> {
+                        val message = if (snapshot.state == PlayerPlaybackState.Ended) {
+                            "Episode ended"
+                        } else {
+                            "Loading video…"
+                        }
+                        PlayerStatusBadge(message)
+                    }
+                }
+            }
+
+            // Ephemeral feedback pill positioned cleanly between center and bottom controls.
+            val activeFeedback = visibleFeedback
+            if (activeFeedback != null) {
+                Box(
+                    Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = if (locked) 68.dp else 128.dp)
+                        .background(PlayerFeedbackFill, RoundedCornerShape(20.dp))
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                ) {
+                    BasicText(
+                        text = activeFeedback,
+                        style = TextStyle(color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium),
+                    )
+                }
+            }
+
+            // Bottom timeline + tools row (or lock-only button when locked).
+            if (locked) {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .align(Alignment.BottomStart),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    ToolButton(
+                        label = "Unlock",
+                        description = "Unlock player",
+                        compact = !compact,
+                        onClick = {
+                            onToggleLock()
+                            onFeedback("Unlocked")
+                        },
+                        icon = { PlayerGlyph(PlayerGlyphKind.Unlock, alphaAccent, Modifier.size(20.dp)) },
+                    )
+                }
+            } else if (controlsVisible) {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .align(Alignment.BottomCenter),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    key(timelineKey) {
+                        PlayerTimeline(
+                            positionMs = transport.positionMs,
+                            durationMs = snapshot.durationMs,
+                            seekable = snapshot.seekable,
+                            onSeek = { target ->
+                                transport.seekTo(target)
+                                onFeedback("Seek to ${formatPlayerTime(target)}")
+                            },
+                        )
+                    }
+
+                    val onPreviousClick: () -> Unit = {
+                        if (hasPrevious) {
+                            onSelectEpisode(currentIndex - 1)
+                        } else {
+                            onFeedback("No adjacent episode")
+                        }
+                    }
+                    val onNextClick: () -> Unit = {
+                        if (hasNext) {
+                            onSelectEpisode(currentIndex + 1)
+                        } else {
+                            onFeedback("No adjacent episode")
+                        }
+                    }
+
+                    if (compact) {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            CompactToolButton(
+                                label = "Lock",
+                                description = "Lock player",
+                                modifier = Modifier.weight(1f),
+                                onClick = {
+                                    onToggleLock()
+                                    onFeedback("Player locked")
+                                },
+                                icon = { PlayerGlyph(PlayerGlyphKind.Lock, PlayerInk, Modifier.size(18.dp)) },
+                            )
+                            CompactToolButton(
+                                label = formatPlaybackSpeed(snapshot.speed),
+                                description = "Playback speed",
+                                modifier = Modifier.weight(1f),
+                                onClick = onOpenOptions,
+                            )
+                            CompactToolButton(
+                                label = "Previous",
+                                enabled = hasPrevious,
+                                modifier = Modifier.weight(1f),
+                                onClick = onPreviousClick,
+                                icon = { PlayerGlyph(PlayerGlyphKind.Previous, PlayerInk, Modifier.size(18.dp)) },
+                            )
+                            CompactToolButton(
+                                label = "Next",
+                                enabled = hasNext,
+                                modifier = Modifier.weight(1f),
+                                onClick = onNextClick,
+                                icon = { PlayerGlyph(PlayerGlyphKind.Next, PlayerInk, Modifier.size(18.dp)) },
+                            )
+                            CompactToolButton(
+                                label = "Audio",
+                                modifier = Modifier.weight(1f),
+                                onClick = { onOpenTracks(PlayerTrackKind.Audio) },
+                                icon = { PlayerGlyph(PlayerGlyphKind.Audio, PlayerInk, Modifier.size(18.dp)) },
+                            )
+                            CompactToolButton(
+                                label = "Episodes",
+                                modifier = Modifier.weight(1f),
+                                onClick = onOpenEpisodes,
+                                icon = { AlphaGlyph(AlphaIcon.List, PlayerInk, Modifier.size(18.dp)) },
+                            )
+                            CompactToolButton(
+                                label = if (isFullscreen) "Exit" else "Full",
+                                description = if (isFullscreen) "Exit fullscreen" else "Fullscreen",
+                                modifier = Modifier.weight(1f),
+                                onClick = onToggleFullscreen,
+                                icon = { PlayerGlyph(PlayerGlyphKind.Fullscreen, PlayerInk, Modifier.size(18.dp)) },
+                            )
+                        }
+                    } else {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            ToolButton(
+                                label = "Lock",
+                                description = "Lock player",
+                                compact = false,
+                                onClick = {
+                                    onToggleLock()
+                                    onFeedback("Player locked")
+                                },
+                                icon = { PlayerGlyph(PlayerGlyphKind.Lock, PlayerInk, Modifier.size(20.dp)) },
+                            )
+                            ToolButton(
+                                label = formatPlaybackSpeed(snapshot.speed),
+                                description = "Playback speed",
+                                compact = false,
+                                onClick = onOpenOptions,
+                            )
+                            ToolButton(
+                                label = "Previous",
+                                enabled = hasPrevious,
+                                compact = false,
+                                onClick = onPreviousClick,
+                                icon = { PlayerGlyph(PlayerGlyphKind.Previous, PlayerInk, Modifier.size(20.dp)) },
+                            )
+                            ToolButton(
+                                label = "Next",
+                                enabled = hasNext,
+                                compact = false,
+                                onClick = onNextClick,
+                                icon = { PlayerGlyph(PlayerGlyphKind.Next, PlayerInk, Modifier.size(20.dp)) },
+                            )
+                            Spacer(Modifier.weight(1f))
+                            ToolButton(
+                                label = "Audio",
+                                compact = false,
+                                onClick = { onOpenTracks(PlayerTrackKind.Audio) },
+                                icon = { PlayerGlyph(PlayerGlyphKind.Audio, PlayerInk, Modifier.size(20.dp)) },
+                            )
+                            ToolButton(
+                                label = "Episodes",
+                                compact = false,
+                                onClick = onOpenEpisodes,
+                                icon = { AlphaGlyph(AlphaIcon.List, PlayerInk, Modifier.size(20.dp)) },
+                            )
+                            ToolButton(
+                                label = if (isFullscreen) "Exit" else "Fullscreen",
+                                description = if (isFullscreen) "Exit fullscreen" else "Fullscreen",
+                                compact = false,
+                                onClick = onToggleFullscreen,
+                                icon = { PlayerGlyph(PlayerGlyphKind.Fullscreen, PlayerInk, Modifier.size(20.dp)) },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Isolated leaf composable for 4 Hz position updates so reading [positionMs]
+ * never recomposes the rest of the player overlay or video surface.
+ */
+@Composable
+private fun PlayerTimeline(
+    positionMs: MutableLongState,
+    durationMs: Long,
+    seekable: Boolean,
+    onSeek: (Long) -> Unit,
+) {
+    var scrubbing by remember { mutableStateOf<Float?>(null) }
+    val range = maxOf(1L, durationMs).toFloat()
+    val displayed = (scrubbing ?: positionMs.longValue.toFloat()).coerceIn(0f, range)
+
+    Row(
+        Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(11.dp),
+    ) {
+        BasicText(
+            text = formatPlayerTime(displayed.toLong()),
+            modifier = Modifier.clearAndSetSemantics {
+                contentDescription = "Playback position " + formatPlayerTime(displayed.toLong())
+            },
+            style = TextStyle(
+                color = PlayerInk,
+                fontSize = 12.sp,
+                fontFeatureSettings = "tnum",
+            ),
+        )
+        Slider(
+            value = displayed,
+            onValueChange = { scrubbing = it },
+            onValueChangeFinished = {
+                scrubbing?.let { onSeek(it.toLong()) }
+                scrubbing = null
+            },
+            valueRange = 0f..range,
+            enabled = seekable && durationMs > 0L,
+            modifier = Modifier.weight(1f),
+            colors = SliderDefaults.colors(
+                thumbColor = alphaAccent,
+                activeTrackColor = alphaAccent,
+                inactiveTrackColor = Color(0x55EDF1F1),
+                disabledThumbColor = Color(0x66AEB8BB),
+                disabledActiveTrackColor = Color(0x66AEB8BB),
+                disabledInactiveTrackColor = Color(0x33AEB8BB),
+            ),
+        )
+        BasicText(
+            text = formatPlayerTime(durationMs),
+            style = TextStyle(
+                color = PlayerMuted,
+                fontSize = 12.sp,
+                fontFeatureSettings = "tnum",
+            ),
+        )
+    }
+}
+
+@Composable
+private fun RoundIconButton(
+    description: String,
+    onClick: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .size(48.dp)
+            .clip(CircleShape)
+            .background(PlayerButtonFill)
+            .clickable(role = Role.Button, onClick = onClick)
+            .semantics { contentDescription = description },
+        contentAlignment = Alignment.Center,
+    ) {
+        content()
+    }
+}
+
+@Composable
+private fun SeekStepButton(
+    label: String,
+    glyph: PlayerGlyphKind,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .alpha(if (enabled) 1f else 0.45f)
+            .clip(RoundedCornerShape(16.dp))
+            .clickable(role = Role.Button, enabled = enabled, onClick = onClick)
+            .padding(horizontal = 4.dp, vertical = 2.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(52.dp)
+                .clip(CircleShape)
+                .background(PlayerCenterFill),
+            contentAlignment = Alignment.Center,
+        ) {
+            PlayerGlyph(glyph, PlayerInk, Modifier.size(26.dp))
+            BasicText(
+                text = "10",
+                modifier = Modifier.clearAndSetSemantics {}.padding(top = 2.dp),
+                style = TextStyle(
+                    color = PlayerInk,
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.SemiBold,
+                ),
+            )
+        }
+        BasicText(
+            text = label,
+            maxLines = 1,
+            softWrap = false,
+            style = TextStyle(
+                color = PlayerInk,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium,
+            ),
+        )
+    }
+}
+
+@Composable
+private fun CompactToolButton(
+    label: String,
+    modifier: Modifier = Modifier,
+    description: String? = null,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+    icon: (@Composable () -> Unit)? = null,
+) {
+    Column(
+        modifier = modifier
+            .heightIn(min = 48.dp)
+            .alpha(if (enabled) 1f else 0.42f)
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(role = Role.Button, onClick = onClick)
+            .then(
+                if (description != null) Modifier.semantics { contentDescription = description }
+                else Modifier,
+            )
+            .padding(horizontal = 2.dp, vertical = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
+    ) {
+        icon?.invoke()
+        BasicText(
+            text = label,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
+            style = TextStyle(
+                color = PlayerInk,
+                fontSize = if (icon == null) 13.sp else 10.sp,
+                fontWeight = if (icon == null) FontWeight.SemiBold else FontWeight.Medium,
+                textAlign = TextAlign.Center,
+            ),
+        )
+    }
+}
+
+@Composable
+private fun ToolButton(
+    label: String,
+    compact: Boolean,
+    description: String? = null,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+    icon: (@Composable () -> Unit)? = null,
+) {
+    Row(
+        modifier = Modifier
+            .widthIn(min = 48.dp)
+            .heightIn(min = 48.dp)
+            .alpha(if (enabled) 1f else 0.42f)
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(role = Role.Button, onClick = onClick)
+            .then(
+                if (description != null) Modifier.semantics { contentDescription = description }
+                else Modifier,
+            )
+            .padding(horizontal = if (compact) 6.dp else 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+    ) {
+        icon?.invoke()
+        BasicText(
+            text = label,
+            maxLines = 1,
+            softWrap = false,
+            style = TextStyle(
+                color = PlayerInk,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+            ),
+        )
+    }
+}
+
+@Composable
+private fun PlayerStatusBadge(text: String) {
+    Box(
+        Modifier
+            .background(PlayerBadgeFill, RoundedCornerShape(7.dp))
+            .padding(horizontal = 9.dp, vertical = 5.dp),
+    ) {
+        BasicText(
+            text = text,
+            style = TextStyle(color = Color(0xFFD8E4E7), fontSize = 11.sp),
+        )
+    }
+}
+
+@Composable
+private fun SheetHeader(title: String, onDismiss: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        BasicText(
+            text = title,
+            modifier = Modifier.weight(1f),
+            style = TextStyle(color = PlayerInk, fontSize = 22.sp, fontWeight = FontWeight.SemiBold),
+        )
+        RoundIconButton(description = "Close", onClick = onDismiss) {
+            AlphaGlyph(AlphaIcon.Close, PlayerInk, Modifier.size(20.dp))
+        }
+    }
+}
+
+@Composable
+private fun SheetPillButton(
+    text: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    val background = if (selected) alphaAccent else PlayerSurface
+    val tint = if (selected) alphaOnAccent else PlayerInk
+    Box(
+        modifier = Modifier
+            .heightIn(min = 48.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .background(background)
+            .clickable(role = Role.Button, onClick = onClick)
+            .semantics { this.selected = selected }
+            .padding(horizontal = 16.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        BasicText(
+            text = text,
+            style = TextStyle(color = tint, fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
+        )
+    }
+}
+
+@kotlin.OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun PlayerOptionsSheet(
+    speed: Float,
+    fitMode: PlayerFitMode,
+    onSelectSpeed: (Float) -> Unit,
+    onSelectFit: (PlayerFitMode) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlphaSheet(onDismiss = onDismiss, blur = false) {
+        SheetHeader("Playback options", onDismiss)
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .heightIn(max = 360.dp)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            BasicText(
+                text = "Speed",
+                style = TextStyle(color = PlayerMuted, fontSize = 13.sp, fontWeight = FontWeight.SemiBold),
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                PLAYBACK_SPEEDS.forEach { rate ->
+                    SheetPillButton(
+                        text = formatPlaybackSpeed(rate),
+                        selected = speed == rate,
+                        onClick = { onSelectSpeed(rate) },
+                    )
+                }
+            }
+
+            BasicText(
+                text = "Screen fit",
+                style = TextStyle(color = PlayerMuted, fontSize = 13.sp, fontWeight = FontWeight.SemiBold),
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                PlayerFitMode.entries.forEach { mode ->
+                    SheetPillButton(
+                        text = mode.label,
+                        selected = fitMode == mode,
+                        onClick = { onSelectFit(mode) },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun PlayerTracksSheet(
+    activeKind: PlayerTrackKind,
+    snapshot: PlayerPlaybackSnapshot,
+    onSelectKind: (PlayerTrackKind) -> Unit,
+    onSelectTrack: (PlayerTrackOption) -> Unit,
+    onDisableText: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlphaSheet(onDismiss = onDismiss, blur = false) {
+        SheetHeader("Audio and subtitles", onDismiss)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            PlayerTrackKind.entries.forEach { kind ->
+                SheetPillButton(
+                    text = kind.label,
+                    selected = activeKind == kind,
+                    onClick = { onSelectKind(kind) },
+                )
+            }
+        }
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .heightIn(max = 320.dp)
+                .verticalScroll(rememberScrollState()),
+        ) {
+            when (activeKind) {
+                PlayerTrackKind.Text -> {
+                    TrackOptionRow(
+                        label = "Off",
+                        detail = "Hide subtitles",
+                        selected = snapshot.textDisabled,
+                        onClick = onDisableText,
+                    )
+                    if (snapshot.textTracks.isEmpty()) {
+                        BasicText(
+                            text = "No subtitle tracks available.",
+                            modifier = Modifier.padding(vertical = 12.dp),
+                            style = TextStyle(color = PlayerMuted, fontSize = 14.sp),
+                        )
+                    } else {
+                        snapshot.textTracks.forEach { option ->
+                            TrackOptionRow(
+                                label = option.label,
+                                detail = option.language?.takeIf { !it.equals(option.label, ignoreCase = true) },
+                                selected = option.selected,
+                                onClick = { onSelectTrack(option) },
+                            )
+                        }
+                    }
+                }
+
+                PlayerTrackKind.Audio -> {
+                    if (snapshot.audioTracks.isEmpty()) {
+                        BasicText(
+                            text = "No audio tracks available.",
+                            modifier = Modifier.padding(vertical = 12.dp),
+                            style = TextStyle(color = PlayerMuted, fontSize = 14.sp),
+                        )
+                    } else {
+                        snapshot.audioTracks.forEach { option ->
+                            TrackOptionRow(
+                                label = option.label,
+                                detail = option.language?.takeIf { !it.equals(option.label, ignoreCase = true) },
+                                selected = option.selected,
+                                onClick = { onSelectTrack(option) },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TrackOptionRow(
+    label: String,
+    detail: String?,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    Column(Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 52.dp)
+                .clickable(role = Role.Button, onClick = onClick)
+                .semantics { this.selected = selected }
+                .padding(vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                BasicText(
+                    text = label,
+                    style = TextStyle(
+                        color = if (selected) alphaAccent else PlayerInk,
+                        fontSize = 15.sp,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                    ),
+                )
+                if (detail != null) {
+                    BasicText(
+                        text = detail,
+                        style = TextStyle(color = PlayerMuted, fontSize = 12.sp),
+                    )
+                }
+            }
+            if (selected) {
+                PlayerGlyph(PlayerGlyphKind.Check, alphaAccent, Modifier.size(20.dp))
+            }
+        }
+        Box(Modifier.fillMaxWidth().height(1.dp).background(PlayerDivider))
+    }
+}
+
+@Composable
+internal fun PlayerEpisodesSheet(
+    episodes: List<PlayerEpisodeItem>,
+    currentIndex: Int,
+    onSelectEpisode: (Int) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlphaSheet(onDismiss = onDismiss, blur = false) {
+        SheetHeader("Episodes", onDismiss)
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .heightIn(max = 360.dp)
+                .verticalScroll(rememberScrollState()),
+        ) {
+            episodes.forEachIndexed { idx, item ->
+                val active = idx == currentIndex
+                Column(Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 58.dp)
+                            .clickable(role = Role.Button) { onSelectEpisode(idx) }
+                            .semantics { selected = active }
+                            .padding(vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        BasicText(
+                            text = (idx + 1).toString().padStart(2, '0'),
+                            modifier = Modifier.clearAndSetSemantics {}.width(30.dp),
+                            style = TextStyle(
+                                color = if (active) alphaAccent else Color(0xFFA0AFB4),
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.Medium,
+                                fontFeatureSettings = "tnum",
+                            ),
+                        )
+                        BasicText(
+                            text = item.title,
+                            modifier = Modifier.weight(1f),
+                            style = TextStyle(
+                                color = if (active) alphaAccent else PlayerInk,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            ),
+                        )
+                        if (active) {
+                            PlayerGlyph(PlayerGlyphKind.Check, alphaAccent, Modifier.size(20.dp))
+                        } else {
+                            AlphaGlyph(AlphaIcon.Play, alphaAccent, Modifier.size(18.dp))
+                        }
+                    }
+                    Box(Modifier.fillMaxWidth().height(1.dp).background(PlayerDivider))
+                }
+            }
+        }
+    }
+}

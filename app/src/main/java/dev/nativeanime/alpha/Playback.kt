@@ -2,6 +2,8 @@ package dev.nativeanime.alpha
 
 import android.app.Activity
 import android.content.Context
+import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import android.net.Uri
 import android.os.Build
 import android.util.Log
@@ -9,39 +11,24 @@ import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawingPadding
-import androidx.compose.foundation.text.BasicText
-import androidx.compose.material3.Slider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableLongState
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -55,13 +42,14 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.TrackGroup
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
-import androidx.media3.common.util.UnstableApi
 import androidx.media3.common.text.CueGroup
-import androidx.media3.exoplayer.analytics.AnalyticsListener
-import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
@@ -92,56 +80,346 @@ private class PlaybackSurface {
     var view: PlayerView? = null
 }
 
+private class Media3TrackHandle(
+    val trackType: Int,
+    val trackGroup: TrackGroup,
+    val trackIndex: Int,
+    val language: String?,
+)
+
 @OptIn(UnstableApi::class)
-@kotlin.OptIn(ExperimentalLayoutApi::class)
+private class Media3PlayerTransport(
+    initialSpeed: Float,
+    initialTextDisabled: Boolean,
+) : PlayerTransport {
+    override var snapshot by mutableStateOf(
+        PlayerPlaybackSnapshot(speed = initialSpeed, textDisabled = initialTextDisabled),
+    )
+        private set
+
+    override val positionMs: MutableLongState = mutableLongStateOf(0L)
+
+    var onSpeedChanged: (Float) -> Unit = {}
+    var onTrackPreferencesChanged: (preferAudio: String?, preferText: String?, textDisabled: Boolean) -> Unit =
+        { _, _, _ -> }
+
+    private var engine: ExoPlayer? = null
+    private var rawTracks: Tracks = Tracks.EMPTY
+    private var trackHandles: Map<String, Media3TrackHandle> = emptyMap()
+    private var preferAudio: String? = null
+    private var preferText: String? = null
+    private var textDisabled: Boolean = initialTextDisabled
+
+    fun attach(
+        player: ExoPlayer?,
+        speed: Float,
+        preferAudio: String?,
+        preferText: String?,
+        textDisabled: Boolean,
+    ) {
+        this.engine = player
+        this.preferAudio = preferAudio
+        this.preferText = preferText
+        this.textDisabled = textDisabled
+        if (player == null) {
+            rawTracks = Tracks.EMPTY
+            trackHandles = emptyMap()
+        }
+        snapshot = snapshot.copy(speed = speed, textDisabled = textDisabled)
+    }
+
+    fun resetForEpisode(
+        initialPositionMs: Long,
+        speed: Float,
+        preferAudio: String?,
+        preferText: String?,
+        textDisabled: Boolean,
+    ) {
+        this.preferAudio = preferAudio
+        this.preferText = preferText
+        this.textDisabled = textDisabled
+        positionMs.longValue = initialPositionMs
+        rawTracks = Tracks.EMPTY
+        trackHandles = emptyMap()
+        snapshot = PlayerPlaybackSnapshot(speed = speed, textDisabled = textDisabled)
+    }
+
+    fun updateState(state: PlayerPlaybackState) {
+        snapshot = snapshot.copy(state = state)
+    }
+
+    fun updatePlaying(isPlaying: Boolean) {
+        snapshot = snapshot.copy(isPlaying = isPlaying)
+    }
+
+    fun updateTimeline(durationMs: Long, seekable: Boolean) {
+        snapshot = snapshot.copy(durationMs = durationMs.coerceAtLeast(0L), seekable = seekable)
+    }
+
+    fun updateFirstFrame() {
+        snapshot = snapshot.copy(firstFrameRendered = true)
+    }
+
+    fun updateCaptionReceived() {
+        if (!snapshot.captionReceived) {
+            snapshot = snapshot.copy(captionReceived = true)
+        }
+    }
+
+    fun updateDecoder(decoderName: String) {
+        snapshot = snapshot.copy(decoderName = decoderName)
+    }
+
+    fun updateError(message: String?) {
+        snapshot = snapshot.copy(errorMessage = message)
+    }
+
+    fun updateTracks(tracks: Tracks) {
+        rawTracks = tracks
+        rebuildTracks()
+    }
+
+    private fun rebuildTracks() {
+        val handles = LinkedHashMap<String, Media3TrackHandle>()
+        val options = ArrayList<PlayerTrackOption>()
+        rawTracks.groups.forEachIndexed { groupIndex, group ->
+            val kind = when (group.type) {
+                C.TRACK_TYPE_AUDIO -> PlayerTrackKind.Audio
+                C.TRACK_TYPE_TEXT -> PlayerTrackKind.Text
+                else -> return@forEachIndexed
+            }
+            repeat(group.length) { trackIndex ->
+                if (!group.isTrackSupported(trackIndex)) return@repeat
+                val format = group.getTrackFormat(trackIndex)
+                val id = "${kind.name}:$groupIndex:$trackIndex"
+                val label = format.label ?: format.language ?: "Track ${trackIndex + 1}"
+                val selected = when (kind) {
+                    PlayerTrackKind.Audio -> group.isTrackSelected(trackIndex)
+                    PlayerTrackKind.Text -> !textDisabled && group.isTrackSelected(trackIndex)
+                }
+                handles[id] = Media3TrackHandle(
+                    trackType = group.type,
+                    trackGroup = group.mediaTrackGroup,
+                    trackIndex = trackIndex,
+                    language = format.language,
+                )
+                options += PlayerTrackOption(
+                    id = id,
+                    kind = kind,
+                    label = label,
+                    language = format.language,
+                    selected = selected,
+                )
+            }
+        }
+        trackHandles = handles
+        snapshot = snapshot.copy(tracks = options, textDisabled = textDisabled)
+    }
+
+    override fun play() {
+        val active = engine ?: return
+        if (active.playbackState == Player.STATE_ENDED) active.seekTo(0L)
+        active.play()
+    }
+
+    override fun pause() {
+        engine?.pause()
+    }
+
+    override fun togglePlayPause() {
+        val active = engine ?: return
+        if (active.isPlaying) {
+            active.pause()
+        } else {
+            if (active.playbackState == Player.STATE_ENDED) active.seekTo(0L)
+            active.play()
+        }
+    }
+
+    override fun seekTo(positionMs: Long) {
+        val active = engine ?: return
+        if (!snapshot.seekable) return
+        val target = if (snapshot.durationMs > 0L) {
+            positionMs.coerceIn(0L, snapshot.durationMs)
+        } else {
+            positionMs.coerceAtLeast(0L)
+        }
+        active.seekTo(target)
+        this.positionMs.longValue = target
+    }
+
+    override fun seekBy(deltaMs: Long) {
+        val active = engine ?: return
+        if (!snapshot.seekable) return
+        val upper = if (snapshot.durationMs > 0L) snapshot.durationMs else Long.MAX_VALUE
+        val target = (active.currentPosition.coerceAtLeast(0L) + deltaMs).coerceIn(0L, upper)
+        active.seekTo(target)
+        this.positionMs.longValue = target
+    }
+
+    override fun setSpeed(speed: Float) {
+        snapshot = snapshot.copy(speed = speed)
+        onSpeedChanged(speed)
+        engine?.setPlaybackSpeed(speed)
+    }
+
+    override fun selectTrack(option: PlayerTrackOption) {
+        val handle = trackHandles[option.id] ?: return
+        when (option.kind) {
+            PlayerTrackKind.Audio -> preferAudio = handle.language
+            PlayerTrackKind.Text -> {
+                preferText = handle.language
+                textDisabled = false
+            }
+        }
+        onTrackPreferencesChanged(preferAudio, preferText, textDisabled)
+        engine?.let { active ->
+            active.trackSelectionParameters = active.trackSelectionParameters.buildUpon()
+                .setTrackTypeDisabled(handle.trackType, false)
+                .setOverrideForType(TrackSelectionOverride(handle.trackGroup, handle.trackIndex))
+                .build()
+        }
+        snapshot = snapshot.copy(
+            textDisabled = textDisabled,
+            tracks = snapshot.tracks.map { existing ->
+                if (existing.kind == option.kind) existing.copy(selected = existing.id == option.id)
+                else existing
+            },
+        )
+    }
+
+    override fun disableTextTracks() {
+        textDisabled = true
+        onTrackPreferencesChanged(preferAudio, preferText, true)
+        engine?.let { active ->
+            active.trackSelectionParameters = active.trackSelectionParameters.buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                .build()
+        }
+        snapshot = snapshot.copy(
+            textDisabled = true,
+            tracks = snapshot.tracks.map { existing ->
+                if (existing.kind == PlayerTrackKind.Text) existing.copy(selected = false)
+                else existing
+            },
+        )
+    }
+
+    override fun retry() {
+        snapshot = snapshot.copy(errorMessage = null, firstFrameRendered = false)
+        engine?.prepare()
+    }
+}
+
+private fun PlayerFitMode.toResizeMode(): Int = when (this) {
+    PlayerFitMode.Fit -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+    PlayerFitMode.Crop -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+    PlayerFitMode.Stretch -> AspectRatioFrameLayout.RESIZE_MODE_FILL
+}
+
+private fun Int.toPlayerPlaybackState(): PlayerPlaybackState = when (this) {
+    Player.STATE_BUFFERING -> PlayerPlaybackState.Buffering
+    Player.STATE_READY -> PlayerPlaybackState.Ready
+    Player.STATE_ENDED -> PlayerPlaybackState.Ended
+    else -> PlayerPlaybackState.Idle
+}
+
+@OptIn(UnstableApi::class)
 @Composable
 internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) {
+    if (episodes.isEmpty()) {
+        LaunchedEffect(Unit) { close() }
+        return
+    }
+
     val context = LocalContext.current
+    val activity = context as? Activity
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val progress = remember(context.applicationContext) {
         context.applicationContext.getSharedPreferences("playback_progress", Context.MODE_PRIVATE)
     }
+    val settings = remember(context.applicationContext) {
+        context.applicationContext.getSharedPreferences("playback_settings", Context.MODE_PRIVATE)
+    }
+    val autoplay = remember(settings) { settings.getBoolean("auto_next", false) }
+    val subtitleScale = remember(settings) {
+        when (settings.getString("subtitle_size", "Medium")) {
+            "Small" -> .045f
+            "Large" -> .073f
+            else -> .0533f
+        }
+    }
+    val episodeItems = remember(episodes) {
+        episodes.map { PlayerEpisodeItem(it.key, it.title, it.key.startsWith("fixture-")) }
+    }
+
     var index by rememberSaveable { mutableIntStateOf(0) }
-    val episode = episodes[index]
+    val safeIndex = index.coerceIn(0, episodes.lastIndex)
+    val episode = episodes[safeIndex]
     var player by remember { mutableStateOf<ExoPlayer?>(null) }
     val surface = remember { PlaybackSurface() }
-    var playing by remember { mutableStateOf(false) }
-    var state by remember { mutableIntStateOf(Player.STATE_IDLE) }
-    var firstFrame by remember { mutableStateOf(false) }
-    var captionReceived by remember { mutableStateOf(false) }
-    var decoder by remember { mutableStateOf<String?>(null) }
-    var error by remember { mutableStateOf<String?>(null) }
-    var tracks by remember { mutableStateOf(Tracks.EMPTY) }
-    val position = remember { mutableLongStateOf(0L) }
-    var duration by remember { mutableLongStateOf(0L) }
-    var seekable by remember { mutableStateOf(false) }
-    var panel by remember { mutableIntStateOf(C.TRACK_TYPE_UNKNOWN) }
     var playIntent by rememberSaveable { mutableStateOf(true) }
-    var options by rememberSaveable { mutableStateOf(false) }
+    var optionsOpen by rememberSaveable { mutableStateOf(false) }
+    var episodesOpen by rememberSaveable { mutableStateOf(false) }
+    var tracksKindName by rememberSaveable { mutableStateOf<String?>(null) }
+    val tracksKind = tracksKindName?.let { runCatching { PlayerTrackKind.valueOf(it) }.getOrNull() }
+    var controlsVisible by rememberSaveable { mutableStateOf(true) }
+    var locked by rememberSaveable { mutableStateOf(false) }
     var speed by rememberSaveable { mutableStateOf(1f) }
-    var resizeMode by rememberSaveable { mutableIntStateOf(AspectRatioFrameLayout.RESIZE_MODE_FIT) }
-    var preferAudio by rememberSaveable { mutableStateOf<String?>(null) }
-    var preferText by rememberSaveable { mutableStateOf<String?>(null) }
-    var textDisabled by rememberSaveable { mutableStateOf(false) }
+    var fitModeName by rememberSaveable {
+        mutableStateOf(settings.getString("fit", null) ?: PlayerFitMode.Fit.name)
+    }
+    val fitMode = runCatching { PlayerFitMode.valueOf(fitModeName) }.getOrDefault(PlayerFitMode.Fit)
+    val resizeMode = fitMode.toResizeMode()
+    var preferAudio by rememberSaveable { mutableStateOf(settings.getString("audio", null)?.takeIf(String::isNotBlank)) }
+    var preferText by rememberSaveable { mutableStateOf(settings.getString("subtitles", null)?.takeIf { it.isNotBlank() && it != "off" }) }
+    var textDisabled by rememberSaveable { mutableStateOf(settings.getString("subtitles", null) == "off") }
+    var feedbackMessage by remember { mutableStateOf<String?>(null) }
+    var feedbackNonce by remember { mutableIntStateOf(0) }
+    val initialOrientation = rememberSaveable {
+        activity?.requestedOrientation ?: ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+    }
+    val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+
+    val transport = remember {
+        Media3PlayerTransport(initialSpeed = speed, initialTextDisabled = textDisabled)
+    }
+    SideEffect {
+        transport.onSpeedChanged = { speed = it }
+        transport.onTrackPreferencesChanged = { audio, text, disabled ->
+            preferAudio = audio
+            preferText = text
+            textDisabled = disabled
+        }
+    }
+
+    val showFeedback: (String) -> Unit = { message ->
+        feedbackMessage = message
+        feedbackNonce++
+    }
 
     BackHandler {
         when {
-            options -> options = false
-            panel != C.TRACK_TYPE_UNKNOWN -> panel = C.TRACK_TYPE_UNKNOWN
+            optionsOpen -> optionsOpen = false
+            tracksKind != null -> tracksKindName = null
+            episodesOpen -> episodesOpen = false
+            locked -> {
+                locked = false
+                showFeedback("Unlocked")
+            }
             else -> close()
         }
     }
 
     DisposableEffect(lifecycle, episode) {
-        position.longValue = progress.getLong(episode.key, 0)
-        duration = 0
-        playing = false
-        error = null
-        firstFrame = false
-        captionReceived = false
-        decoder = null
-        tracks = Tracks.EMPTY
-        seekable = false
+        transport.resetForEpisode(
+            initialPositionMs = progress.getLong(episode.key, 0L),
+            speed = speed,
+            preferAudio = preferAudio,
+            preferText = preferText,
+            textDisabled = textDisabled,
+        )
 
         fun open() {
             if (player != null) return
@@ -163,7 +441,8 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
                 .setMediaSourceFactory(sourceFactory)
                 .build()
             player = engine
-            state = Player.STATE_BUFFERING
+            transport.attach(engine, speed, preferAudio, preferText, textDisabled)
+            transport.updateState(PlayerPlaybackState.Buffering)
             engine.setAudioAttributes(AudioAttributes.DEFAULT, true)
             engine.setHandleAudioBecomingNoisy(true)
             engine.setPlaybackSpeed(speed)
@@ -179,7 +458,7 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
                     initializedTimestampMs: Long,
                     initializationDurationMs: Long,
                 ) {
-                    if (player === engine) decoder = decoderName
+                    if (player === engine) transport.updateDecoder(decoderName)
                 }
             })
             engine.addListener(object : Player.Listener {
@@ -191,8 +470,10 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
                             Player.EVENT_PLAYBACK_STATE_CHANGED,
                         )
                     ) {
-                        duration = active.duration.coerceAtLeast(0)
-                        seekable = active.isCurrentMediaItemSeekable
+                        transport.updateTimeline(
+                            durationMs = active.duration.coerceAtLeast(0L),
+                            seekable = active.isCurrentMediaItemSeekable,
+                        )
                     }
                     if (events.containsAny(
                             Player.EVENT_POSITION_DISCONTINUITY,
@@ -200,46 +481,50 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
                             Player.EVENT_PLAYBACK_STATE_CHANGED,
                         )
                     ) {
-                        position.longValue = active.currentPosition.coerceAtLeast(0)
+                        transport.positionMs.longValue = active.currentPosition.coerceAtLeast(0L)
                     }
                 }
 
                 override fun onCues(cueGroup: CueGroup) {
-                    if (player === engine && cueGroup.cues.isNotEmpty()) captionReceived = true
+                    if (player === engine && cueGroup.cues.isNotEmpty()) {
+                        transport.updateCaptionReceived()
+                    }
                 }
 
                 override fun onPlaybackStateChanged(playbackState: Int) {
                     if (player !== engine) return
-                    state = playbackState
+                    transport.updateState(playbackState.toPlayerPlaybackState())
                     if (playbackState == Player.STATE_ENDED) {
                         progress.edit().remove(episode.key).apply()
                     }
                 }
 
                 override fun onIsPlayingChanged(isPlaying: Boolean) {
-                    if (player === engine) playing = isPlaying
+                    if (player === engine) transport.updatePlaying(isPlaying)
                 }
 
                 override fun onRenderedFirstFrame() {
-                    if (player === engine) firstFrame = true
+                    if (player === engine) transport.updateFirstFrame()
                 }
 
                 override fun onTracksChanged(currentTracks: Tracks) {
-                    if (player === engine) tracks = currentTracks
+                    if (player === engine) transport.updateTracks(currentTracks)
                 }
 
                 override fun onPlayerError(failure: PlaybackException) {
                     if (player !== engine) return
                     Log.w("StillPlayback", failure.errorCodeName)
-                    error = when (failure.errorCode) {
-                        PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
-                        PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ->
-                            "Connection interrupted. Retry playback."
-                        PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
-                        PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED ->
-                            "This device could not decode the video."
-                        else -> "Playback failed. Retry playback."
-                    }
+                    transport.updateError(
+                        when (failure.errorCode) {
+                            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+                            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ->
+                                "Connection interrupted. Retry playback."
+                            PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+                            PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED ->
+                                "This device could not decode the video."
+                            else -> "Playback failed. Retry playback."
+                        },
+                    )
                 }
             })
             val item = MediaItem.Builder().setMediaId(episode.key).setUri(episode.uri)
@@ -254,19 +539,20 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
                     ),
                 )
             }
-            engine.setMediaItem(item.build(), position.longValue)
+            engine.setMediaItem(item.build(), transport.positionMs.longValue)
             engine.playWhenReady = playIntent
             engine.prepare()
         }
 
         fun release() {
             val engine = player ?: return
-            position.longValue = engine.currentPosition.coerceAtLeast(0)
+            transport.positionMs.longValue = engine.currentPosition.coerceAtLeast(0L)
             if (engine.playbackState != Player.STATE_ENDED && engine.isCurrentMediaItemSeekable) {
-                progress.edit().putLong(episode.key, position.longValue).apply()
+                progress.edit().putLong(episode.key, transport.positionMs.longValue).apply()
             }
             playIntent = engine.playWhenReady
             player = null
+            transport.attach(null, speed, preferAudio, preferText, textDisabled)
             surface.view?.let { if (it.player === engine) it.player = null }
             engine.release()
         }
@@ -286,7 +572,7 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
     }
 
     DisposableEffect(context) {
-        val window = (context as? Activity)?.window
+        val window = activity?.window
         val controller = window?.let { WindowCompat.getInsetsController(it, it.decorView) }
         val previous = controller?.systemBarsBehavior
         controller?.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
@@ -297,21 +583,38 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
         }
     }
 
-    DisposableEffect(context, playing) {
-        val window = (context as? Activity)?.window
-        if (playing) window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    DisposableEffect(activity, initialOrientation) {
+        onDispose {
+            if (activity != null && !activity.isChangingConfigurations) {
+                activity.requestedOrientation = initialOrientation
+            }
+        }
+    }
+
+    val isPlaying = transport.snapshot.isPlaying
+    DisposableEffect(context, isPlaying) {
+        val window = activity?.window
+        if (isPlaying) window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         onDispose { window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
     }
 
-    LaunchedEffect(player, playing) {
+    val playbackState = transport.snapshot.state
+    LaunchedEffect(playbackState, safeIndex, autoplay) {
+        if (autoplay && playbackState == PlayerPlaybackState.Ended && safeIndex < episodes.lastIndex) {
+            index = safeIndex + 1
+        }
+    }
+
+    // 4 Hz position poll isolated to transport.positionMs (only PlayerTimeline reads it).
+    LaunchedEffect(player, isPlaying) {
         val engine = player ?: return@LaunchedEffect
-        if (!playing) return@LaunchedEffect
+        if (!isPlaying) return@LaunchedEffect
         var ticks = 0
         while (isActive) {
             delay(250)
-            position.longValue = engine.currentPosition.coerceAtLeast(0)
-            if (++ticks % 60 == 0 && seekable) {
-                progress.edit().putLong(episode.key, position.longValue).apply()
+            transport.positionMs.longValue = engine.currentPosition.coerceAtLeast(0L)
+            if (++ticks % 60 == 0 && transport.snapshot.seekable) {
+                progress.edit().putLong(episode.key, transport.positionMs.longValue).apply()
             }
         }
     }
@@ -320,8 +623,11 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
         AndroidView(
             factory = { viewContext ->
                 PlayerView(viewContext).apply {
+                    setBackgroundColor(android.graphics.Color.BLACK)
                     useController = false
                     this.player = player
+                    this.resizeMode = resizeMode
+                    subtitleView?.setFractionalTextSize(subtitleScale)
                     surface.view = this
                 }
             },
@@ -335,157 +641,82 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
                 if (surface.view === it) surface.view = null
             },
         )
-        Column(Modifier.fillMaxSize().safeDrawingPadding().padding(12.dp)) {
-            Row(Modifier.fillMaxWidth().background(Color(0xCC151719)), verticalAlignment = Alignment.CenterVertically) {
-                PlaybackButton("Back", close)
-                PlaybackLabel(episode.title, Modifier.weight(1f))
-                if (episode.key.startsWith("fixture-")) PlaybackLabel("Test media")
-                PlaybackButton("Options") { options = true }
-            }
-            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                if (!firstFrame || error != null) {
-                    val message = error ?: if (state == Player.STATE_ENDED) "Episode ended" else "Loading video…"
-                    Column(
-                        Modifier.background(Color(0xCC151719)).padding(12.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                    ) {
-                        PlaybackLabel(message)
-                        if (error != null) PlaybackButton("Retry") {
-                            error = null
-                            firstFrame = false
-                            player?.prepare()
-                        }
+
+        PlayerControlsOverlay(
+            transport = transport,
+            episodes = episodeItems,
+            currentIndex = safeIndex,
+            timelineKey = episode.key to player,
+            controlsVisible = controlsVisible,
+            locked = locked,
+            isFullscreen = isLandscape,
+            feedbackMessage = feedbackMessage,
+            feedbackNonce = feedbackNonce,
+            onToggleControls = { controlsVisible = !controlsVisible },
+            onFeedback = showFeedback,
+            onBack = close,
+            onOpenTracks = { kind -> tracksKindName = kind.name },
+            onOpenOptions = { optionsOpen = true },
+            onOpenEpisodes = { episodesOpen = true },
+            onToggleLock = {
+                locked = !locked
+                if (!locked) controlsVisible = true
+            },
+            onToggleFullscreen = {
+                if (activity != null) {
+                    activity.requestedOrientation = if (isLandscape) {
+                        ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                    } else {
+                        ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                     }
+                } else {
+                    showFeedback("Rotate device for landscape")
                 }
-            }
-            Column(Modifier.fillMaxWidth().background(Color(0xDA151719)).padding(horizontal = 10.dp)) {
-                if (firstFrame) PlaybackLabel("Video ready")
-                if (captionReceived) PlaybackLabel("Caption received")
-                decoder?.let { PlaybackLabel(it) }
-                key(episode.key, player) {
-                    PlaybackTimeline(position, duration, seekable) { target -> player?.seekTo(target) }
-                }
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
-                    if (index > 0) PlaybackButton("Previous") { index-- }
-                    PlaybackButton("Back 10s") {
-                        player?.let {
-                            if (seekable) it.seekTo((it.currentPosition - 10_000).coerceAtLeast(0))
-                        }
-                    }
-                    PlaybackButton(if (playing) "Pause" else "Play") {
-                        player?.let {
-                            if (it.isPlaying) it.pause() else {
-                                if (it.playbackState == Player.STATE_ENDED) it.seekTo(0L)
-                                it.play()
-                            }
-                        }
-                    }
-                    PlaybackButton("Ahead 10s") {
-                        player?.let {
-                            if (seekable) it.seekTo((it.currentPosition + 10_000).coerceAtMost(duration))
-                        }
-                    }
-                    if (index < episodes.lastIndex) PlaybackButton("Next") { index++ }
-                }
-                Row {
-                    PlaybackButton("Audio") { panel = C.TRACK_TYPE_AUDIO }
-                    PlaybackButton("Subtitles") { panel = C.TRACK_TYPE_TEXT }
-                    if (panel != C.TRACK_TYPE_UNKNOWN) PlaybackButton("Close tracks") { panel = C.TRACK_TYPE_UNKNOWN }
-                }
-                if (panel != C.TRACK_TYPE_UNKNOWN) {
-                    val trackType = panel
-                    if (trackType == C.TRACK_TYPE_TEXT) PlaybackButton("Off") {
-                        textDisabled = true
-                        player?.let { engine ->
-                            engine.trackSelectionParameters = engine.trackSelectionParameters.buildUpon()
-                                .setTrackTypeDisabled(trackType, true).build()
-                        }
-                        panel = C.TRACK_TYPE_UNKNOWN
-                    }
-                    tracks.groups.filter { it.type == trackType }.forEach { group ->
-                        repeat(group.length) { trackIndex ->
-                            if (group.isTrackSupported(trackIndex)) {
-                                val format = group.getTrackFormat(trackIndex)
-                                PlaybackButton(format.label ?: format.language ?: "Track ${trackIndex + 1}") {
-                                    if (trackType == C.TRACK_TYPE_AUDIO) preferAudio = format.language
-                                    if (trackType == C.TRACK_TYPE_TEXT) {
-                                        preferText = format.language
-                                        textDisabled = false
-                                    }
-                                    player?.let { engine ->
-                                        engine.trackSelectionParameters = engine.trackSelectionParameters.buildUpon()
-                                            .setTrackTypeDisabled(trackType, false)
-                                            .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, trackIndex))
-                                            .build()
-                                    }
-                                    panel = C.TRACK_TYPE_UNKNOWN
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if (options) {
-        AlphaSheet(onDismiss = { options = false }, blur = false) {
-            PlaybackLabel("Playback options")
-            PlaybackLabel("Speed")
-            FlowRow {
-                listOf(.5f, .75f, 1f, 1.25f, 1.5f, 2f).forEach { rate ->
-                    PlaybackButton("${rate}×" + if (speed == rate) " ·" else "") {
-                        speed = rate
-                        player?.setPlaybackSpeed(rate)
-                    }
-                }
-            }
-            PlaybackLabel("Screen fit")
-            FlowRow {
-                listOf(
-                    "Fit" to AspectRatioFrameLayout.RESIZE_MODE_FIT,
-                    "Crop" to AspectRatioFrameLayout.RESIZE_MODE_ZOOM,
-                    "Stretch" to AspectRatioFrameLayout.RESIZE_MODE_FILL,
-                ).forEach { (label, mode) ->
-                    PlaybackButton(label + if (resizeMode == mode) " ·" else "") { resizeMode = mode }
-                }
-            }
-        }
+            },
+            onSelectEpisode = { nextIndex ->
+                index = nextIndex.coerceIn(0, episodes.lastIndex)
+                episodesOpen = false
+                tracksKindName = null
+            },
+        )
     }
 
-}
+    if (optionsOpen) {
+        PlayerOptionsSheet(
+            speed = transport.snapshot.speed,
+            fitMode = fitMode,
+            onSelectSpeed = { rate -> transport.setSpeed(rate) },
+            onSelectFit = { mode -> fitModeName = mode.name },
+            onDismiss = { optionsOpen = false },
+        )
+    }
 
-@Composable
-private fun PlaybackTimeline(
-    position: MutableLongState,
-    duration: Long,
-    seekable: Boolean,
-    seekTo: (Long) -> Unit,
-) {
-    var scrubbing by remember { mutableStateOf<Float?>(null) }
-    val range = maxOf(1L, duration).toFloat()
-    val displayed = (scrubbing ?: position.longValue.toFloat()).coerceIn(0f, range)
-    Slider(
-        value = displayed,
-        onValueChange = { scrubbing = it },
-        onValueChangeFinished = {
-            scrubbing?.let { seekTo(it.toLong()) }
-            scrubbing = null
-        },
-        valueRange = 0f..range,
-        enabled = seekable && duration > 0,
-    )
-    PlaybackLabel("${displayed.toLong() / 1000}s / ${duration / 1000}s")
-}
+    if (tracksKind != null) {
+        PlayerTracksSheet(
+            activeKind = tracksKind,
+            snapshot = transport.snapshot,
+            onSelectKind = { kind -> tracksKindName = kind.name },
+            onSelectTrack = { option ->
+                transport.selectTrack(option)
+                tracksKindName = null
+            },
+            onDisableText = {
+                transport.disableTextTracks()
+                tracksKindName = null
+            },
+            onDismiss = { tracksKindName = null },
+        )
+    }
 
-@Composable
-private fun PlaybackButton(text: String, action: () -> Unit) {
-    PlaybackLabel(
-        text,
-        Modifier.clickable(role = Role.Button, onClick = action).padding(10.dp),
-    )
-}
-
-@Composable
-private fun PlaybackLabel(text: String, modifier: Modifier = Modifier) {
-    BasicText(text, modifier, style = TextStyle(color = Color(0xFFEDF1F1), fontSize = 14.sp))
+    if (episodesOpen) {
+        PlayerEpisodesSheet(
+            episodes = episodeItems,
+            currentIndex = safeIndex,
+            onSelectEpisode = { nextIndex ->
+                index = nextIndex.coerceIn(0, episodes.lastIndex)
+                episodesOpen = false
+            },
+            onDismiss = { episodesOpen = false },
+        )
+    }
 }
