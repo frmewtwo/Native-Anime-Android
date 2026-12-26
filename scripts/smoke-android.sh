@@ -10,15 +10,24 @@ adb install -r "$apk"
 adb shell am force-stop "$package"
 adb shell am start -W -n "$package/dev.nativeanime.alpha.MainActivity" --ez nativeSmoke true
 
-for attempt in 1 2 3 4 5; do
-    if adb shell uiautomator dump "$window" >/dev/null &&
-       adb shell cat "$window" | grep -Fq 'Native bindings ready · Protocol 1'; then
-        printf '%s\n' 'PASS: minified APK launched and Kotlin received protocol 1 from Rust on 16 KiB Android.'
-        exit 0
-    fi
-    sleep 2
-done
+wait_for_text() {
+    expected=$1
+    for attempt in 1 2 3 4 5 6; do
+        if adb shell uiautomator dump "$window" >/dev/null &&
+           adb shell cat "$window" | grep -Fq "$expected"; then
+            return 0
+        fi
+        sleep 2
+    done
+    adb shell cat "$window" || true
+    adb logcat -d -s NativeAnime:E AndroidRuntime:E
+    return 1
+}
 
-adb shell cat "$window" || true
-adb logcat -d -s NativeAnime:E AndroidRuntime:E
-exit 1
+wait_for_text 'Native bindings ready · Protocol 1'
+printf '%s\n' 'PASS: minified APK launched and Kotlin received protocol 1 from Rust on 16 KiB Android.'
+
+adb shell am force-stop "$package"
+adb shell am start -W -n "$package/dev.nativeanime.alpha.MainActivity"
+wait_for_text 'text="Trending"'
+printf '%s\n' 'PASS: the Android Home screen loaded the live AniList catalog.'

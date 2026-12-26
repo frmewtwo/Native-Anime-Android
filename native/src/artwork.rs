@@ -135,11 +135,18 @@ pub async fn load_artwork(
     };
     let mut cache = CACHE.lock().unwrap();
     if cache.len() >= 256
-        && let Some(oldest) = cache.iter().min_by_key(|(_, item)| item.expires).map(|(id, _)| *id)
+        && let Some(oldest) = cache
+            .iter()
+            .min_by_key(|(_, item)| item.expires)
+            .map(|(id, _)| *id)
     {
         cache.remove(&oldest);
     }
-    let ttl = if result.is_some() { 30 * 24 * 3600 } else { 24 * 3600 };
+    let ttl = if result.is_some() {
+        30 * 24 * 3600
+    } else {
+        24 * 3600
+    };
     cache.insert(
         anime.id,
         CachedArtwork {
@@ -162,10 +169,7 @@ async fn configuration(token: &str) -> Result<&'static ImageConfiguration, Catal
         .await
 }
 
-async fn reviewed_artwork(
-    entry: &Reviewed,
-    token: &str,
-) -> Result<Option<Artwork>, CatalogError> {
+async fn reviewed_artwork(entry: &Reviewed, token: &str) -> Result<Option<Artwork>, CatalogError> {
     if entry.tmdb_id.is_none() {
         return Ok(None);
     }
@@ -310,8 +314,12 @@ fn date_string(date: &ReleaseDate) -> Option<String> {
 fn image(sizes: &[String], preferred: &str, path: Option<&str>) -> Option<String> {
     let name = path?.strip_prefix('/')?;
     if name.is_empty()
-        || !name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
-        || ![".jpg", ".jpeg", ".png", ".webp"].iter().any(|ext| name.ends_with(ext))
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+        || ![".jpg", ".jpeg", ".png", ".webp"]
+            .iter()
+            .any(|ext| name.ends_with(ext))
     {
         return None;
     }
@@ -343,16 +351,34 @@ mod tests {
             r#"{"id":2,"original_language":"ja","name":"タイトル ２","first_air_date":"2026-01-02","genre_ids":[16]}"#,
         )
         .unwrap();
-        assert!(candidate.matches(&HashSet::from([normalize("タイトル2")]), "2026-01-02", false));
-        assert!(!candidate.matches(&HashSet::from([normalize("タイトル 1")]), "2026-01-02", false));
-        assert!(!candidate.matches(&HashSet::from([normalize("タイトル2")]), "2026-01-03", false));
+        assert!(candidate.matches(
+            &HashSet::from([normalize("タイトル2")]),
+            "2026-01-02",
+            false
+        ));
+        assert!(!candidate.matches(
+            &HashSet::from([normalize("タイトル 1")]),
+            "2026-01-02",
+            false
+        ));
+        assert!(!candidate.matches(
+            &HashSet::from([normalize("タイトル2")]),
+            "2026-01-03",
+            false
+        ));
     }
 
     #[test]
     fn artwork_urls_stay_on_the_configured_cdn() {
         let sizes = vec!["original".into(), "w185".into(), "w342".into()];
-        assert_eq!(image(&sizes, "w300", Some("/poster.png")), Some(format!("{CDN}w342/poster.png")));
-        assert_eq!(image(&sizes, "w300", Some("//evil.example/image.png")), None);
+        assert_eq!(
+            image(&sizes, "w300", Some("/poster.png")),
+            Some(format!("{CDN}w342/poster.png"))
+        );
+        assert_eq!(
+            image(&sizes, "w300", Some("//evil.example/image.png")),
+            None
+        );
         assert_eq!(image(&sizes, "w300", Some("/x.png?token=secret")), None);
     }
 }

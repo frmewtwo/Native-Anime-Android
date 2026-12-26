@@ -304,7 +304,9 @@ pub async fn load_anime(id: u32) -> Result<Details, CatalogError> {
         "variables": { "id": id },
     }))
     .await?;
-    data.media.map(Details::from).ok_or(CatalogError::Unavailable)
+    data.media
+        .map(Details::from)
+        .ok_or(CatalogError::Unavailable)
 }
 
 #[cfg(test)]
