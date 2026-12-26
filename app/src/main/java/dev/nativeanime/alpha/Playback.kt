@@ -87,6 +87,7 @@ internal val TEST_EPISODES = (1..2).map { index ->
     )
 }
 
+@OptIn(UnstableApi::class)
 private class PlaybackSurface {
     var view: PlayerView? = null
 }

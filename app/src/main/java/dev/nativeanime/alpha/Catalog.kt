@@ -518,7 +518,13 @@ private fun DetailsScreen(
     }
     var logoFailed by remember(id, artwork?.logo) { mutableStateOf(false) }
     LaunchedEffect(details, token) {
-        val anime = details
+        val anime = details ?: return@LaunchedEffect
+        if (token.isBlank()) return@LaunchedEffect
+        artwork = catalogCall { loadArtwork(anime, token) }
+        artwork?.poster?.let { rememberPoster(id, it) }
+    }
+
+    val anime = details
     if (anime == null) {
         Column {
             AlphaAction(AlphaIcon.Back, "Back", back)
