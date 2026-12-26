@@ -57,3 +57,13 @@ The Android catalog now loads AniList discovery, paginated search, details, rela
 The ARM64 phase build passed five Rust tests, Clippy, Android Lint, signing and 16 KiB ELF/ZIP alignment. The local APK matched its checksum. [ARM64 verification](https://github.com/frmewtwo/Native-Anime-Android/actions/runs/51908410679)
 
 The Android 16 emulator passed the minified Kotlin–Rust bridge check in 16 KiB mode and loaded the live AniList Home catalog. Live TMDB artwork and the POCO install remain unverified. [Android smoke verification](https://github.com/frmewtwo/Native-Anime-Android/actions/runs/51910513118)
+
+## Phase 2 and Phase 3 — still.
+
+On the POCO X6 Pro, the owner verified launch, discovery and search. Poster loading was limited to the first Home items. Visible Home and Search rows now start cancellable, coalesced artwork requests. AniList supplies identity and TMDB supplies image assets. The matcher accepts corroborated TV season premieres, including upcoming seasons with sufficient evidence. Shared split-cour episode offsets still need reviewed mappings.
+
+The owner-provided Alpha 09 HTML is preserved unchanged in design/reference. The native palette and launcher icon now use that reference. Full navigation, blur and visual refinement are scheduled after the playable path.
+
+Live AniKoto remains gated. The supplied API still documents embeds and recommends server-side integration. The previously inspected sources establish neither an operator-authorized direct Android stream contract nor a playable authorized fixture. No provider bypass or replacement was added.
+
+The Media3 path runs clearly labeled synthetic QA episodes and implements a shared player surface, seek, alternate audio and subtitle selection, episode switching, resume and lifecycle release. Playback and package verification are running in CI.

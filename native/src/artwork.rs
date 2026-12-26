@@ -144,7 +144,9 @@ pub async fn load_poster(
         related: Vec::new(),
         has_prequel: false,
     };
-    Ok(lookup_artwork(details, read_token, false).await?.and_then(|art| art.poster))
+    Ok(lookup_artwork(details, read_token, false)
+        .await?
+        .and_then(|art| art.poster))
 }
 
 #[uniffi::export(async_runtime = "tokio")]
@@ -244,7 +246,11 @@ async fn reviewed_artwork(entry: &Reviewed, token: &str) -> Result<Option<Artwor
     }))
 }
 
-async fn find_artwork(anime: &Details, token: &str, full: bool) -> Result<Option<Artwork>, CatalogError> {
+async fn find_artwork(
+    anime: &Details,
+    token: &str,
+    full: bool,
+) -> Result<Option<Artwork>, CatalogError> {
     let movie = match anime.format.as_deref() {
         Some("MOVIE") => true,
         Some("TV" | "TV_SHORT") => false,
@@ -314,35 +320,60 @@ async fn find_artwork(anime: &Details, token: &str, full: bool) -> Result<Option
         (candidate.poster_path, Vec::new())
     } else {
         let show: TvShow = tmdb(&format!("{API}/tv/{id}"), token, &[]).await?;
-        let seasons: Vec<_> = show.seasons.into_iter().filter(|season| {
-            season.season_number > 0
-                && date.as_deref().map_or_else(
-                    || !sequel && season.season_number == 1
-                        && season.air_date.as_deref().is_some_and(|value| value.get(..4) == Some(year.to_string().as_str())),
-                    |date| season.air_date.as_deref() == Some(date),
-                )
-                && (season.episode_count == 0 || anime.episodes.is_none_or(|count| count == season.episode_count))
-        }).collect();
+        let seasons: Vec<_> = show
+            .seasons
+            .into_iter()
+            .filter(|season| {
+                season.season_number > 0
+                    && date.as_deref().map_or_else(
+                        || {
+                            !sequel
+                                && season.season_number == 1
+                                && season.air_date.as_deref().is_some_and(|value| {
+                                    value.get(..4) == Some(year.to_string().as_str())
+                                })
+                        },
+                        |date| season.air_date.as_deref() == Some(date),
+                    )
+                    && (season.episode_count == 0
+                        || anime
+                            .episodes
+                            .is_none_or(|count| count == season.episode_count))
+            })
+            .collect();
         if seasons.len() != 1 {
             return Ok(None);
         }
         let season = &seasons[0];
         let poster = season.poster_path.clone().or_else(|| {
-            (season.season_number == 1).then_some(show.poster_path).flatten()
+            (season.season_number == 1)
+                .then_some(show.poster_path)
+                .flatten()
         });
-        let stills = if full && full_episode_map(anime.episodes, season.episode_count, date.is_some()) {
-            let detail: TvSeason = tmdb(&format!("{API}/tv/{id}/season/{}", season.season_number), token, &[]).await?;
-            if detail.season_number == season.season_number && detail.air_date == season.air_date
-                && Some(detail.episodes.len() as u32) == anime.episodes
-                && detail.episodes.iter().enumerate().all(|(index, ep)| ep.episode_number == index as u32 + 1)
-            {
-                detail.episodes
+        let stills =
+            if full && full_episode_map(anime.episodes, season.episode_count, date.is_some()) {
+                let detail: TvSeason = tmdb(
+                    &format!("{API}/tv/{id}/season/{}", season.season_number),
+                    token,
+                    &[],
+                )
+                .await?;
+                if detail.season_number == season.season_number
+                    && detail.air_date == season.air_date
+                    && Some(detail.episodes.len() as u32) == anime.episodes
+                    && detail
+                        .episodes
+                        .iter()
+                        .enumerate()
+                        .all(|(index, ep)| ep.episode_number == index as u32 + 1)
+                {
+                    detail.episodes
+                } else {
+                    Vec::new()
+                }
             } else {
                 Vec::new()
-            }
-        } else {
-            Vec::new()
-        };
+            };
         (poster, stills)
     };
     let config = configuration(token).await?;
@@ -366,15 +397,26 @@ async fn find_artwork(anime: &Details, token: &str, full: bool) -> Result<Option
 
 impl Candidate {
     fn premiere(&self, movie: bool) -> Option<&str> {
-        if movie { self.release_date.as_deref() } else { self.first_air_date.as_deref() }
+        if movie {
+            self.release_date.as_deref()
+        } else {
+            self.first_air_date.as_deref()
+        }
     }
 
     fn matches_identity(&self, names: &HashSet<String>, movie: bool) -> bool {
-        let titles = if movie { [&self.title, &self.original_title] } else { [&self.name, &self.original_name] };
+        let titles = if movie {
+            [&self.title, &self.original_title]
+        } else {
+            [&self.name, &self.original_name]
+        };
         !self.adult
             && self.original_language == "ja"
             && self.genre_ids.contains(&16)
-            && titles.into_iter().flatten().any(|title| names.contains(&normalize(title)))
+            && titles
+                .into_iter()
+                .flatten()
+                .any(|title| names.contains(&normalize(title)))
     }
 }
 
