@@ -2,6 +2,8 @@
 set -eu
 
 apk=$1
+evidence=${2:-}
+if [ -n "$evidence" ]; then mkdir -p "$evidence"; fi
 package=dev.nativeanime.alpha.smoke
 window=/data/local/tmp/native-anime-smoke.xml
 
@@ -28,20 +30,11 @@ wait_for_text() {
 wait_for_text 'Native bindings ready · Protocol 1'
 printf '%s\n' 'PASS: minified APK launched and Kotlin received protocol 1 from Rust on 16 KiB Android.'
 
-adb shell am force-stop "$package"
-adb shell am start -W -n "$package/dev.nativeanime.alpha.MainActivity"
-wait_for_text 'text="Trending"'
-printf '%s\n' 'PASS: the Android Home screen loaded the live AniList catalog.'
-
-adb shell am force-stop "$package"
-adb shell am start -W -n "$package/dev.nativeanime.alpha.MainActivity" --ez playbackSmoke true
-wait_for_text 'text="Video ready"'
-wait_for_text 'text="Caption received"'
 tap_text() {
     coords=$(adb shell cat "$window" | python3 -c '
 import re, sys, xml.etree.ElementTree as ET
 for node in ET.parse(sys.stdin).iter("node"):
-    if node.get("text") == sys.argv[1]:
+    if sys.argv[1] in (node.get("text"), node.get("content-desc")):
         a, b, c, d = map(int, re.findall(r"\d+", node.get("bounds")))
         print((a + c)//2, (b + d)//2)
         break
@@ -51,14 +44,44 @@ else:
     set -- $coords
     adb shell input tap "$1" "$2"
 }
+capture() {
+    if [ -n "$evidence" ]; then adb exec-out screencap -p > "$evidence/$1.png"; fi
+}
+
+adb shell am force-stop "$package"
+adb shell am start -W -n "$package/dev.nativeanime.alpha.MainActivity"
+wait_for_text 'text="Trending anime"'
+wait_for_text 'resource-id="anilist_artwork_loaded"'
+capture home
+printf '%s\n' 'PASS: Home loaded live catalog and rendered default AniList artwork on the emulator.'
+
+tap_text Details
+wait_for_text 'text="Episodes"'
+capture details
+adb shell input keyevent KEYCODE_BACK
+wait_for_text 'text="Search"'
+tap_text Search
+wait_for_text 'text="Explore anime"'
+capture search
+wait_for_text 'text="Settings"'
+tap_text Settings
+wait_for_text 'text="Watching"'
+capture settings
+
+adb shell am force-stop "$package"
+adb shell am start -W -n "$package/dev.nativeanime.alpha.MainActivity" --ez playbackSmoke true
+wait_for_text 'text="Video ready"'
+wait_for_text 'text="Caption received"'
+capture player
+
 wait_for_text 'text="Audio"'
 tap_text Audio
-wait_for_text 'text="Close tracks"'
-tap_text 'Close tracks'
+wait_for_text 'content-desc="Close"'
+tap_text Close
 wait_for_text 'text="Ahead 10s"'
 tap_text 'Ahead 10s'
 wait_for_text 'text="Next"'
-adb shell cat "$window" | grep -Eq 'text="(1[0-9]|2[0-4])s / 24s"'
+adb shell cat "$window" | grep -Eq 'content-desc="Playback position 0:(1[0-9]|2[0-4])"'
 tap_text Next
 wait_for_text 'text="Synthetic episode 2"'
 wait_for_text 'text="Caption received"'
