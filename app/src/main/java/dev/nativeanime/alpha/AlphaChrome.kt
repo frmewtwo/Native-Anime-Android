@@ -1,13 +1,11 @@
 package dev.nativeanime.alpha
 
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -26,26 +24,23 @@ import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.StrokeJoin
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
-import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
@@ -57,8 +52,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.chrisbanes.haze.HazeInput
+import dev.chrisbanes.haze.HazeState
+import dev.chrisbanes.haze.blur.hazeBlur
 import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.floor
 import kotlin.math.roundToInt
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 internal val alphaBackground = StillColors.background
@@ -69,47 +70,29 @@ internal val alphaAccent = StillColors.accent
 internal val alphaOnAccent = StillColors.onAccent
 private val navigationShape = RoundedCornerShape(percent = 50)
 
-internal enum class AlphaIcon(val path: String, val filled: Boolean = false) {
-    Brand("M8 3C4 3 2 8 2 13s2 8 5 8 5-4 5-9S12 3 8 3zm9 0c-3 0-5 4-5 9s1 9 5 9 5-5 5-10-2-8-5-8z", true),
-    Home("M4 10.5L12 4l8 6.5V19a1.8 1.8 0 0 1-1.8 1.8h-3.7v-5.6h-5v5.6H5.8A1.8 1.8 0 0 1 4 19z"),
-    Search("M11 5a6 6 0 1 1 0 12 6 6 0 0 1 0-12zm4.4 10.4L20 20"),
-    Settings("M12 8.7a3.3 3.3 0 1 0 0 6.6 3.3 3.3 0 0 0 0-6.6zM12 3v2.3M12 18.7V21M3 12h2.3M18.7 12H21M5.6 5.6l1.7 1.7M16.7 16.7l1.7 1.7M18.4 5.6l-1.7 1.7M7.3 16.7l-1.7 1.7"),
-    Back("M14.5 6L8.5 12l6 6"),
-    Right("M9.5 6.5L15 12l-5.5 5.5"),
-    Close("M7 7l10 10M17 7L7 17"),
-    Play("M8.5 5.8v12.4L18.5 12z", true),
-    Info("M12 4a8 8 0 1 1 0 16 8 8 0 0 1 0-16zm0 7v4.5m0-7.2h.01"),
-    Sliders("M4 7h6m4 0h6M4 12h11m4 0h1M4 17h3m4 0h9M12 5.2v3.6M17 10.2v3.6M9 15.2v3.6"),
-    Captions("M4 6h16a1.6 1.6 0 0 1 1.6 1.6v8.8A1.6 1.6 0 0 1 20 18H4a1.6 1.6 0 0 1-1.6-1.6V7.6A1.6 1.6 0 0 1 4 6zm3.2 5.2h3.4m2.8 0h3.4m-9.6 3.2h6.2"),
-    Layers("M12 4L3.5 8.5 12 13l8.5-4.5zM3.5 12.8L12 17.3l8.5-4.5M3.5 16.8L12 21.3l8.5-4.5"),
-    Palette("M12 4a8 8 0 1 0 0 16h1.2a2 2 0 0 0 1.4-3.4 2 2 0 0 1 1.4-3.4H18a3 3 0 0 0 3-3A6.5 6.5 0 0 0 12 4zm-3.8 6.5h.01M10.5 7.6h.01M14 7.6h.01"),
-    Storage("M4.5 5.5h15a1 1 0 0 1 1 1v3.5a1 1 0 0 1-1 1h-15a1 1 0 0 1-1-1V6.5a1 1 0 0 1 1-1zm0 7.5h15a1 1 0 0 1 1 1v3.5a1 1 0 0 1-1 1h-15a1 1 0 0 1-1-1V14a1 1 0 0 1 1-1zm3-4.8h.01M7.5 15.8h.01"),
-    List("M9 6.5h11M9 12h11M9 17.5h11M4.8 6.5h.01M4.8 12h.01M4.8 17.5h.01"),
-}
-
 internal enum class CatalogTab(val label: String, val icon: AlphaIcon) {
     Home("Home", AlphaIcon.Home),
     Search("Search", AlphaIcon.Search),
     Settings("Settings", AlphaIcon.Settings),
 }
 
-@Composable
-internal fun AlphaGlyph(
-    icon: AlphaIcon,
-    tint: Color,
-    modifier: Modifier = Modifier,
-    stroke: Float = 1.9f,
-) {
-    val path = remember(icon) { PathParser().parsePathString(icon.path).toPath() }
-    Canvas(modifier) {
-        val factor = size.minDimension / 24f
-        scale(factor, factor, pivot = Offset.Zero) {
-            if (icon.filled) {
-                drawPath(path, tint)
-            } else {
-                drawPath(path, tint, style = Stroke(stroke, cap = StrokeCap.Round, join = StrokeJoin.Round))
-            }
-        }
+/**
+ * Computes the destination tab index on drag release or cancellation using velocity and position.
+ */
+internal fun snapNavigationTab(
+    currentFraction: Float,
+    velocityX: Float,
+    tabCount: Int,
+    selectedIndex: Int,
+    cancelled: Boolean = false,
+    velocityThreshold: Float = 450f,
+): Int {
+    val maxIndex = (tabCount - 1).coerceAtLeast(0)
+    if (cancelled) return selectedIndex.coerceIn(0, maxIndex)
+    return when {
+        velocityX > velocityThreshold -> (floor(currentFraction.toDouble()).toInt() + 1).coerceIn(0, maxIndex)
+        velocityX < -velocityThreshold -> (ceil(currentFraction.toDouble()).toInt() - 1).coerceIn(0, maxIndex)
+        else -> currentFraction.roundToInt().coerceIn(0, maxIndex)
     }
 }
 
@@ -121,15 +104,14 @@ internal fun resolveSnappedTabIndex(
     velocityX: Float,
     tabCount: Int,
     velocityThreshold: Float = 450f,
-): Int {
-    val maxIndex = (tabCount - 1).coerceAtLeast(0)
-    val base = currentFraction.roundToInt().coerceIn(0, maxIndex)
-    return when {
-        velocityX > velocityThreshold -> (currentFraction.toInt() + 1).coerceIn(0, maxIndex)
-        velocityX < -velocityThreshold -> currentFraction.toInt().coerceIn(0, maxIndex)
-        else -> base
-    }
-}
+): Int = snapNavigationTab(
+    currentFraction = currentFraction,
+    velocityX = velocityX,
+    tabCount = tabCount,
+    selectedIndex = currentFraction.roundToInt(),
+    cancelled = false,
+    velocityThreshold = velocityThreshold,
+)
 
 @Composable
 internal fun AlphaNavigation(
@@ -137,8 +119,8 @@ internal fun AlphaNavigation(
     select: (CatalogTab) -> Unit,
     modifier: Modifier = Modifier,
     motion: Boolean = true,
-    backdrop: Modifier = Modifier,
-    frosted: Boolean = false,
+    hazeState: HazeState? = null,
+    blur: Boolean = true,
     onMeasuredHeight: (Int) -> Unit = {},
 ) {
     val density = LocalDensity.current
@@ -147,53 +129,64 @@ internal fun AlphaNavigation(
     val effectiveMotion = motion && LocalStillMotionEnabled.current
     val tabCount = CatalogTab.entries.size
 
+    var pressed by remember { mutableStateOf(false) }
     var dragging by remember { mutableStateOf(false) }
-    var lastHapticIndex by remember { mutableIntStateOf(selected.ordinal) }
+    var dragFraction by remember { mutableStateOf<Float?>(null) }
     var pillHeightPx by remember { mutableIntStateOf(with(density) { 48.dp.roundToPx() }) }
     val fraction = remember { Animatable(selected.ordinal.toFloat()) }
-    var dragFraction by remember { mutableFloatStateOf(selected.ordinal.toFloat()) }
+
+    val currentSelected by rememberUpdatedState(selected)
+    val currentSelect by rememberUpdatedState(select)
+    val currentEffectiveMotion by rememberUpdatedState(effectiveMotion)
 
     LaunchedEffect(selected, effectiveMotion) {
-        if (!dragging) {
+        if (!dragging && dragFraction == null) {
             val target = selected.ordinal.toFloat()
-            if (effectiveMotion) {
-                fraction.animateTo(
-                    targetValue = target,
-                    animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMediumLow),
-                )
-            } else {
-                fraction.snapTo(target)
+            if (fraction.targetValue != target || !fraction.isRunning) {
+                if (effectiveMotion) {
+                    fraction.animateTo(
+                        targetValue = target,
+                        animationSpec = StillMotion.navPillSpring,
+                    )
+                } else {
+                    fraction.snapTo(target)
+                }
             }
-            lastHapticIndex = selected.ordinal
         }
     }
 
     val pillScale by animateFloatAsState(
-        targetValue = if (dragging) 1.045f else 1f,
+        targetValue = if ((pressed || dragging) && effectiveMotion) 1.035f else 1f,
         animationSpec = if (effectiveMotion) StillMotion.spatialFast else tween(0),
-        label = "Navigation pill drag scale",
+        label = "Navigation pill press and drag scale",
     )
 
-    // Restrained smoked glass without bright upper edge highlight or hard border.
-    val glassFill = if (frosted) Color(0xA6151F23) else Color(0xEB1D272B)
-    val activeFraction = if (dragging) dragFraction else fraction.value
+    val blurSupported = isHazeBlurSupported(blur)
+    val blurStyle = rememberStillNavigationBlurStyle(blurSupported)
 
     BoxWithConstraints(
         modifier = modifier
-            .widthIn(min = 264.dp, max = 384.dp)
-            .fillMaxWidth(0.88f)
+            .widthIn(min = 264.dp, max = 360.dp)
+            .fillMaxWidth()
             .heightIn(min = 56.dp)
             .onSizeChanged { onMeasuredHeight(it.height) }
-            .then(backdrop)
+            .shadow(elevation = 14.dp, shape = navigationShape, clip = false)
             .clip(navigationShape)
-            .background(glassFill, navigationShape)
+            .then(
+                if (hazeState != null) {
+                    Modifier.hazeBlur(input = HazeInput.Backdrop(hazeState), style = blurStyle)
+                } else {
+                    Modifier.background(Color(0xEC121A1D), navigationShape)
+                },
+            )
             .padding(5.dp),
         contentAlignment = Alignment.CenterStart,
     ) {
         val spacing = 4.dp
         val cellWidth = (maxWidth - spacing * (tabCount - 1)) / tabCount
         val stepPx = with(density) { (cellWidth + spacing).toPx() }.coerceAtLeast(1f)
-        val velocityTracker = remember { VelocityTracker() }
+        val currentStepPx by rememberUpdatedState(stepPx)
+        val activeFraction = dragFraction ?: fraction.value
 
         Box(
             Modifier
@@ -212,63 +205,121 @@ internal fun AlphaNavigation(
                 .fillMaxWidth()
                 .onSizeChanged { pillHeightPx = it.height }
                 .selectableGroup()
-                .pointerInput(tabCount, stepPx, selected, effectiveMotion) {
-                    detectHorizontalDragGestures(
-                        onDragStart = {
+                .pointerInput(tabCount) {
+                    val velocityTracker = VelocityTracker()
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        pressed = true
+                        val touchSlop = viewConfiguration.touchSlop
+                        lateinit var slop: PointerInputChange
+                        var currentFraction = dragFraction ?: fraction.value
+
+                        try {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == down.id }
+                                if (change == null || !change.pressed || change.isConsumed) {
+                                    pressed = false
+                                    return@awaitEachGesture
+                                }
+                                val dx = change.position.x - down.position.x
+                                val dy = change.position.y - down.position.y
+                                if (abs(dy) > touchSlop && abs(dy) > abs(dx)) {
+                                    pressed = false
+                                    return@awaitEachGesture
+                                }
+                                if (abs(dx) > touchSlop && abs(dx) >= abs(dy)) {
+                                    change.consume()
+                                    slop = change
+                                    break
+                                }
+                            }
+
                             dragging = true
-                            dragFraction = fraction.value
-                            lastHapticIndex = dragFraction.roundToInt().coerceIn(0, tabCount - 1)
-                            velocityTracker.resetTracking()
+                            val baseFraction = dragFraction ?: fraction.value
                             scope.launch { fraction.stop() }
+                            velocityTracker.resetTracking()
+                            velocityTracker.addPosition(slop.uptimeMillis, slop.position)
+                            currentFraction = (baseFraction + (slop.position.x - down.position.x) / currentStepPx)
+                                .coerceIn(0f, (tabCount - 1).toFloat())
+                            dragFraction = currentFraction
+                            var lastHapticIndex = currentFraction.roundToInt().coerceIn(0, tabCount - 1)
                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        },
-                        onDragCancel = {
-                            dragging = false
-                            val restore = selected.ordinal.toFloat()
-                            scope.launch {
-                                if (effectiveMotion) {
-                                    fraction.snapTo(dragFraction)
-                                    fraction.animateTo(
-                                        restore,
-                                        spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMediumLow),
-                                    )
-                                } else {
-                                    fraction.snapTo(restore)
+
+                            var cancelled = false
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == down.id }
+                                if (change == null) {
+                                    cancelled = true
+                                    break
+                                }
+                                if (!change.pressed) {
+                                    if (change.isConsumed) cancelled = true
+                                    break
+                                }
+                                val dx = change.positionChange().x
+                                if (dx != 0f) {
+                                    change.consume()
+                                    velocityTracker.addPosition(change.uptimeMillis, change.position)
+                                    currentFraction = (currentFraction + dx / currentStepPx)
+                                        .coerceIn(0f, (tabCount - 1).toFloat())
+                                    dragFraction = currentFraction
+                                    val nearest = currentFraction.roundToInt().coerceIn(0, tabCount - 1)
+                                    if (nearest != lastHapticIndex) {
+                                        lastHapticIndex = nearest
+                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    }
                                 }
                             }
-                        },
-                        onDragEnd = {
+
+                            pressed = false
+                            dragging = false
                             val vx = velocityTracker.calculateVelocity().x
-                            val targetIndex = resolveSnappedTabIndex(dragFraction, vx, tabCount)
+                            val targetIndex = snapNavigationTab(
+                                currentFraction = currentFraction,
+                                velocityX = vx,
+                                tabCount = tabCount,
+                                selectedIndex = currentSelected.ordinal,
+                                cancelled = cancelled,
+                            )
                             val targetTab = CatalogTab.entries[targetIndex]
-                            dragging = false
+                            val target = targetIndex.toFloat()
                             scope.launch {
-                                fraction.snapTo(dragFraction)
-                                if (effectiveMotion) {
-                                    fraction.animateTo(
-                                        targetIndex.toFloat(),
-                                        spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMediumLow),
-                                    )
+                                fraction.snapTo(currentFraction)
+                                dragFraction = null
+                                if (currentEffectiveMotion) {
+                                    fraction.animateTo(target, StillMotion.navPillSpring)
                                 } else {
-                                    fraction.snapTo(targetIndex.toFloat())
+                                    fraction.snapTo(target)
                                 }
                             }
-                            if (targetTab != selected) {
+                            if (!cancelled && targetTab != currentSelected) {
                                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                select(targetTab)
+                                currentSelect(targetTab)
                             }
-                        },
-                        onHorizontalDrag = { change, dragAmount ->
-                            change.consume()
-                            velocityTracker.addPosition(change.uptimeMillis, change.position)
-                            dragFraction = (dragFraction + dragAmount / stepPx).coerceIn(0f, (tabCount - 1).toFloat())
-                            val nearest = dragFraction.roundToInt().coerceIn(0, tabCount - 1)
-                            if (nearest != lastHapticIndex) {
-                                lastHapticIndex = nearest
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        } catch (e: CancellationException) {
+                            pressed = false
+                            if (dragging) {
+                                dragging = false
+                                val restore = currentSelected.ordinal.toFloat()
+                                val releaseFraction = dragFraction ?: fraction.value
+                                scope.launch {
+                                    fraction.snapTo(releaseFraction)
+                                    dragFraction = null
+                                    if (currentEffectiveMotion) {
+                                        fraction.animateTo(restore, StillMotion.navPillSpring)
+                                    } else {
+                                        fraction.snapTo(restore)
+                                    }
+                                }
                             }
-                        },
-                    )
+                            throw e
+                        } finally {
+                            pressed = false
+                            dragging = false
+                        }
+                    }
                 },
             horizontalArrangement = Arrangement.spacedBy(spacing),
             verticalAlignment = Alignment.CenterVertically,
@@ -296,10 +347,11 @@ internal fun AlphaNavigation(
                     horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    AlphaGlyph(tab.icon, tint, Modifier.size(19.dp), if (proximity > 0.5f) 2.2f else 1.85f)
+                    StillIcon(tab.icon, tint, Modifier.size(19.dp), filled = proximity > 0.5f)
                     BasicText(
                         tab.label,
                         maxLines = 1,
+                        softWrap = false,
                         overflow = TextOverflow.Ellipsis,
                         style = TextStyle(
                             color = tint,

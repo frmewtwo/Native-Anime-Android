@@ -84,6 +84,8 @@ dependencies {
     implementation(libs.coroutines.android)
     implementation(libs.coil.compose)
     implementation(libs.coil.network)
+    implementation(libs.haze)
+    implementation(libs.haze.blur)
     implementation(libs.jna) {
         artifact {
             type = "aar"

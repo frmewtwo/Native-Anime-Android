@@ -2,14 +2,19 @@ package dev.nativeanime.alpha
 
 import android.text.Html
 import android.content.Context
-import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -34,6 +39,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -67,18 +73,11 @@ import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.BlurEffect
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.ColorFilter
-import androidx.compose.ui.graphics.ColorMatrix
-import androidx.compose.ui.graphics.TileMode
-import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.layout.positionInWindow
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -96,10 +95,13 @@ import coil3.SingletonImageLoader
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
 import coil3.request.crossfade
+import dev.chrisbanes.haze.hazeSource
+import dev.chrisbanes.haze.rememberHazeState
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import kotlin.math.abs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
@@ -134,7 +136,7 @@ private val secondary = alphaMuted
 internal val LocalCatalogBottomPadding = staticCompositionLocalOf { 0.dp }
 
 @Composable
-internal fun CatalogApp(onPlaybackTest: (() -> Unit)? = null) {
+internal fun CatalogApp() {
     val context = LocalContext.current
     val credential = remember(context.applicationContext) { ArtworkCredential(context.applicationContext) }
     val scope = rememberCoroutineScope()
@@ -155,8 +157,11 @@ internal fun CatalogApp(onPlaybackTest: (() -> Unit)? = null) {
     val tab = CatalogTab.valueOf(tabHistory.last())
     var animeId by rememberSaveable { mutableStateOf<Long?>(null) }
     var watchFromHome by rememberSaveable { mutableStateOf(false) }
+    var watchEpisodeFromHome by rememberSaveable { mutableStateOf<Int?>(null) }
     var query by rememberSaveable { mutableStateOf("") }
     val search = remember(query) { CatalogSearch(query) }
+    val homeListState = rememberLazyListState()
+    val searchListState = rememberLazyListState()
     val tabState = rememberSaveableStateHolder()
     var connection by remember { mutableStateOf(ArtworkConnection.Off) }
     var enhancement by remember { mutableStateOf(false) }
@@ -220,12 +225,14 @@ internal fun CatalogApp(onPlaybackTest: (() -> Unit)? = null) {
         if (animeId != null) {
             animeId = null
             watchFromHome = false
+            watchEpisodeFromHome = null
         } else if (tabHistory.size > 1) {
             tabHistory = ArrayList(tabHistory.dropLast(1))
         }
     }
     BackHandler(animeId != null || tabHistory.size > 1, onBack = back)
     val keyboardVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+    val effectiveMotion = motion && LocalStillMotionEnabled.current
 
     CatalogFrameRate {
         CatalogBody(
@@ -244,8 +251,17 @@ internal fun CatalogApp(onPlaybackTest: (() -> Unit)? = null) {
             AnimatedContent(
                 targetState = detailsId to tab,
                 transitionSpec = {
-                    val dur = if (motion && systemAnimationsEnabled(context)) 180 else 0
-                    fadeIn(tween(dur)) togetherWith fadeOut(tween(dur))
+                    val detailsTransition = (initialState.first == null) != (targetState.first == null)
+                    when {
+                        !effectiveMotion -> EnterTransition.None togetherWith ExitTransition.None
+                        detailsTransition -> (
+                            fadeIn(tween(220)) + scaleIn(
+                                initialScale = 0.96f,
+                                animationSpec = tween(220),
+                            )
+                            ) togetherWith fadeOut(tween(180))
+                        else -> fadeIn(tween(180)) togetherWith fadeOut(tween(150))
+                    }
                 },
                 label = "Catalog destination transition",
             ) { (activeDetailsId, activeTab) ->
@@ -255,10 +271,12 @@ internal fun CatalogApp(onPlaybackTest: (() -> Unit)? = null) {
                         token = artworkToken,
                         onArtworkError = reportArtworkError,
                         startWatching = watchFromHome,
+                        initialEpisode = watchEpisodeFromHome,
                         back = back,
                         blur = blur,
                         open = {
                             watchFromHome = false
+                            watchEpisodeFromHome = null
                             animeId = it.toLong()
                         },
                         rememberPoster = { id, url -> posters.cache(id, url) },
@@ -266,18 +284,36 @@ internal fun CatalogApp(onPlaybackTest: (() -> Unit)? = null) {
                 } else tabState.SaveableStateProvider(activeTab.name) {
                     when (activeTab) {
                     CatalogTab.Home -> HomeScreen(
-                        home, homeError, { homeRetry++ }, artworkToken, posters,
-                        watch = { id ->
+                        home = home,
+                        error = homeError,
+                        retry = { homeRetry++ },
+                        token = artworkToken,
+                        posters = posters,
+                        state = homeListState,
+                        watch = { id, episodeNumber ->
                             watchFromHome = true
+                            watchEpisodeFromHome = episodeNumber
                             animeId = id.toLong()
                         },
                         open = { id ->
                             watchFromHome = false
+                            watchEpisodeFromHome = null
                             animeId = id.toLong()
                         },
                     )
                     CatalogTab.Search -> if (catalogReady) {
-                        SearchScreen(query, { query = it.take(160) }, search, home?.trending?.media.orEmpty(), posters) { animeId = it.toLong() }
+                        SearchScreen(
+                            query = query,
+                            onQuery = { query = it.take(160) },
+                            search = search,
+                            exploration = home?.trending?.media.orEmpty(),
+                            posters = posters,
+                            list = searchListState,
+                        ) {
+                            watchFromHome = false
+                            watchEpisodeFromHome = null
+                            animeId = it.toLong()
+                        }
                     }
                     CatalogTab.Settings -> AlphaSettings(
                         configured = token.isNotEmpty(),
@@ -303,7 +339,6 @@ internal fun CatalogApp(onPlaybackTest: (() -> Unit)? = null) {
                             motion = enabled
                             preferences.edit().putBoolean("motion", enabled).apply()
                         },
-                        onPlaybackTest = onPlaybackTest,
                         onToken = onToken@{ value ->
                             if (savingCredential) return@onToken null
                             savingCredential = true
@@ -355,31 +390,16 @@ private fun CatalogBody(
     content: @Composable () -> Unit,
 ) {
     val navigationVisible = animeId == null && !keyboardVisible
-    val frosted = navigationVisible && blur && Build.VERSION.SDK_INT >= 31 && Build.HARDWARE != "ranchu"
+    val hazeState = rememberHazeState()
     val density = LocalDensity.current
-    val source = rememberGraphicsLayer()
-    val filtered = rememberGraphicsLayer()
-    val radius = with(density) { 24.dp.toPx() }
-    val filter = remember(radius) { BlurEffect(radius, radius, TileMode.Mirror) }
-    val tint = remember { ColorFilter.colorMatrix(ColorMatrix().apply { setToSaturation(1.08f) }) }
-    var sourcePoint by remember { mutableStateOf(Offset.Zero) }
-    var navPoint by remember { mutableStateOf(Offset.Zero) }
-    var navHeightPx by remember { mutableIntStateOf(with(density) { 58.dp.roundToPx() }) }
+    var navHeightPx by remember { mutableIntStateOf(with(density) { 56.dp.roundToPx() }) }
     val navInsetBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-    val bottomPadding = if (navigationVisible) {
-        with(density) { navHeightPx.toDp() } + 24.dp + navInsetBottom
+    val navBottomClearanceDp = if (navigationVisible) {
+        with(density) { navHeightPx.toDp() } + 12.dp + navInsetBottom
     } else {
         navInsetBottom
     }
-    LaunchedEffect(filtered, filter, tint, frosted) {
-        if (frosted) {
-            filtered.renderEffect = filter
-            filtered.colorFilter = tint
-        } else {
-            filtered.renderEffect = null
-            filtered.colorFilter = null
-        }
-    }
+    val bottomPadding = navBottomClearanceDp + 16.dp
     Box(
         Modifier
             .fillMaxSize()
@@ -388,10 +408,9 @@ private fun CatalogBody(
             .semantics { testTagsAsResourceId = true },
     ) {
         Box(
-            Modifier.fillMaxSize().then(
-                if (frosted) Modifier.onGloballyPositioned { sourcePoint = it.positionInWindow() }
-                    .captureCatalogBackdrop(source) else Modifier,
-            ),
+            Modifier
+                .fillMaxSize()
+                .hazeSource(state = hazeState),
         ) {
             CompositionLocalProvider(
                 LocalCatalogBottomPadding provides bottomPadding,
@@ -403,10 +422,9 @@ private fun CatalogBody(
                 selected = tab,
                 select = select,
                 motion = motion,
-                frosted = frosted,
+                hazeState = hazeState,
+                blur = blur,
                 onMeasuredHeight = { navHeightPx = it },
-                backdrop = if (frosted) Modifier.onGloballyPositioned { navPoint = it.positionInWindow() }
-                    .drawNavigationBackdrop(source, filtered, { sourcePoint }, { navPoint }, radius) else Modifier,
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .navigationBarsPadding()
@@ -504,6 +522,9 @@ private class VisiblePosters(
 
 }
 
+private fun parseEpisodeNumber(episodeKey: String, animeId: Long): Int? =
+    episodeKey.removePrefix("al-$animeId-ep-").toIntOrNull()
+
 @Composable
 private fun HomeScreen(
     home: Discovery?,
@@ -511,11 +532,11 @@ private fun HomeScreen(
     retry: () -> Unit,
     token: String,
     posters: VisiblePosters,
-    watch: (UInt) -> Unit,
+    state: LazyListState,
+    watch: (UInt, Int?) -> Unit,
     open: (UInt) -> Unit,
 ) {
     val context = LocalContext.current
-    val state = rememberLazyListState()
     val progressVersion by StillDatabase.progressVersion.collectAsState()
     var continueItems by remember { mutableStateOf<List<EpisodeProgress>>(emptyList()) }
     LaunchedEffect(context, progressVersion) {
@@ -530,83 +551,31 @@ private fun HomeScreen(
     HintDuringScroll(state)
     LazyColumn(
         state = state,
-        contentPadding = PaddingValues(bottom = LocalCatalogBottomPadding.current + 12.dp),
+        contentPadding = PaddingValues(bottom = LocalCatalogBottomPadding.current),
         verticalArrangement = Arrangement.spacedBy(20.dp),
     ) {
         item("hero", contentType = "hero") {
-            if (featuredList.size <= 1) {
-                val featured = featuredList.firstOrNull()
-                var enhancement by remember(featured?.id, token) { mutableStateOf<Artwork?>(null) }
-                LaunchedEffect(featured?.id, token) {
-                    if (featured == null || token.isBlank()) return@LaunchedEffect
-                    delay(250)
-                    enhancement = catalogCall { loadArtwork(loadAnime(featured.id), token) }
-                }
-                AlphaHero(
-                    title = featured?.title?.display(),
-                    banner = featured?.bannerImage,
-                    cover = featured?.coverImage?.best(),
-                    backdrop = enhancement?.backdrop,
-                    logo = enhancement?.logo,
-                    metadata = featured?.let { titleMetadata(it.averageScore?.toInt(), it.seasonYear?.toInt(), it.episodes?.toInt()) }.orEmpty(),
-                    brand = true,
-                    onWatch = featured?.takeIf { (it.episodes ?: 0u) > 0u }?.let { { watch(it.id) } },
-                    onDetails = featured?.let { { open(it.id) } },
-                )
-            } else {
-                val pagerState = rememberPagerState(pageCount = { featuredList.size })
-                Box(Modifier.fillMaxWidth()) {
-                    HorizontalPager(
-                        state = pagerState,
-                        modifier = Modifier.fillMaxWidth(),
-                        beyondViewportPageCount = 1,
-                        key = { featuredList[it].id.toLong() },
-                    ) { page ->
-                        val featured = featuredList[page]
-                        var enhancement by remember(featured.id, token) { mutableStateOf<Artwork?>(null) }
-                        LaunchedEffect(featured.id, token, pagerState.currentPage == page) {
-                            if (token.isBlank() || pagerState.currentPage != page) return@LaunchedEffect
-                            delay(250)
-                            enhancement = catalogCall { loadArtwork(loadAnime(featured.id), token) }
-                        }
-                        AlphaHero(
-                            title = featured.title.display(),
-                            banner = featured.bannerImage,
-                            cover = featured.coverImage?.best(),
-                            backdrop = enhancement?.backdrop,
-                            logo = enhancement?.logo,
-                            metadata = titleMetadata(featured.averageScore?.toInt(), featured.seasonYear?.toInt(), featured.episodes?.toInt()),
-                            brand = true,
-                            onWatch = featured.takeIf { (it.episodes ?: 0u) > 0u }?.let { { watch(it.id) } },
-                            onDetails = { open(featured.id) },
-                        )
-                    }
-                    Row(
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .padding(end = 20.dp, bottom = 18.dp),
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        repeat(featuredList.size) { index ->
-                            val active = pagerState.currentPage == index
-                            Box(
-                                Modifier
-                                    .height(5.dp)
-                                    .width(if (active) 16.dp else 5.dp)
-                                    .clip(CircleShape)
-                                    .background(if (active) StillColors.accent else Color(0x66F2F4F1)),
-                            )
-                        }
-                    }
-                }
-            }
+            HomeHeroCarousel(
+                featuredList = featuredList,
+                token = token,
+                progressVersion = progressVersion,
+                watch = watch,
+                open = open,
+            )
         }
         if (continueItems.isNotEmpty()) {
             item("continue-watching", contentType = "continue-shelf") {
-                ContinueWatchingShelf(continueItems) { entry ->
-                    entry.animeId?.let { watch(it.toUInt()) }
-                }
+                ContinueWatchingShelf(
+                    items = continueItems,
+                    onResume = { entry ->
+                        val id = entry.animeId ?: return@ContinueWatchingShelf
+                        val ep = parseEpisodeNumber(entry.episodeKey, id)
+                        watch(id.toUInt(), ep)
+                    },
+                    onDetails = { entry ->
+                        entry.animeId?.let { open(it.toUInt()) }
+                    },
+                )
             }
         }
         if (home == null) {
@@ -619,9 +588,265 @@ private fun HomeScreen(
 }
 
 @Composable
+private fun HomeHeroCarousel(
+    featuredList: List<AnimeSummary>,
+    token: String,
+    progressVersion: Long,
+    watch: (UInt, Int?) -> Unit,
+    open: (UInt) -> Unit,
+) {
+    val context = LocalContext.current
+    val screen = LocalConfiguration.current
+    val isLandscape = screen.screenWidthDp > screen.screenHeightDp
+    val heroHeight = if (isLandscape) {
+        (screen.screenHeightDp * 0.72f).dp.coerceIn(220.dp, 320.dp)
+    } else {
+        (screen.screenHeightDp * 0.55f).dp.coerceIn(380.dp, 540.dp)
+    }
+    val effectiveMotion = LocalStillMotionEnabled.current
+    val enhancements = remember(token) { mutableStateMapOf<UInt, Artwork>() }
+    val failedBanners = remember(featuredList) { mutableStateMapOf<UInt, Boolean>() }
+
+    if (featuredList.isEmpty()) {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .height(heroHeight),
+        ) {
+            Box(
+                Modifier
+                    .matchParentSize()
+                    .background(
+                        Brush.verticalGradient(
+                            0f to Color(0xA60D1417),
+                            0.45f to Color(0xFF172125),
+                            1f to background,
+                        ),
+                    ),
+            )
+            HomeBrandHeader(
+                Modifier
+                    .fillMaxWidth()
+                    .statusBarsPadding()
+                    .displayCutoutPadding()
+                    .padding(start = 20.dp, end = 20.dp, top = 8.dp)
+                    .align(Alignment.TopStart),
+            )
+        }
+        return
+    }
+
+    val pagerState = rememberPagerState(pageCount = { featuredList.size })
+    val activeFeatured = featuredList[pagerState.currentPage.coerceIn(0, featuredList.lastIndex)]
+    var activeResume by remember(activeFeatured.id) { mutableStateOf<EpisodeProgress?>(null) }
+
+    LaunchedEffect(activeFeatured.id, progressVersion) {
+        activeResume = withContext(Dispatchers.IO) {
+            StillDatabase.get(context).latestEpisodeForAnime(activeFeatured.id.toLong())
+        }
+    }
+
+    LaunchedEffect(activeFeatured.id, token) {
+        if (token.isBlank() || enhancements.containsKey(activeFeatured.id)) return@LaunchedEffect
+        delay(250)
+        catalogCall { loadArtwork(loadAnime(activeFeatured.id), token) }?.let { artwork ->
+            enhancements[activeFeatured.id] = artwork
+        }
+    }
+
+    val activeResumeEpisode = remember(activeResume, activeFeatured.id) {
+        activeResume?.let { parseEpisodeNumber(it.episodeKey, activeFeatured.id.toLong()) }
+    }
+    val activeWatchLabel = when {
+        activeResumeEpisode != null -> "Resume E$activeResumeEpisode"
+        activeResume != null -> "Resume"
+        else -> "Watch"
+    }
+
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .height(heroHeight),
+    ) {
+        // Layer 1: HorizontalPager containing artwork only with subtle parallax & crossfade.
+        HorizontalPager(
+            state = pagerState,
+            modifier = Modifier.matchParentSize(),
+            beyondViewportPageCount = 1,
+            key = { featuredList[it].id.toLong() },
+        ) { page ->
+            val item = featuredList[page]
+            val bannerFailed = failedBanners[item.id] == true
+            val safeBanner = item.bannerImage?.takeIf { !bannerFailed && it.startsWith("https://") }
+            val cover = item.coverImage?.best()
+            val pageOffset = ((pagerState.currentPage - page) + pagerState.currentPageOffsetFraction)
+                .coerceIn(-1f, 1f)
+            LayeredArtwork(
+                base = safeBanner ?: cover,
+                enhancement = enhancements[item.id]?.backdrop,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        translationX = pageOffset * size.width * 0.18f
+                        alpha = (1f - abs(pageOffset) * 0.25f).coerceIn(0.45f, 1f)
+                    },
+                baseScale = ContentScale.Crop,
+                baseAlignment = Alignment.TopCenter,
+                onBaseError = {
+                    if (safeBanner != null) failedBanners[item.id] = true
+                },
+            )
+        }
+
+        // Layer 2: Stationary gradient scrims (status bar protection + bottom background blend).
+        Box(
+            Modifier
+                .matchParentSize()
+                .background(
+                    Brush.verticalGradient(
+                        0f to Color(0xA60D1417),
+                        0.28f to Color(0x1A0D1417),
+                        0.56f to Color(0x5812181B),
+                        0.84f to Color(0xE012181B),
+                        1f to background,
+                    ),
+                ),
+        )
+
+        // Layer 3: Stationary foreground (fixed brand bar + animated active title/metadata + anchored actions).
+        HomeBrandHeader(
+            Modifier
+                .fillMaxWidth()
+                .statusBarsPadding()
+                .displayCutoutPadding()
+                .padding(start = 20.dp, end = 20.dp, top = 8.dp)
+                .align(Alignment.TopStart),
+        )
+
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .align(Alignment.BottomStart)
+                .padding(start = 20.dp, end = 20.dp, bottom = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            AnimatedContent(
+                targetState = activeFeatured,
+                transitionSpec = {
+                    if (effectiveMotion) {
+                        (
+                            fadeIn(tween(220)) + slideInVertically(tween(220)) { it / 6 }
+                            ) togetherWith (
+                            fadeOut(tween(140)) + slideOutVertically(tween(140)) { -it / 8 }
+                            )
+                    } else {
+                        EnterTransition.None togetherWith ExitTransition.None
+                    }
+                },
+                label = "Hero title and metadata",
+            ) { featured ->
+                val logo = enhancements[featured.id]?.logo
+                var logoLoaded by remember(featured.id, logo) { mutableStateOf(false) }
+                val metadata = titleMetadata(
+                    featured.averageScore?.toInt(),
+                    featured.seasonYear?.toInt(),
+                    featured.episodes?.toInt(),
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Box(Modifier.fillMaxWidth().heightIn(min = if (logo == null) 0.dp else 60.dp)) {
+                        if (!logoLoaded) {
+                            Label(featured.title.display(), size = 30, maxLines = 2, weight = FontWeight.SemiBold)
+                        }
+                        if (logo != null) AsyncImage(
+                            model = ImageRequest.Builder(LocalContext.current)
+                                .data(logo)
+                                .memoryCacheKey(logo)
+                                .diskCacheKey(logo)
+                                .crossfade(160)
+                                .build(),
+                            contentDescription = if (logoLoaded) featured.title.display() else null,
+                            modifier = Modifier.fillMaxWidth(.78f).height(60.dp).graphicsLayer {
+                                alpha = if (logoLoaded) 1f else 0f
+                            },
+                            contentScale = ContentScale.Fit,
+                            alignment = Alignment.BottomStart,
+                            onSuccess = { logoLoaded = true },
+                            onError = { logoLoaded = false },
+                        )
+                    }
+                    if (metadata.isNotEmpty()) Label(metadata, size = 13, muted = true)
+                }
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                val canWatch = (activeFeatured.episodes ?: 0u) > 0u
+                if (canWatch) {
+                    StillSplitButton(
+                        text = activeWatchLabel,
+                        glyph = AlphaIcon.Play,
+                        primary = true,
+                        solo = false,
+                        onClick = { watch(activeFeatured.id, activeResumeEpisode) },
+                    )
+                }
+                StillSplitButton(
+                    text = "Details",
+                    glyph = AlphaIcon.Right,
+                    primary = !canWatch,
+                    solo = !canWatch,
+                    trailingIcon = true,
+                    onClick = { open(activeFeatured.id) },
+                )
+            }
+
+            // Layer 4: Independent capsule dot/pill indicators positioned cleanly below actions.
+            if (featuredList.size > 1) {
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(percent = 50))
+                        .background(Color(0x660E1518))
+                        .padding(horizontal = 9.dp, vertical = 5.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    repeat(featuredList.size) { index ->
+                        val active = pagerState.currentPage == index
+                        val dotWidth by animateDpAsState(
+                            targetValue = if (active) 18.dp else 6.dp,
+                            animationSpec = if (effectiveMotion) StillMotion.dpSpatial else tween(0),
+                            label = "Hero indicator width",
+                        )
+                        Box(
+                            Modifier
+                                .height(6.dp)
+                                .width(dotWidth)
+                                .clip(CircleShape)
+                                .background(if (active) StillColors.accent else Color(0x66F2F4F1)),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HomeBrandHeader(modifier: Modifier = Modifier) {
+    Row(
+        modifier = modifier.heightIn(min = 48.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(7.dp),
+    ) {
+        StillIcon(AlphaIcon.Brand, alphaAccent, Modifier.size(24.dp))
+        Label("still.", size = 24, weight = FontWeight.SemiBold)
+    }
+}
+
+@Composable
 private fun ContinueWatchingShelf(
     items: List<EpisodeProgress>,
-    onClick: (EpisodeProgress) -> Unit,
+    onResume: (EpisodeProgress) -> Unit,
+    onDetails: (EpisodeProgress) -> Unit,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         StillSectionHeader("Continue watching", Modifier.padding(horizontal = 20.dp))
@@ -633,34 +858,48 @@ private fun ContinueWatchingShelf(
                 val progress = if (entry.durationMs > 0L) {
                     (entry.positionMs.toFloat() / entry.durationMs.toFloat()).coerceIn(0f, 1f)
                 } else 0f
-                val sub = if (entry.durationMs > 0L) {
+                val episodeNum = entry.animeId?.let { parseEpisodeNumber(entry.episodeKey, it) }
+                val timeLabel = if (entry.durationMs > 0L) {
                     val left = formatPlayerTime((entry.durationMs - entry.positionMs).coerceAtLeast(0L))
                     "$left left"
                 } else {
                     "Resume from ${formatPlayerTime(entry.positionMs)}"
                 }
+                val sub = if (episodeNum != null) "E$episodeNum · $timeLabel" else timeLabel
                 Column(
                     Modifier
-                        .width(214.dp)
+                        .width(232.dp)
                         .clip(RoundedCornerShape(14.dp))
                         .background(StillColors.surfaceHigh)
-                        .clickable(enabled = entry.animeId != null, role = Role.Button) { onClick(entry) }
+                        .clickable(enabled = entry.animeId != null, role = Role.Button) { onResume(entry) }
                         .padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(7.dp),
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Label(entry.title.ifBlank { entry.episodeKey }, size = 14, weight = FontWeight.SemiBold, maxLines = 1)
                             Label(sub, size = 12, muted = true, maxLines = 1)
                         }
+                        if (entry.animeId != null) {
+                            Box(
+                                Modifier
+                                    .size(30.dp)
+                                    .clip(CircleShape)
+                                    .clickable(role = Role.Button) { onDetails(entry) }
+                                    .semantics { contentDescription = "Details" },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                StillIcon(AlphaIcon.Info, StillColors.muted, Modifier.size(16.dp))
+                            }
+                        }
                         Box(
                             Modifier.size(32.dp).clip(CircleShape).background(StillColors.surfaceHighest),
                             contentAlignment = Alignment.Center,
                         ) {
-                            AlphaGlyph(AlphaIcon.Play, StillColors.accent, Modifier.size(15.dp))
+                            StillIcon(AlphaIcon.Play, StillColors.accent, Modifier.size(15.dp))
                         }
                     }
                     if (progress > 0f) {
@@ -768,6 +1007,7 @@ private fun SearchScreen(
     search: CatalogSearch,
     exploration: List<AnimeSummary>,
     posters: VisiblePosters,
+    list: LazyListState,
     open: (UInt) -> Unit,
 ) {
     val page = search.page
@@ -789,6 +1029,7 @@ private fun SearchScreen(
     }
 
     val context = LocalContext.current
+    val density = LocalDensity.current
     val historyPrefs = remember(context.applicationContext) {
         context.applicationContext.getSharedPreferences("search_history", Context.MODE_PRIVATE)
     }
@@ -807,36 +1048,19 @@ private fun SearchScreen(
         recentSearches = next
         historyPrefs.edit().putString("queries", next.joinToString("\u001F")).apply()
     }
-    val list = rememberLazyListState()
     HintDuringScroll(list)
-    val thumbPx = with(LocalDensity.current) { 60.dp.roundToPx() }
-    Column(Modifier.fillMaxSize().statusBarsPadding().displayCutoutPadding()) {
-        Label("Search", Modifier.padding(horizontal = 20.dp, vertical = 14.dp), size = 32, weight = FontWeight.SemiBold)
-        SearchField(query, onQuery)
-        val exploring = query.isBlank()
-        if (exploring && recentSearches.isNotEmpty()) {
-            Row(
-                Modifier.fillMaxWidth().padding(start = 20.dp, end = 12.dp, top = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Label("Recent searches", size = 13, muted = true, weight = FontWeight.Medium)
-                Action("Clear") {
-                    recentSearches = emptyList()
-                    historyPrefs.edit().remove("queries").apply()
-                }
-            }
-            LazyRow(
-                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                items(recentSearches, key = { it }) { item ->
-                    StillChip(label = item, selected = false, onClick = { onQuery(item) })
-                }
-            }
-        }
-        val entries = if (exploring) remember(exploration) { exploration.distinctBy { it.id } } else search.rows
-        LazyColumn(state = list, contentPadding = PaddingValues(bottom = LocalCatalogBottomPadding.current + 12.dp)) {
+    val thumbPx = with(density) { 60.dp.roundToPx() }
+    val exploring = query.isBlank()
+    val entries = if (exploring) remember(exploration) { exploration.distinctBy { it.id } } else search.rows
+    var solidHeaderHeightPx by remember { mutableIntStateOf(0) }
+    val headerBottomInset = with(density) { solidHeaderHeightPx.toDp() } + 8.dp
+
+    Box(Modifier.fillMaxSize()) {
+        LazyColumn(
+            state = list,
+            modifier = Modifier.fillMaxSize().displayCutoutPadding(),
+            contentPadding = PaddingValues(top = headerBottomInset, bottom = LocalCatalogBottomPadding.current),
+        ) {
             item("heading") {
                 StillSectionHeader(
                     if (exploring) "Explore anime" else "Search results",
@@ -862,7 +1086,7 @@ private fun SearchScreen(
                         ).joinToString(" · ")
                         if (meta.isNotEmpty()) Label(meta, size = 13, muted = true, maxLines = 1)
                     }
-                    AlphaGlyph(AlphaIcon.Right, secondary, Modifier.size(18.dp))
+                    StillIcon(AlphaIcon.Right, secondary, Modifier.size(18.dp))
                 }
             }
             item("search-status", contentType = "status") {
@@ -888,6 +1112,58 @@ private fun SearchScreen(
                     }
                 }
             }
+        }
+
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .align(Alignment.TopCenter),
+        ) {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .background(background)
+                    .onSizeChanged { solidHeaderHeightPx = it.height }
+                    .statusBarsPadding()
+                    .displayCutoutPadding()
+                    .padding(bottom = 6.dp),
+            ) {
+                Label("Search", Modifier.padding(horizontal = 20.dp, vertical = 14.dp), size = 32, weight = FontWeight.SemiBold)
+                SearchField(query, onQuery)
+                if (exploring && recentSearches.isNotEmpty()) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(start = 20.dp, end = 12.dp, top = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Label("Recent searches", size = 13, muted = true, weight = FontWeight.Medium)
+                        Action("Clear") {
+                            recentSearches = emptyList()
+                            historyPrefs.edit().remove("queries").apply()
+                        }
+                    }
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        items(recentSearches, key = { it }) { item ->
+                            StillChip(label = item, selected = false, onClick = { onQuery(item) })
+                        }
+                    }
+                }
+            }
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .height(16.dp)
+                    .background(
+                        Brush.verticalGradient(
+                            0f to background,
+                            0.55f to background.copy(alpha = 0.72f),
+                            1f to Color.Transparent,
+                        ),
+                    ),
+            )
         }
     }
 }
@@ -928,6 +1204,7 @@ private fun DetailsScreen(
     token: String,
     onArtworkError: (CatalogException) -> Unit,
     startWatching: Boolean,
+    initialEpisode: Int?,
     back: () -> Unit,
     blur: Boolean,
     open: (UInt) -> Unit,
@@ -969,14 +1246,15 @@ private fun DetailsScreen(
     val progressVersion by StillDatabase.progressVersion.collectAsState()
     var savedProgress by remember(id) { mutableStateOf<Map<String, EpisodeProgress>>(emptyMap()) }
     var latestResume by remember(id) { mutableStateOf<EpisodeProgress?>(null) }
+    var resumeLoaded by remember(id) { mutableStateOf(false) }
     LaunchedEffect(id, progressVersion) {
         val db = StillDatabase.get(context)
         savedProgress = withContext(Dispatchers.IO) { db.progressForAnime(id.toLong()) }
         latestResume = withContext(Dispatchers.IO) { db.latestEpisodeForAnime(id.toLong()) }
+        resumeLoaded = true
     }
     val resumeEpisodeNumber = remember(latestResume, id) {
-        val prefix = "al-$id-ep-"
-        latestResume?.episodeKey?.removePrefix(prefix)?.toIntOrNull()
+        latestResume?.let { parseEpisodeNumber(it.episodeKey, id.toLong()) }
     }
     val episodeImages = remember(artwork) { artwork?.episodes.orEmpty().associate { it.number to it.url } }
     val synopsis = remember(anime.description) {
@@ -989,8 +1267,21 @@ private fun DetailsScreen(
     val ranges = remember(episodeCount) { buildEpisodeRanges(episodeCount) }
     var selectedRange by rememberSaveable(id.toLong()) { mutableIntStateOf(0) }
     var descending by rememberSaveable(id.toLong()) { mutableStateOf(false) }
+    var autoOpened by rememberSaveable(id.toLong(), startWatching, initialEpisode) { mutableStateOf(false) }
     var watchEpisode by rememberSaveable(id.toLong()) {
-        mutableStateOf<Int?>(if (startWatching && episodeCount > 0) (resumeEpisodeNumber ?: 1) else null)
+        mutableStateOf<Int?>(
+            if (startWatching && episodeCount > 0 && initialEpisode != null) {
+                initialEpisode.coerceIn(1, episodeCount)
+            } else {
+                null
+            },
+        )
+    }
+    LaunchedEffect(startWatching, initialEpisode, episodeCount, resumeLoaded, resumeEpisodeNumber) {
+        if (startWatching && !autoOpened && episodeCount > 0 && (initialEpisode != null || resumeLoaded)) {
+            watchEpisode = (initialEpisode ?: resumeEpisodeNumber ?: 1).coerceIn(1, episodeCount)
+            autoOpened = true
+        }
     }
     val visibleNumbers = remember(episodeCount, ranges, selectedRange, descending) {
         val base = if (ranges.isNotEmpty()) {
@@ -1007,7 +1298,7 @@ private fun DetailsScreen(
 
     LazyColumn(
         state = list,
-        contentPadding = PaddingValues(bottom = 28.dp + WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()),
+        contentPadding = PaddingValues(bottom = LocalCatalogBottomPadding.current + 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item("hero", contentType = "hero") {

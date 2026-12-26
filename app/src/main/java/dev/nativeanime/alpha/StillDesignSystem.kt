@@ -89,6 +89,7 @@ internal object StillSpacing {
 internal object StillMotion {
     val spatialFast = spring<Float>(dampingRatio = 0.65f, stiffness = Spring.StiffnessMedium)
     val spatialDefault = spring<Float>(dampingRatio = 0.72f, stiffness = Spring.StiffnessMediumLow)
+    val navPillSpring = spring<Float>(dampingRatio = 0.72f, stiffness = Spring.StiffnessMediumLow)
     val dpSpatial = spring<Dp>(dampingRatio = 0.68f, stiffness = Spring.StiffnessMediumLow)
     val colorEffect = spring<Color>(dampingRatio = 1f, stiffness = Spring.StiffnessMedium)
 }

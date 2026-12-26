@@ -36,7 +36,7 @@ pub fn clear_catalog_cache() -> bool {
     let Some(root) = DIRECTORY_ROOT.get() else {
         return true;
     };
-    let _write = WRITES.lock().unwrap();
+    let _write = WRITES.lock().unwrap_or_else(|e| e.into_inner());
     match fs::remove_dir_all(root) {
         Ok(()) => true,
         Err(error) => error.kind() == std::io::ErrorKind::NotFound,
@@ -48,7 +48,7 @@ pub(crate) async fn request(key: &str) -> OwnedMutexGuard<()> {
         let mut requests = REQUESTS
             .get_or_init(|| Mutex::new(HashMap::new()))
             .lock()
-            .unwrap();
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(gate) = requests.get(key).and_then(Weak::upgrade) {
             gate
         } else {
@@ -95,7 +95,7 @@ pub(crate) async fn remove(key: &str) {
     if let Some(root) = DIRECTORY_ROOT.get() {
         let path = path_for(root, key);
         let _ = tokio::task::spawn_blocking(move || {
-            let _write = WRITES.lock().unwrap();
+            let _write = WRITES.lock().unwrap_or_else(|e| e.into_inner());
             let _ = fs::remove_file(path);
         })
         .await;
@@ -168,7 +168,7 @@ fn write<T: Serialize>(
     if data.len() > ENTRY_LIMIT {
         return Ok(());
     }
-    let _write = WRITES.lock().unwrap();
+    let _write = WRITES.lock().unwrap_or_else(|e| e.into_inner());
     fs::create_dir_all(root)?;
     let target = path_for(root, key);
     let temp = root.join(format!(
@@ -187,27 +187,28 @@ fn write<T: Serialize>(
         return Err(error);
     }
 
-    let mut entries = Vec::new();
+    let mut json_paths = Vec::new();
     for entry in fs::read_dir(root)?.filter_map(Result::ok) {
         let path = entry.path();
         match path.extension().and_then(|ext| ext.to_str()) {
-            Some("json") => {
-                entries.push((
-                    entry
-                        .metadata()
-                        .and_then(|metadata| metadata.modified())
-                        .ok(),
-                    path,
-                ));
-            }
+            Some("json") => json_paths.push(path),
             Some("partial") => {
                 let _ = fs::remove_file(path);
             }
             _ => {}
         }
     }
-    let excess = entries.len().saturating_sub(FILE_LIMIT);
+    let excess = json_paths.len().saturating_sub(FILE_LIMIT);
     if excess > 0 {
+        let mut entries: Vec<_> = json_paths
+            .into_iter()
+            .map(|path| {
+                let modified = fs::metadata(&path)
+                    .and_then(|metadata| metadata.modified())
+                    .ok();
+                (modified, path)
+            })
+            .collect();
         entries.sort_unstable();
         for (_, path) in entries.into_iter().take(excess) {
             let _ = fs::remove_file(path);
@@ -219,10 +220,12 @@ fn write<T: Serialize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     #[test]
     fn reads_only_exact_unexpired_entries_including_negative_results() {
         let root = std::env::temp_dir().join(format!("still-cache-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
         write(&root, "artwork", None::<u32>, 100, 130).unwrap();
         assert_eq!(
             read::<Option<u32>>(&root, "artwork", 129, Duration::ZERO),
@@ -238,6 +241,36 @@ mod tests {
         assert!(read::<Option<u32>>(&root, "different", 101, Duration::ZERO).is_none());
         fs::write(path_for(&root, "artwork"), b"truncated").unwrap();
         assert!(read::<Option<u32>>(&root, "artwork", 101, Duration::ZERO).is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn enforces_file_limit_eviction_and_measures_warm_read_latency() {
+        let root = std::env::temp_dir().join(format!("still-cache-evict-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for index in 0..(FILE_LIMIT + 10) {
+            write(&root, &format!("key-{index}"), index as u64, 100, 500).unwrap();
+        }
+        let json_count = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().extension().and_then(|e| e.to_str()) == Some("json"))
+            .count();
+        assert_eq!(json_count, FILE_LIMIT);
+
+        let start = Instant::now();
+        let hit = read::<u64>(
+            &root,
+            &format!("key-{}", FILE_LIMIT + 9),
+            150,
+            Duration::ZERO,
+        );
+        let elapsed = start.elapsed();
+        assert!(hit.is_some());
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "warm disk read unexpectedly slow: {elapsed:?}"
+        );
         fs::remove_dir_all(root).unwrap();
     }
 }

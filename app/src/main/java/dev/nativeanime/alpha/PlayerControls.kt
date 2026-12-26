@@ -1,16 +1,24 @@
 package dev.nativeanime.alpha
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -66,7 +74,6 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
@@ -108,213 +115,6 @@ private val PlayerFeedbackFill = Color(0xEE1E292F)
 private val PlayerSurface = Color(0xFF2B373B)
 private val PlayerDivider = Color(0xFF343B3E)
 
-private enum class PlayerGlyphKind {
-    Pause,
-    Rewind,
-    Forward,
-    Captions,
-    Audio,
-    Previous,
-    Next,
-    Lock,
-    Unlock,
-    Fullscreen,
-    Check,
-}
-
-@Composable
-private fun PlayerGlyph(
-    kind: PlayerGlyphKind,
-    tint: Color,
-    modifier: Modifier = Modifier,
-    strokeWidth: Float = 1.9f,
-) {
-    Canvas(modifier) {
-        val sx = size.width / 24f
-        val sy = size.height / 24f
-        val factor = minOf(sx, sy)
-        val stroke = Stroke(width = strokeWidth, cap = StrokeCap.Round, join = StrokeJoin.Round)
-        scale(factor, factor, pivot = Offset.Zero) {
-            when (kind) {
-                PlayerGlyphKind.Pause -> {
-                    val barStroke = Stroke(width = 3.2f, cap = StrokeCap.Round)
-                    drawLine(tint, Offset(8f, 5f), Offset(8f, 19f), strokeWidth = barStroke.width, cap = StrokeCap.Round)
-                    drawLine(tint, Offset(16f, 5f), Offset(16f, 19f), strokeWidth = barStroke.width, cap = StrokeCap.Round)
-                }
-
-                PlayerGlyphKind.Rewind -> {
-                    drawArc(
-                        color = tint,
-                        startAngle = 186f,
-                        sweepAngle = 305f,
-                        useCenter = false,
-                        topLeft = Offset(3f, 3f),
-                        size = Size(18f, 18f),
-                        style = stroke,
-                    )
-                    drawLine(tint, Offset(3f, 4f), Offset(3f, 11f), strokeWidth = strokeWidth, cap = StrokeCap.Round)
-                    drawLine(tint, Offset(3f, 11f), Offset(10f, 11f), strokeWidth = strokeWidth, cap = StrokeCap.Round)
-                }
-
-                PlayerGlyphKind.Forward -> {
-                    drawArc(
-                        color = tint,
-                        startAngle = 354f,
-                        sweepAngle = -305f,
-                        useCenter = false,
-                        topLeft = Offset(3f, 3f),
-                        size = Size(18f, 18f),
-                        style = stroke,
-                    )
-                    drawLine(tint, Offset(21f, 4f), Offset(21f, 11f), strokeWidth = strokeWidth, cap = StrokeCap.Round)
-                    drawLine(tint, Offset(21f, 11f), Offset(14f, 11f), strokeWidth = strokeWidth, cap = StrokeCap.Round)
-                }
-
-                PlayerGlyphKind.Captions -> {
-                    drawRoundRect(
-                        color = tint,
-                        topLeft = Offset(3f, 5f),
-                        size = Size(18f, 14f),
-                        cornerRadius = CornerRadius(3f, 3f),
-                        style = stroke,
-                    )
-                    drawArc(
-                        color = tint,
-                        startAngle = 45f,
-                        sweepAngle = 270f,
-                        useCenter = false,
-                        topLeft = Offset(6.8f, 9.8f),
-                        size = Size(4.4f, 4.4f),
-                        style = stroke,
-                    )
-                    drawArc(
-                        color = tint,
-                        startAngle = 45f,
-                        sweepAngle = 270f,
-                        useCenter = false,
-                        topLeft = Offset(12.8f, 9.8f),
-                        size = Size(4.4f, 4.4f),
-                        style = stroke,
-                    )
-                }
-
-                PlayerGlyphKind.Audio -> {
-                    val speaker = Path().apply {
-                        moveTo(4f, 9f)
-                        lineTo(8f, 9f)
-                        lineTo(13f, 5f)
-                        lineTo(13f, 19f)
-                        lineTo(8f, 15f)
-                        lineTo(4f, 15f)
-                        close()
-                    }
-                    drawPath(speaker, tint, style = stroke)
-                    drawArc(
-                        color = tint,
-                        startAngle = -45f,
-                        sweepAngle = 90f,
-                        useCenter = false,
-                        topLeft = Offset(9.5f, 8.5f),
-                        size = Size(7f, 7f),
-                        style = stroke,
-                    )
-                    drawArc(
-                        color = tint,
-                        startAngle = -45f,
-                        sweepAngle = 90f,
-                        useCenter = false,
-                        topLeft = Offset(6.5f, 5.5f),
-                        size = Size(13f, 13f),
-                        style = stroke,
-                    )
-                }
-
-                PlayerGlyphKind.Next -> {
-                    val triangle = Path().apply {
-                        moveTo(6f, 5f)
-                        lineTo(15.5f, 12f)
-                        lineTo(6f, 19f)
-                        close()
-                    }
-                    drawPath(triangle, tint, style = stroke)
-                    drawLine(tint, Offset(19f, 5f), Offset(19f, 19f), strokeWidth = strokeWidth, cap = StrokeCap.Round)
-                }
-
-                PlayerGlyphKind.Previous -> {
-                    val triangle = Path().apply {
-                        moveTo(18f, 5f)
-                        lineTo(8.5f, 12f)
-                        lineTo(18f, 19f)
-                        close()
-                    }
-                    drawPath(triangle, tint, style = stroke)
-                    drawLine(tint, Offset(5f, 5f), Offset(5f, 19f), strokeWidth = strokeWidth, cap = StrokeCap.Round)
-                }
-
-                PlayerGlyphKind.Lock -> {
-                    drawRoundRect(
-                        color = tint,
-                        topLeft = Offset(5f, 10f),
-                        size = Size(14f, 11f),
-                        cornerRadius = CornerRadius(2.5f, 2.5f),
-                        style = stroke,
-                    )
-                    drawArc(
-                        color = tint,
-                        startAngle = 180f,
-                        sweepAngle = 180f,
-                        useCenter = false,
-                        topLeft = Offset(8f, 3f),
-                        size = Size(8f, 8f),
-                        style = stroke,
-                    )
-                    drawLine(tint, Offset(8f, 7f), Offset(8f, 10f), strokeWidth = strokeWidth, cap = StrokeCap.Round)
-                    drawLine(tint, Offset(16f, 7f), Offset(16f, 10f), strokeWidth = strokeWidth, cap = StrokeCap.Round)
-                }
-
-                PlayerGlyphKind.Unlock -> {
-                    drawRoundRect(
-                        color = tint,
-                        topLeft = Offset(5f, 10f),
-                        size = Size(14f, 11f),
-                        cornerRadius = CornerRadius(2.5f, 2.5f),
-                        style = stroke,
-                    )
-                    drawArc(
-                        color = tint,
-                        startAngle = 180f,
-                        sweepAngle = 165f,
-                        useCenter = false,
-                        topLeft = Offset(8f, 3f),
-                        size = Size(8f, 8f),
-                        style = stroke,
-                    )
-                    drawLine(tint, Offset(8f, 7f), Offset(8f, 10f), strokeWidth = strokeWidth, cap = StrokeCap.Round)
-                }
-
-                PlayerGlyphKind.Fullscreen -> {
-                    val corners = Path().apply {
-                        moveTo(4f, 9f); lineTo(4f, 4f); lineTo(9f, 4f)
-                        moveTo(15f, 4f); lineTo(20f, 4f); lineTo(20f, 9f)
-                        moveTo(20f, 15f); lineTo(20f, 20f); lineTo(15f, 20f)
-                        moveTo(9f, 20f); lineTo(4f, 20f); lineTo(4f, 15f)
-                    }
-                    drawPath(corners, tint, style = stroke)
-                }
-
-                PlayerGlyphKind.Check -> {
-                    val check = Path().apply {
-                        moveTo(5f, 12.5f)
-                        lineTo(9.5f, 17f)
-                        lineTo(19f, 7f)
-                    }
-                    drawPath(check, tint, style = stroke)
-                }
-            }
-        }
-    }
-}
-
 @kotlin.OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun PlayerControlsOverlay(
@@ -347,20 +147,32 @@ internal fun PlayerControlsOverlay(
     val hasPrevious = currentIndex > 0
     val hasNext = currentIndex < episodes.lastIndex
     var visibleFeedback by remember { mutableStateOf<String?>(null) }
+    var lastFeedbackText by remember { mutableStateOf("") }
+    var seekSide by remember { mutableIntStateOf(0) }
+    var seekSideNonce by remember { mutableIntStateOf(0) }
 
     LaunchedEffect(feedbackMessage, feedbackNonce) {
         if (feedbackMessage == null) {
             visibleFeedback = null
             return@LaunchedEffect
         }
+        lastFeedbackText = feedbackMessage
         visibleFeedback = feedbackMessage
         delay(1200L)
         visibleFeedback = null
     }
 
+    LaunchedEffect(seekSideNonce) {
+        if (seekSideNonce > 0) {
+            delay(650L)
+            seekSide = 0
+        }
+    }
+
     val edgeInsetPx = with(LocalDensity.current) { 24.dp.toPx() }
     val touchSlopPx = with(LocalDensity.current) { 12.dp.toPx() }
     val chromeVisible = controlsVisible && !locked
+    val effectiveMotion = LocalStillMotionEnabled.current
 
     BoxWithConstraints(
         modifier = Modifier
@@ -385,11 +197,15 @@ internal fun PlayerControlsOverlay(
                             offset.x < width * 0.4f -> {
                                 onUserInteraction()
                                 transport.seekBy(-10_000L)
+                                seekSide = -1
+                                seekSideNonce++
                                 onFeedback("-10s · ${formatPlayerTime(transport.positionMs.longValue)}")
                             }
                             offset.x > width * 0.6f -> {
                                 onUserInteraction()
                                 transport.seekBy(10_000L)
+                                seekSide = 1
+                                seekSideNonce++
                                 onFeedback("+10s · ${formatPlayerTime(transport.positionMs.longValue)}")
                             }
                             else -> transport.togglePlayPause()
@@ -452,7 +268,11 @@ internal fun PlayerControlsOverlay(
             else -> 22.dp
         }
 
-        if (chromeVisible) {
+        AnimatedVisibility(
+            visible = chromeVisible,
+            enter = if (effectiveMotion) fadeIn(tween(220)) else EnterTransition.None,
+            exit = if (effectiveMotion) fadeOut(tween(180)) else ExitTransition.None,
+        ) {
             Box(
                 Modifier
                     .fillMaxSize()
@@ -474,11 +294,26 @@ internal fun PlayerControlsOverlay(
                 .padding(horizontal = edgePadding, vertical = if (compact) 10.dp else 8.dp),
         ) {
             // Top bar: round back, title, captions, options (hidden when locked or chrome hidden).
-            if (chromeVisible) {
+            AnimatedVisibility(
+                visible = chromeVisible,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.TopCenter),
+                enter = if (effectiveMotion) {
+                    fadeIn(tween(200)) + slideInVertically(
+                        animationSpec = spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMediumLow),
+                    ) { -it / 3 }
+                } else {
+                    EnterTransition.None
+                },
+                exit = if (effectiveMotion) {
+                    fadeOut(tween(150)) + slideOutVertically(animationSpec = tween(150)) { -it / 3 }
+                } else {
+                    ExitTransition.None
+                },
+            ) {
                 Column(
-                    Modifier
-                        .fillMaxWidth()
-                        .align(Alignment.TopCenter),
+                    Modifier.fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Row(
@@ -517,14 +352,14 @@ internal fun PlayerControlsOverlay(
                             description = "Captions",
                             onClick = { onOpenTracks(PlayerTrackKind.Text) },
                         ) {
-                            PlayerGlyph(PlayerGlyphKind.Captions, PlayerInk, Modifier.size(22.dp))
+                            StillIcon(AlphaIcon.Captions, PlayerInk, Modifier.size(22.dp))
                         }
 
                         RoundIconButton(
                             description = "Options",
                             onClick = onOpenOptions,
                         ) {
-                            AlphaGlyph(AlphaIcon.Settings, PlayerInk, Modifier.size(22.dp))
+                            StillIcon(AlphaIcon.Settings, PlayerInk, Modifier.size(22.dp))
                         }
                     }
 
@@ -541,155 +376,248 @@ internal fun PlayerControlsOverlay(
                 }
             }
 
+            // Animated double-tap seek overlays (-10s left / +10s right).
+            AnimatedVisibility(
+                visible = seekSide == -1,
+                modifier = Modifier
+                    .align(Alignment.CenterStart)
+                    .padding(start = if (compact) 16.dp else 44.dp),
+                enter = if (effectiveMotion) {
+                    fadeIn(tween(140)) + scaleIn(
+                        initialScale = 0.86f,
+                        animationSpec = StillMotion.spatialFast,
+                    )
+                } else {
+                    EnterTransition.None
+                },
+                exit = if (effectiveMotion) fadeOut(tween(180)) else ExitTransition.None,
+            ) {
+                SeekFeedbackPill(icon = AlphaIcon.Rewind, label = "-10s")
+            }
+
+            AnimatedVisibility(
+                visible = seekSide == 1,
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .padding(end = if (compact) 16.dp else 44.dp),
+                enter = if (effectiveMotion) {
+                    fadeIn(tween(140)) + scaleIn(
+                        initialScale = 0.86f,
+                        animationSpec = StillMotion.spatialFast,
+                    )
+                } else {
+                    EnterTransition.None
+                },
+                exit = if (effectiveMotion) fadeOut(tween(180)) else ExitTransition.None,
+            ) {
+                SeekFeedbackPill(icon = AlphaIcon.Forward, label = "+10s")
+            }
+
             // Center state message (loading/ended/error) or rewind / play / forward controls.
+            val isBuffering = snapshot.state == PlayerPlaybackState.Buffering
+            val showStandaloneStatus = !chromeVisible &&
+                !locked &&
+                snapshot.errorMessage == null &&
+                (!snapshot.firstFrameRendered || isBuffering)
+
             Box(
                 Modifier
                     .fillMaxWidth()
                     .align(Alignment.Center),
                 contentAlignment = Alignment.Center,
             ) {
-                when {
-                    snapshot.errorMessage != null -> {
-                        Column(
-                            modifier = Modifier
-                                .background(PlayerBadgeFill, RoundedCornerShape(16.dp))
-                                .padding(horizontal = 18.dp, vertical = 14.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            BasicText(
-                                text = snapshot.errorMessage,
-                                style = TextStyle(color = PlayerInk, fontSize = 14.sp, textAlign = TextAlign.Center),
-                            )
-                            SheetPillButton(text = "Retry", selected = true) { transport.retry() }
-                        }
-                    }
-
-                    chromeVisible -> {
-                        val playInteraction = remember { MutableInteractionSource() }
-                        val motion = LocalStillMotionEnabled.current
-                        val playCorner by animateDpAsState(
-                            targetValue = if (snapshot.isPlaying) 22.dp else 36.dp,
-                            animationSpec = if (motion) StillMotion.dpSpatial else tween(0),
-                            label = "Play pause corner morph",
+                AnimatedVisibility(
+                    visible = snapshot.errorMessage != null,
+                    enter = if (effectiveMotion) fadeIn(tween(180)) + scaleIn(initialScale = 0.94f) else EnterTransition.None,
+                    exit = if (effectiveMotion) fadeOut(tween(140)) else ExitTransition.None,
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .background(PlayerBadgeFill, RoundedCornerShape(16.dp))
+                            .padding(horizontal = 18.dp, vertical = 14.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        BasicText(
+                            text = snapshot.errorMessage.orEmpty(),
+                            style = TextStyle(color = PlayerInk, fontSize = 14.sp, textAlign = TextAlign.Center),
                         )
-                        val isBuffering = snapshot.state == PlayerPlaybackState.Buffering
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(14.dp),
+                        SheetPillButton(text = "Retry", selected = true) { transport.retry() }
+                    }
+                }
+
+                AnimatedVisibility(
+                    visible = chromeVisible && snapshot.errorMessage == null,
+                    enter = if (effectiveMotion) {
+                        fadeIn(tween(200)) + scaleIn(
+                            initialScale = 0.92f,
+                            animationSpec = spring(dampingRatio = 0.75f, stiffness = Spring.StiffnessMediumLow),
+                        )
+                    } else {
+                        EnterTransition.None
+                    },
+                    exit = if (effectiveMotion) {
+                        fadeOut(tween(150)) + scaleOut(targetScale = 0.94f, animationSpec = tween(150))
+                    } else {
+                        ExitTransition.None
+                    },
+                ) {
+                    val playInteraction = remember { MutableInteractionSource() }
+                    val playCorner by animateDpAsState(
+                        targetValue = if (snapshot.isPlaying) 22.dp else 36.dp,
+                        animationSpec = if (effectiveMotion) StillMotion.dpSpatial else tween(0),
+                        label = "Play pause corner morph",
+                    )
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        AnimatedVisibility(
+                            visible = !snapshot.firstFrameRendered,
+                            enter = if (effectiveMotion) fadeIn(tween(160)) else EnterTransition.None,
+                            exit = if (effectiveMotion) fadeOut(tween(160)) else ExitTransition.None,
                         ) {
-                            if (!snapshot.firstFrameRendered) {
-                                val message = if (snapshot.state == PlayerPlaybackState.Ended) {
-                                    "Episode ended"
-                                } else {
-                                    "Loading video…"
-                                }
-                                PlayerStatusBadge(message)
+                            val message = if (snapshot.state == PlayerPlaybackState.Ended) {
+                                "Episode ended"
+                            } else {
+                                "Loading video…"
                             }
+                            PlayerStatusBadge(
+                                text = message,
+                                showSpinner = snapshot.state != PlayerPlaybackState.Ended,
+                            )
+                        }
 
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(if (compact) 28.dp else 64.dp),
-                            ) {
-                                SeekStepButton(
-                                    label = "Back 10s",
-                                    glyph = PlayerGlyphKind.Rewind,
-                                    enabled = snapshot.seekable,
-                                    onClick = {
-                                        if (snapshot.seekable) {
-                                            onUserInteraction()
-                                            transport.seekBy(-10_000L)
-                                            onFeedback("-10s · ${formatPlayerTime(transport.positionMs.longValue)}")
-                                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(if (compact) 28.dp else 64.dp),
+                        ) {
+                            SeekStepButton(
+                                label = "Back 10s",
+                                icon = AlphaIcon.Rewind,
+                                enabled = snapshot.seekable,
+                                onClick = {
+                                    if (snapshot.seekable) {
+                                        onUserInteraction()
+                                        transport.seekBy(-10_000L)
+                                        onFeedback("-10s · ${formatPlayerTime(transport.positionMs.longValue)}")
+                                    }
+                                },
+                            )
+
+                            Box(
+                                modifier = Modifier
+                                    .size(72.dp)
+                                    .stillSpringPress(playInteraction, pressedScale = 0.90f)
+                                    .clip(RoundedCornerShape(playCorner))
+                                    .background(StillColors.accent)
+                                    .clickable(
+                                        interactionSource = playInteraction,
+                                        indication = null,
+                                        role = Role.Button,
+                                    ) {
+                                        onUserInteraction()
+                                        transport.togglePlayPause()
+                                    }
+                                    .semantics {
+                                        contentDescription = if (snapshot.isPlaying) "Pause" else "Play"
                                     },
-                                )
-
-                                Box(
-                                    modifier = Modifier
-                                        .size(72.dp)
-                                        .stillSpringPress(playInteraction, pressedScale = 0.90f)
-                                        .clip(RoundedCornerShape(playCorner))
-                                        .background(StillColors.accent)
-                                        .clickable(
-                                            interactionSource = playInteraction,
-                                            indication = null,
-                                            role = Role.Button,
-                                        ) {
-                                            onUserInteraction()
-                                            transport.togglePlayPause()
-                                        }
-                                        .semantics {
-                                            contentDescription = if (snapshot.isPlaying) "Pause" else "Play"
-                                        },
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    when {
-                                        isBuffering && snapshot.firstFrameRendered -> {
-                                            @OptIn(ExperimentalMaterial3ExpressiveApi::class)
-                                            LoadingIndicator(
-                                                modifier = Modifier.size(32.dp),
-                                                color = StillColors.onAccent,
-                                            )
-                                        }
-                                        snapshot.isPlaying -> {
-                                            PlayerGlyph(PlayerGlyphKind.Pause, StillColors.onAccent, Modifier.size(28.dp))
-                                        }
-                                        else -> {
-                                            AlphaGlyph(AlphaIcon.Play, StillColors.onAccent, Modifier.size(28.dp))
-                                        }
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                when {
+                                    isBuffering && snapshot.firstFrameRendered -> {
+                                        @OptIn(ExperimentalMaterial3ExpressiveApi::class)
+                                        LoadingIndicator(
+                                            modifier = Modifier.size(32.dp),
+                                            color = StillColors.onAccent,
+                                        )
+                                    }
+                                    snapshot.isPlaying -> {
+                                        StillIcon(AlphaIcon.Pause, StillColors.onAccent, Modifier.size(28.dp))
+                                    }
+                                    else -> {
+                                        StillIcon(AlphaIcon.Play, StillColors.onAccent, Modifier.size(28.dp))
                                     }
                                 }
-
-                                SeekStepButton(
-                                    label = "Ahead 10s",
-                                    glyph = PlayerGlyphKind.Forward,
-                                    enabled = snapshot.seekable,
-                                    onClick = {
-                                        if (snapshot.seekable) {
-                                            onUserInteraction()
-                                            transport.seekBy(10_000L)
-                                            onFeedback("+10s · ${formatPlayerTime(transport.positionMs.longValue)}")
-                                        }
-                                    },
-                                )
                             }
-                        }
-                    }
 
-                    !snapshot.firstFrameRendered && !locked -> {
-                        val message = if (snapshot.state == PlayerPlaybackState.Ended) {
-                            "Episode ended"
-                        } else {
-                            "Loading video…"
+                            SeekStepButton(
+                                label = "Ahead 10s",
+                                icon = AlphaIcon.Forward,
+                                enabled = snapshot.seekable,
+                                onClick = {
+                                    if (snapshot.seekable) {
+                                        onUserInteraction()
+                                        transport.seekBy(10_000L)
+                                        onFeedback("+10s · ${formatPlayerTime(transport.positionMs.longValue)}")
+                                    }
+                                },
+                            )
                         }
-                        PlayerStatusBadge(message)
                     }
+                }
+
+                AnimatedVisibility(
+                    visible = showStandaloneStatus,
+                    enter = if (effectiveMotion) fadeIn(tween(180)) else EnterTransition.None,
+                    exit = if (effectiveMotion) fadeOut(tween(150)) else ExitTransition.None,
+                ) {
+                    val message = when {
+                        snapshot.state == PlayerPlaybackState.Ended -> "Episode ended"
+                        snapshot.firstFrameRendered -> "Buffering…"
+                        else -> "Loading video…"
+                    }
+                    PlayerStatusBadge(
+                        text = message,
+                        showSpinner = snapshot.state != PlayerPlaybackState.Ended,
+                    )
                 }
             }
 
             // Ephemeral feedback pill positioned cleanly between center and bottom controls.
-            val activeFeedback = visibleFeedback
-            if (activeFeedback != null) {
+            AnimatedVisibility(
+                visible = visibleFeedback != null,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = if (locked) 68.dp else 128.dp),
+                enter = if (effectiveMotion) {
+                    fadeIn(tween(150)) + scaleIn(initialScale = 0.92f, animationSpec = StillMotion.spatialFast)
+                } else {
+                    EnterTransition.None
+                },
+                exit = if (effectiveMotion) fadeOut(tween(180)) else ExitTransition.None,
+            ) {
                 Box(
                     Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(bottom = if (locked) 68.dp else 128.dp)
                         .background(PlayerFeedbackFill, RoundedCornerShape(20.dp))
                         .padding(horizontal = 14.dp, vertical = 8.dp),
                 ) {
                     BasicText(
-                        text = activeFeedback,
+                        text = visibleFeedback ?: lastFeedbackText,
                         style = TextStyle(color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium),
                     )
                 }
             }
 
-            // Bottom timeline + tools row (or lock-only button when locked).
-            if (locked) {
+            // Bottom lock-only button when locked.
+            AnimatedVisibility(
+                visible = locked,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.BottomStart),
+                enter = if (effectiveMotion) {
+                    fadeIn(tween(180)) + slideInVertically { it / 3 }
+                } else {
+                    EnterTransition.None
+                },
+                exit = if (effectiveMotion) {
+                    fadeOut(tween(140)) + slideOutVertically { it / 3 }
+                } else {
+                    ExitTransition.None
+                },
+            ) {
                 Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .align(Alignment.BottomStart),
+                    Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     ToolButton(
@@ -700,14 +628,32 @@ internal fun PlayerControlsOverlay(
                             onToggleLock()
                             onFeedback("Unlocked")
                         },
-                        icon = { PlayerGlyph(PlayerGlyphKind.Unlock, alphaAccent, Modifier.size(20.dp)) },
+                        icon = { StillIcon(AlphaIcon.Unlock, alphaAccent, Modifier.size(20.dp)) },
                     )
                 }
-            } else if (controlsVisible) {
+            }
+
+            // Bottom timeline + tools row when unlocked and controls visible.
+            AnimatedVisibility(
+                visible = chromeVisible,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.BottomCenter),
+                enter = if (effectiveMotion) {
+                    fadeIn(tween(200)) + slideInVertically(
+                        animationSpec = spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMediumLow),
+                    ) { it / 3 }
+                } else {
+                    EnterTransition.None
+                },
+                exit = if (effectiveMotion) {
+                    fadeOut(tween(150)) + slideOutVertically(animationSpec = tween(150)) { it / 3 }
+                } else {
+                    ExitTransition.None
+                },
+            ) {
                 Column(
-                    Modifier
-                        .fillMaxWidth()
-                        .align(Alignment.BottomCenter),
+                    Modifier.fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
                     key(timelineKey) {
@@ -754,7 +700,7 @@ internal fun PlayerControlsOverlay(
                                     onToggleLock()
                                     onFeedback("Player locked")
                                 },
-                                icon = { PlayerGlyph(PlayerGlyphKind.Lock, PlayerInk, Modifier.size(18.dp)) },
+                                icon = { StillIcon(AlphaIcon.Lock, PlayerInk, Modifier.size(18.dp)) },
                             )
                             CompactToolButton(
                                 label = formatPlaybackSpeed(snapshot.speed),
@@ -767,33 +713,39 @@ internal fun PlayerControlsOverlay(
                                 enabled = hasPrevious,
                                 modifier = Modifier.weight(1f),
                                 onClick = onPreviousClick,
-                                icon = { PlayerGlyph(PlayerGlyphKind.Previous, PlayerInk, Modifier.size(18.dp)) },
+                                icon = { StillIcon(AlphaIcon.Previous, PlayerInk, Modifier.size(18.dp)) },
                             )
                             CompactToolButton(
                                 label = "Next",
                                 enabled = hasNext,
                                 modifier = Modifier.weight(1f),
                                 onClick = onNextClick,
-                                icon = { PlayerGlyph(PlayerGlyphKind.Next, PlayerInk, Modifier.size(18.dp)) },
+                                icon = { StillIcon(AlphaIcon.Next, PlayerInk, Modifier.size(18.dp)) },
                             )
                             CompactToolButton(
                                 label = "Audio",
                                 modifier = Modifier.weight(1f),
                                 onClick = { onOpenTracks(PlayerTrackKind.Audio) },
-                                icon = { PlayerGlyph(PlayerGlyphKind.Audio, PlayerInk, Modifier.size(18.dp)) },
+                                icon = { StillIcon(AlphaIcon.Audio, PlayerInk, Modifier.size(18.dp)) },
                             )
                             CompactToolButton(
                                 label = "Episodes",
                                 modifier = Modifier.weight(1f),
                                 onClick = onOpenEpisodes,
-                                icon = { AlphaGlyph(AlphaIcon.List, PlayerInk, Modifier.size(18.dp)) },
+                                icon = { StillIcon(AlphaIcon.List, PlayerInk, Modifier.size(18.dp)) },
                             )
                             CompactToolButton(
                                 label = if (isFullscreen) "Exit" else "Full",
                                 description = if (isFullscreen) "Exit fullscreen" else "Fullscreen",
                                 modifier = Modifier.weight(1f),
                                 onClick = onToggleFullscreen,
-                                icon = { PlayerGlyph(PlayerGlyphKind.Fullscreen, PlayerInk, Modifier.size(18.dp)) },
+                                icon = {
+                                    StillIcon(
+                                        if (isFullscreen) AlphaIcon.FullscreenExit else AlphaIcon.Fullscreen,
+                                        PlayerInk,
+                                        Modifier.size(18.dp),
+                                    )
+                                },
                             )
                         }
                     } else {
@@ -810,7 +762,7 @@ internal fun PlayerControlsOverlay(
                                     onToggleLock()
                                     onFeedback("Player locked")
                                 },
-                                icon = { PlayerGlyph(PlayerGlyphKind.Lock, PlayerInk, Modifier.size(20.dp)) },
+                                icon = { StillIcon(AlphaIcon.Lock, PlayerInk, Modifier.size(20.dp)) },
                             )
                             ToolButton(
                                 label = formatPlaybackSpeed(snapshot.speed),
@@ -823,34 +775,40 @@ internal fun PlayerControlsOverlay(
                                 enabled = hasPrevious,
                                 compact = false,
                                 onClick = onPreviousClick,
-                                icon = { PlayerGlyph(PlayerGlyphKind.Previous, PlayerInk, Modifier.size(20.dp)) },
+                                icon = { StillIcon(AlphaIcon.Previous, PlayerInk, Modifier.size(20.dp)) },
                             )
                             ToolButton(
                                 label = "Next",
                                 enabled = hasNext,
                                 compact = false,
                                 onClick = onNextClick,
-                                icon = { PlayerGlyph(PlayerGlyphKind.Next, PlayerInk, Modifier.size(20.dp)) },
+                                icon = { StillIcon(AlphaIcon.Next, PlayerInk, Modifier.size(20.dp)) },
                             )
                             Spacer(Modifier.weight(1f))
                             ToolButton(
                                 label = "Audio",
                                 compact = false,
                                 onClick = { onOpenTracks(PlayerTrackKind.Audio) },
-                                icon = { PlayerGlyph(PlayerGlyphKind.Audio, PlayerInk, Modifier.size(20.dp)) },
+                                icon = { StillIcon(AlphaIcon.Audio, PlayerInk, Modifier.size(20.dp)) },
                             )
                             ToolButton(
                                 label = "Episodes",
                                 compact = false,
                                 onClick = onOpenEpisodes,
-                                icon = { AlphaGlyph(AlphaIcon.List, PlayerInk, Modifier.size(20.dp)) },
+                                icon = { StillIcon(AlphaIcon.List, PlayerInk, Modifier.size(20.dp)) },
                             )
                             ToolButton(
                                 label = if (isFullscreen) "Exit" else "Fullscreen",
                                 description = if (isFullscreen) "Exit fullscreen" else "Fullscreen",
                                 compact = false,
                                 onClick = onToggleFullscreen,
-                                icon = { PlayerGlyph(PlayerGlyphKind.Fullscreen, PlayerInk, Modifier.size(20.dp)) },
+                                icon = {
+                                    StillIcon(
+                                        if (isFullscreen) AlphaIcon.FullscreenExit else AlphaIcon.Fullscreen,
+                                        PlayerInk,
+                                        Modifier.size(20.dp),
+                                    )
+                                },
                             )
                         }
                     }
@@ -1102,7 +1060,7 @@ private fun RoundIconButton(
 @Composable
 private fun SeekStepButton(
     label: String,
-    glyph: PlayerGlyphKind,
+    icon: AlphaIcon,
     enabled: Boolean,
     onClick: () -> Unit,
 ) {
@@ -1124,16 +1082,7 @@ private fun SeekStepButton(
                 .background(PlayerCenterFill),
             contentAlignment = Alignment.Center,
         ) {
-            PlayerGlyph(glyph, PlayerInk, Modifier.size(26.dp))
-            BasicText(
-                text = "10",
-                modifier = Modifier.clearAndSetSemantics {}.padding(top = 2.dp),
-                style = TextStyle(
-                    color = PlayerInk,
-                    fontSize = 9.sp,
-                    fontWeight = FontWeight.SemiBold,
-                ),
-            )
+            StillIcon(icon, PlayerInk, Modifier.size(26.dp))
         }
         BasicText(
             text = label,
@@ -1230,15 +1179,44 @@ private fun ToolButton(
 }
 
 @Composable
-private fun PlayerStatusBadge(text: String) {
-    Box(
-        Modifier
-            .background(PlayerBadgeFill, RoundedCornerShape(7.dp))
-            .padding(horizontal = 9.dp, vertical = 5.dp),
+private fun SeekFeedbackPill(icon: AlphaIcon, label: String) {
+    Row(
+        modifier = Modifier
+            .background(PlayerBadgeFill, RoundedCornerShape(24.dp))
+            .padding(horizontal = 14.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
+        StillIcon(icon, PlayerInk, Modifier.size(22.dp))
+        BasicText(
+            text = label,
+            style = TextStyle(color = PlayerInk, fontSize = 13.sp, fontWeight = FontWeight.SemiBold),
+        )
+    }
+}
+
+@Composable
+private fun PlayerStatusBadge(
+    text: String,
+    showSpinner: Boolean = false,
+) {
+    Row(
+        Modifier
+            .background(PlayerBadgeFill, RoundedCornerShape(10.dp))
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(7.dp),
+    ) {
+        if (showSpinner) {
+            @OptIn(ExperimentalMaterial3ExpressiveApi::class)
+            LoadingIndicator(
+                modifier = Modifier.size(16.dp),
+                color = StillColors.accent,
+            )
+        }
         BasicText(
             text = text,
-            style = TextStyle(color = Color(0xFFD8E4E7), fontSize = 11.sp),
+            style = TextStyle(color = Color(0xFFD8E4E7), fontSize = 11.5.sp, fontWeight = FontWeight.Medium),
         )
     }
 }
@@ -1451,7 +1429,7 @@ private fun TrackOptionRow(
                 }
             }
             if (selected) {
-                PlayerGlyph(PlayerGlyphKind.Check, alphaAccent, Modifier.size(20.dp))
+                StillIcon(AlphaIcon.Check, alphaAccent, Modifier.size(20.dp))
             }
         }
         Box(Modifier.fillMaxWidth().height(1.dp).background(PlayerDivider))

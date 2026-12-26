@@ -10,6 +10,7 @@ use tokio::sync::Semaphore;
 const BODY_LIMIT: usize = 2 * 1024 * 1024;
 const ATTEMPT_BUDGET: Duration = Duration::from_secs(10);
 static CLIENT: OnceLock<Result<Client, reqwest::Error>> = OnceLock::new();
+static GLOBAL_SLOTS: Semaphore = Semaphore::const_new(4);
 static ANILIST: Budget = Budget::new(24);
 static TMDB: Budget = Budget::new(30);
 
@@ -41,14 +42,14 @@ pub(crate) enum Origin {
     Tmdb,
 }
 
-struct Budget {
+pub(crate) struct Budget {
     limit: usize,
     state: Mutex<(VecDeque<Instant>, Option<Instant>)>,
     slots: Semaphore,
 }
 
 impl Budget {
-    const fn new(limit: usize) -> Self {
+    pub(crate) const fn new(limit: usize) -> Self {
         Self {
             limit,
             state: Mutex::new((VecDeque::new(), None)),
@@ -57,7 +58,7 @@ impl Budget {
     }
 
     fn admit(&self) -> Result<(), CatalogError> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         if state.1.is_some_and(|until| until > now) {
             return Err(CatalogError::RateLimited);
@@ -78,7 +79,7 @@ impl Budget {
 
     fn cool_down(&self, seconds: u64) {
         let until = Instant::now() + Duration::from_secs(seconds.clamp(1, 600));
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.1 = Some(state.1.map_or(until, |previous| previous.max(until)));
     }
 }
@@ -90,6 +91,8 @@ pub(crate) fn client() -> Result<&'static Client, CatalogError> {
                 .user_agent("NativeAnimeAndroid/0.0.1")
                 .https_only(true)
                 .redirect(reqwest::redirect::Policy::none())
+                .pool_max_idle_per_host(4)
+                .pool_idle_timeout(Duration::from_secs(90))
                 .connect_timeout(Duration::from_secs(3))
                 .timeout(ATTEMPT_BUDGET)
                 .build()
@@ -106,6 +109,13 @@ pub(crate) async fn json<T: DeserializeOwned>(
         Origin::AniList => &ANILIST,
         Origin::Tmdb => &TMDB,
     };
+    json_with_budget(budget, request).await
+}
+
+pub(crate) async fn json_with_budget<T: DeserializeOwned>(
+    budget: &Budget,
+    request: RequestBuilder,
+) -> Result<T, CatalogError> {
     // Callers submit read-only GETs and AniList query POSTs. A retry is safe for these operations.
     let retry = request.try_clone();
     tokio::time::timeout(ATTEMPT_BUDGET, async {
@@ -147,6 +157,10 @@ async fn fetch<T: DeserializeOwned>(
     budget: &Budget,
     request: RequestBuilder,
 ) -> Result<T, FetchError> {
+    let _global_permit = GLOBAL_SLOTS
+        .acquire()
+        .await
+        .map_err(|_| CatalogError::Unavailable)?;
     let _permit = budget
         .slots
         .acquire()
@@ -173,7 +187,11 @@ async fn fetch<T: DeserializeOwned>(
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
             return Err(CatalogError::Unauthorized.into());
         }
-        StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT => {
+        StatusCode::REQUEST_TIMEOUT
+        | StatusCode::INTERNAL_SERVER_ERROR
+        | StatusCode::BAD_GATEWAY
+        | StatusCode::SERVICE_UNAVAILABLE
+        | StatusCode::GATEWAY_TIMEOUT => {
             return Err(FetchError::Transient(CatalogError::Unavailable));
         }
         status if !status.is_success() => return Err(CatalogError::Unavailable.into()),
@@ -199,6 +217,28 @@ async fn fetch<T: DeserializeOwned>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    fn test_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    fn test_client() -> Client {
+        Client::builder()
+            .pool_max_idle_per_host(4)
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap()
+    }
 
     #[test]
     fn later_response_cannot_shorten_server_cooldown() {
@@ -216,5 +256,130 @@ mod tests {
         assert!(budget.admit().is_ok());
         assert!(budget.admit().is_ok());
         assert!(matches!(budget.admit(), Err(CatalogError::RateLimited)));
+    }
+
+    #[test]
+    fn retries_transient_5xx_once_and_respects_429_cooldown() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_server = Arc::clone(&hits);
+
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let idx = hits_server.fetch_add(1, Ordering::SeqCst);
+                let reply = match idx {
+                    0 => {
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    }
+                    1 => {
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 8\r\nConnection: close\r\n\r\n{\"ok\":1}"
+                    }
+                    _ => {
+                        "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 30\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    }
+                };
+                stream.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+
+        let rt = test_runtime();
+        let client = test_client();
+        let budget = Budget::new(10);
+        let url = format!("http://{addr}/test");
+
+        let value: serde_json::Value = rt
+            .block_on(json_with_budget(&budget, client.get(&url)))
+            .unwrap();
+        assert_eq!(value["ok"], 1);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        let err = rt
+            .block_on(json_with_budget::<serde_json::Value>(
+                &budget,
+                client.get(&url),
+            ))
+            .unwrap_err();
+        assert!(matches!(err, CatalogError::RateLimited));
+        assert!(matches!(budget.admit(), Err(CatalogError::RateLimited)));
+
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn cancelling_slow_request_drops_inflight_work_and_releases_slots() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf);
+                std::thread::sleep(Duration::from_millis(400));
+            }
+        });
+
+        let rt = test_runtime();
+        let client = test_client();
+        let budget = Arc::new(Budget::new(5));
+        let url = format!("http://{addr}/slow");
+
+        rt.block_on(async {
+            let b = Arc::clone(&budget);
+            let req = client.get(&url);
+            let handle =
+                tokio::spawn(async move { json_with_budget::<serde_json::Value>(&b, req).await });
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            handle.abort();
+            let _ = handle.await;
+            // All permits (2 per-origin, 4 global) must be available immediately after abort.
+            assert_eq!(budget.slots.available_permits(), 2);
+        });
+
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn reuses_keep_alive_connection_across_sequential_requests() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_server = Arc::clone(&accepted);
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            accepted_server.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 1024];
+            for n in 1..=2 {
+                let _ = stream.read(&mut buf);
+                let body = format!("{{\"n\":{n}}}");
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+
+        let rt = test_runtime();
+        let client = test_client();
+        let budget = Budget::new(10);
+        let url = format!("http://{addr}/pool");
+
+        let r1: serde_json::Value = rt
+            .block_on(json_with_budget(&budget, client.get(&url)))
+            .unwrap();
+        let r2: serde_json::Value = rt
+            .block_on(json_with_budget(&budget, client.get(&url)))
+            .unwrap();
+        assert_eq!(r1["n"], 1);
+        assert_eq!(r2["n"], 2);
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+        drop(client);
+        server.join().unwrap();
     }
 }

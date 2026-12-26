@@ -67,7 +67,7 @@ class MainActivity : ComponentActivity() {
                 when {
                     nativeSmoke -> FoundationStatus()
                     playbackTest -> PlaybackScreen(TEST_EPISODES) { playbackTest = false }
-                    else -> CatalogApp(onPlaybackTest = if (smokeBuild) ({ playbackTest = true }) else null)
+                    else -> CatalogApp()
                 }
             }
         }

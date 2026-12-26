@@ -4,6 +4,7 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import java.security.GeneralSecurityException
 import java.security.KeyStore
 import java.util.UUID
 import javax.crypto.Cipher
@@ -17,18 +18,29 @@ internal class ArtworkCredential(context: Context) {
     fun read(): String {
         val ciphertext = settings.getString("ciphertext", null) ?: return ""
         val nonce = settings.getString("nonce", null) ?: return ""
-        val key = keyStore().getKey(KEY_ALIAS, null) as? SecretKey ?: return ""
-        val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, Base64.decode(nonce, Base64.NO_WRAP)))
-        return cipher.doFinal(Base64.decode(ciphertext, Base64.NO_WRAP)).decodeToString()
+        return try {
+            val key = keyStore().getKey(KEY_ALIAS, null) as? SecretKey ?: return ""
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, Base64.decode(nonce, Base64.NO_WRAP)))
+            cipher.doFinal(Base64.decode(ciphertext, Base64.NO_WRAP)).decodeToString()
+        } catch (_: GeneralSecurityException) {
+            ""
+        } catch (_: IllegalArgumentException) {
+            ""
+        }
     }
 
     fun scope(): String = settings.getString("scope", null) ?: "legacy"
 
     fun save(value: String) {
         val editor = settings.edit()
-        if (value.isEmpty()) {
+        if (value.isBlank()) {
             check(editor.clear().commit())
+            try {
+                keyStore().deleteEntry(KEY_ALIAS)
+            } catch (_: GeneralSecurityException) {
+                // Best-effort keystore cleanup on clear.
+            }
             return
         }
         val store = keyStore()
@@ -57,8 +69,13 @@ internal class ArtworkCredential(context: Context) {
 
     private fun keyStore(): KeyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
 
-    private companion object {
+    internal companion object {
         const val KEY_ALIAS = "native_anime_tmdb"
         const val TRANSFORMATION = "AES/GCM/NoPadding"
+
+        fun isValidScope(scope: String?): Boolean =
+            !scope.isNullOrEmpty() &&
+                scope.length <= 64 &&
+                scope.all { it.isLetterOrDigit() || it == '-' }
     }
 }

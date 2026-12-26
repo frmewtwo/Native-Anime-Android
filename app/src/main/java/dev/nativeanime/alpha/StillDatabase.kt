@@ -5,6 +5,10 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import android.util.Log
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
+import java.util.concurrent.Executors
 
 /**
  * Persisted playback checkpoint for one episode.
@@ -35,6 +39,124 @@ internal data class StoredArtworkMapping(
 )
 
 /**
+ * Pure-Kotlin storage policy invariants shared by [StillDatabase] and JVM regression tests.
+ */
+internal object StillProgressPolicy {
+    const val MAX_ARTWORK_MAPPINGS = 500
+    const val LEGACY_MIGRATED_KEY = "__migrated_to_sqlite_v1"
+
+    fun isPlayableEpisodeKey(episodeKey: String): Boolean =
+        episodeKey.isNotBlank() && !episodeKey.startsWith("fixture-")
+
+    fun isEligibleForContinueWatching(row: EpisodeProgress): Boolean {
+        val animeId = row.animeId ?: return false
+        return animeId > 0L &&
+            !row.completed &&
+            row.positionMs > 0L &&
+            isPlayableEpisodeKey(row.episodeKey)
+    }
+
+    fun selectContinueWatching(rows: Iterable<EpisodeProgress>, limit: Int = 12): List<EpisodeProgress> {
+        val capped = limit.coerceIn(1, 50)
+        val sorted = rows
+            .asSequence()
+            .filter(::isEligibleForContinueWatching)
+            .sortedWith(
+                compareByDescending<EpisodeProgress> { it.updatedAtMs }
+                    .thenByDescending { it.episodeKey },
+            )
+        val seenAnimeIds = HashSet<Long>()
+        val result = ArrayList<EpisodeProgress>(capped)
+        for (row in sorted) {
+            val animeId = row.animeId ?: continue
+            if (seenAnimeIds.add(animeId)) {
+                result += row
+                if (result.size >= capped) break
+            }
+        }
+        return result
+    }
+
+    fun filterProgressForAnime(rows: Iterable<EpisodeProgress>, animeId: Long): Map<String, EpisodeProgress> {
+        if (animeId <= 0L) return emptyMap()
+        val result = LinkedHashMap<String, EpisodeProgress>()
+        for (row in rows) {
+            if (row.animeId == animeId && isPlayableEpisodeKey(row.episodeKey)) {
+                result[row.episodeKey] = row
+            }
+        }
+        return result
+    }
+
+    fun selectLatestEpisodeForAnime(rows: Iterable<EpisodeProgress>, animeId: Long): EpisodeProgress? {
+        if (animeId <= 0L) return null
+        return rows
+            .asSequence()
+            .filter {
+                it.animeId == animeId &&
+                    !it.completed &&
+                    it.positionMs > 0L &&
+                    isPlayableEpisodeKey(it.episodeKey)
+            }
+            .maxWithOrNull(
+                compareBy<EpisodeProgress> { it.updatedAtMs }
+                    .thenBy { it.episodeKey },
+            )
+    }
+
+    fun parseLegacyProgress(
+        entries: Map<String, *>,
+        nowMs: Long,
+        migratedFlagKey: String = LEGACY_MIGRATED_KEY,
+    ): List<EpisodeProgress> {
+        val migrated = ArrayList<EpisodeProgress>()
+        for ((key, value) in entries) {
+            if (key == migratedFlagKey || !isPlayableEpisodeKey(key)) continue
+            val position = (value as? Number)?.toLong() ?: continue
+            if (position <= 0L) continue
+            migrated += EpisodeProgress(
+                episodeKey = key,
+                animeId = null,
+                title = "",
+                positionMs = position,
+                durationMs = 0L,
+                completed = false,
+                updatedAtMs = nowMs,
+            )
+        }
+        return migrated
+    }
+
+    fun retainBoundedArtworkMappings(
+        mappings: List<StoredArtworkMapping>,
+        maxRows: Int = MAX_ARTWORK_MAPPINGS,
+    ): List<StoredArtworkMapping> {
+        if (maxRows <= 0) return emptyList()
+        val deduplicated = LinkedHashMap<Pair<Long, Int>, StoredArtworkMapping>()
+        for (mapping in mappings) {
+            if (mapping.anilistId <= 0L ||
+                mapping.rulesVersion <= 0 ||
+                mapping.mediaKind.isBlank() ||
+                mapping.externalId.isBlank()
+            ) {
+                continue
+            }
+            val key = mapping.anilistId to mapping.rulesVersion
+            val previous = deduplicated[key]
+            if (previous == null || mapping.validatedAtMs >= previous.validatedAtMs) {
+                deduplicated[key] = mapping
+            }
+        }
+        return deduplicated.values
+            .sortedWith(
+                compareByDescending<StoredArtworkMapping> { it.validatedAtMs }
+                    .thenByDescending { it.anilistId },
+            )
+            .take(maxRows)
+    }
+}
+
+/**
  * Bounded, indexed SQLite store for durable playback progress and validated artwork mappings.
  *
  * Uses the platform SQLite engine with WAL enabled to avoid adding ORM/annotation-processor
@@ -43,9 +165,14 @@ internal data class StoredArtworkMapping(
 internal class StillDatabase private constructor(context: Context) :
     SQLiteOpenHelper(context.applicationContext, DATABASE_NAME, null, DATABASE_VERSION) {
 
+    private val dbWriteLock = Any()
+
     override fun onConfigure(db: SQLiteDatabase) {
         super.onConfigure(db)
         db.enableWriteAheadLogging()
+        db.rawQuery("PRAGMA busy_timeout = 5000", null).use { cursor ->
+            cursor.moveToFirst()
+        }
     }
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -90,29 +217,31 @@ internal class StillDatabase private constructor(context: Context) :
     fun migrateLegacyPreferences(context: Context) {
         val prefs = context.applicationContext.getSharedPreferences(LEGACY_PREFS, Context.MODE_PRIVATE)
         if (prefs.getBoolean(LEGACY_MIGRATED_KEY, false)) return
-        val entries = prefs.all
-        val now = System.currentTimeMillis()
+        val rows = StillProgressPolicy.parseLegacyProgress(prefs.all, System.currentTimeMillis(), LEGACY_MIGRATED_KEY)
+        if (rows.isEmpty()) {
+            prefs.edit().putBoolean(LEGACY_MIGRATED_KEY, true).apply()
+            return
+        }
         runCatching {
-            val db = writableDatabase
-            db.beginTransaction()
-            try {
-                for ((key, value) in entries) {
-                    if (key == LEGACY_MIGRATED_KEY) continue
-                    val position = (value as? Number)?.toLong() ?: continue
-                    if (position <= 0L) continue
-                    val values = ContentValues().apply {
-                        put("episode_key", key)
-                        put("title", "")
-                        put("position_ms", position)
-                        put("duration_ms", 0L)
-                        put("completed", 0)
-                        put("updated_at_ms", now)
+            synchronized(dbWriteLock) {
+                val db = writableDatabase
+                db.beginTransactionNonExclusive()
+                try {
+                    for (row in rows) {
+                        val values = ContentValues().apply {
+                            put("episode_key", row.episodeKey)
+                            put("title", row.title)
+                            put("position_ms", row.positionMs)
+                            put("duration_ms", row.durationMs)
+                            put("completed", 0)
+                            put("updated_at_ms", row.updatedAtMs)
+                        }
+                        db.insertWithOnConflict("episode_progress", null, values, SQLiteDatabase.CONFLICT_IGNORE)
                     }
-                    db.insertWithOnConflict("episode_progress", null, values, SQLiteDatabase.CONFLICT_IGNORE)
+                    db.setTransactionSuccessful()
+                } finally {
+                    db.endTransaction()
                 }
-                db.setTransactionSuccessful()
-            } finally {
-                db.endTransaction()
             }
             prefs.edit().putBoolean(LEGACY_MIGRATED_KEY, true).apply()
         }.onFailure { error ->
@@ -120,15 +249,22 @@ internal class StillDatabase private constructor(context: Context) :
         }
     }
 
-    fun getPositionMs(episodeKey: String): Long = runCatching {
-        readableDatabase.rawQuery(
-            "SELECT position_ms, completed FROM episode_progress WHERE episode_key = ? LIMIT 1",
-            arrayOf(episodeKey),
-        ).use { cursor ->
-            if (!cursor.moveToFirst()) return@use 0L
-            if (cursor.getInt(1) != 0) 0L else cursor.getLong(0).coerceAtLeast(0L)
-        }
-    }.getOrDefault(0L)
+    fun getPositionMs(episodeKey: String): Long {
+        if (episodeKey.isBlank()) return 0L
+        return runCatching {
+            readableDatabase.rawQuery(
+                "SELECT position_ms, duration_ms, completed FROM episode_progress WHERE episode_key = ? LIMIT 1",
+                arrayOf(episodeKey),
+            ).use { cursor ->
+                if (!cursor.moveToFirst()) return@use 0L
+                computeResumePosition(
+                    positionMs = cursor.getLong(0),
+                    durationMs = cursor.getLong(1),
+                    completed = cursor.getInt(2) != 0,
+                )
+            }
+        }.getOrDefault(0L)
+    }
 
     fun saveProgress(
         episodeKey: String,
@@ -138,23 +274,29 @@ internal class StillDatabase private constructor(context: Context) :
         title: String = "",
         completed: Boolean = false,
     ) {
+        if (episodeKey.isBlank()) return
+        val safeDuration = durationMs.coerceAtLeast(0L)
+        val safePosition = computeResumePosition(positionMs, safeDuration, completed)
+        val validAnimeId = animeId?.takeIf { it > 0L }
         val values = ContentValues().apply {
             put("episode_key", episodeKey)
-            if (animeId != null) put("anime_id", animeId) else putNull("anime_id")
+            if (validAnimeId != null) put("anime_id", validAnimeId) else putNull("anime_id")
             put("title", title)
-            put("position_ms", if (completed) 0L else positionMs.coerceAtLeast(0L))
-            put("duration_ms", durationMs.coerceAtLeast(0L))
+            put("position_ms", safePosition)
+            put("duration_ms", safeDuration)
             put("completed", if (completed) 1 else 0)
             put("updated_at_ms", System.currentTimeMillis())
         }
         runCatching {
-            writableDatabase.insertWithOnConflict(
-                "episode_progress",
-                null,
-                values,
-                SQLiteDatabase.CONFLICT_REPLACE,
-            )
-            progressVersionFlow.value = progressVersionFlow.value + 1L
+            synchronized(dbWriteLock) {
+                writableDatabase.insertWithOnConflict(
+                    "episode_progress",
+                    null,
+                    values,
+                    SQLiteDatabase.CONFLICT_REPLACE,
+                )
+            }
+            progressVersionFlow.update { it + 1L }
         }.onFailure { error ->
             Log.w(TAG, "Failed saving episode progress", error)
         }
@@ -196,6 +338,7 @@ internal class StillDatabase private constructor(context: Context) :
      */
     fun continueWatching(limit: Int = 12): List<EpisodeProgress> = runCatching {
         val capped = limit.coerceIn(1, 50)
+        val fetchLimit = (capped * 2).coerceAtMost(100)
         readableDatabase.rawQuery(
             """
             SELECT p.episode_key, p.anime_id, p.title, p.position_ms, p.duration_ms, p.completed, p.updated_at_ms
@@ -203,45 +346,20 @@ internal class StillDatabase private constructor(context: Context) :
             INNER JOIN (
                 SELECT anime_id, MAX(updated_at_ms) AS max_updated
                 FROM episode_progress
-                WHERE completed = 0 AND position_ms > 0 AND anime_id IS NOT NULL AND episode_key NOT LIKE 'fixture-%'
+                WHERE completed = 0 AND position_ms > 0 AND anime_id IS NOT NULL AND anime_id > 0
+                  AND length(trim(episode_key)) > 0 AND episode_key NOT LIKE 'fixture-%'
                 GROUP BY anime_id
             ) latest ON p.anime_id = latest.anime_id AND p.updated_at_ms = latest.max_updated
-            WHERE p.completed = 0 AND p.position_ms > 0 AND p.anime_id IS NOT NULL AND p.episode_key NOT LIKE 'fixture-%'
-            ORDER BY p.updated_at_ms DESC
+            WHERE p.completed = 0 AND p.position_ms > 0 AND p.anime_id IS NOT NULL AND p.anime_id > 0
+              AND length(trim(p.episode_key)) > 0 AND p.episode_key NOT LIKE 'fixture-%'
+            ORDER BY p.updated_at_ms DESC, p.episode_key DESC
             LIMIT ?
             """.trimIndent(),
-            arrayOf(capped.toString()),
+            arrayOf(fetchLimit.toString()),
         ).use { cursor ->
-            buildList(cursor.count) {
-                while (cursor.moveToNext()) {
-                    add(
-                        EpisodeProgress(
-                            episodeKey = cursor.getString(0),
-                            animeId = if (cursor.isNull(1)) null else cursor.getLong(1),
-                            title = cursor.getString(2),
-                            positionMs = cursor.getLong(3),
-                            durationMs = cursor.getLong(4),
-                            completed = cursor.getInt(5) != 0,
-                            updatedAtMs = cursor.getLong(6),
-                        ),
-                    )
-                }
-            }
-        }
-    }.getOrDefault(emptyList())
-
-    fun progressForAnime(animeId: Long): Map<String, EpisodeProgress> = runCatching {
-        readableDatabase.rawQuery(
-            """
-            SELECT episode_key, anime_id, title, position_ms, duration_ms, completed, updated_at_ms
-            FROM episode_progress
-            WHERE anime_id = ? AND episode_key NOT LIKE 'fixture-%'
-            """.trimIndent(),
-            arrayOf(animeId.toString()),
-        ).use { cursor ->
-            val result = HashMap<String, EpisodeProgress>(cursor.count)
+            val rows = ArrayList<EpisodeProgress>(cursor.count)
             while (cursor.moveToNext()) {
-                val row = EpisodeProgress(
+                rows += EpisodeProgress(
                     episodeKey = cursor.getString(0),
                     animeId = if (cursor.isNull(1)) null else cursor.getLong(1),
                     title = cursor.getString(2),
@@ -250,37 +368,76 @@ internal class StillDatabase private constructor(context: Context) :
                     completed = cursor.getInt(5) != 0,
                     updatedAtMs = cursor.getLong(6),
                 )
-                result[row.episodeKey] = row
             }
-            result
+            StillProgressPolicy.selectContinueWatching(rows, capped)
         }
-    }.getOrDefault(emptyMap())
+    }.getOrDefault(emptyList())
 
-    fun latestEpisodeForAnime(animeId: Long): EpisodeProgress? = runCatching {
-        readableDatabase.rawQuery(
-            """
-            SELECT episode_key, anime_id, title, position_ms, duration_ms, completed, updated_at_ms
-            FROM episode_progress
-            WHERE anime_id = ? AND completed = 0 AND position_ms > 0 AND episode_key NOT LIKE 'fixture-%'
-            ORDER BY updated_at_ms DESC
-            LIMIT 1
-            """.trimIndent(),
-            arrayOf(animeId.toString()),
-        ).use { cursor ->
-            if (!cursor.moveToFirst()) return@use null
-            EpisodeProgress(
-                episodeKey = cursor.getString(0),
-                animeId = if (cursor.isNull(1)) null else cursor.getLong(1),
-                title = cursor.getString(2),
-                positionMs = cursor.getLong(3),
-                durationMs = cursor.getLong(4),
-                completed = cursor.getInt(5) != 0,
-                updatedAtMs = cursor.getLong(6),
-            )
-        }
-    }.getOrNull()
+    fun progressForAnime(animeId: Long): Map<String, EpisodeProgress> {
+        if (animeId <= 0L) return emptyMap()
+        return runCatching {
+            readableDatabase.rawQuery(
+                """
+                SELECT episode_key, anime_id, title, position_ms, duration_ms, completed, updated_at_ms
+                FROM episode_progress
+                WHERE anime_id = ? AND length(trim(episode_key)) > 0 AND episode_key NOT LIKE 'fixture-%'
+                """.trimIndent(),
+                arrayOf(animeId.toString()),
+            ).use { cursor ->
+                val result = HashMap<String, EpisodeProgress>(cursor.count)
+                while (cursor.moveToNext()) {
+                    val row = EpisodeProgress(
+                        episodeKey = cursor.getString(0),
+                        animeId = if (cursor.isNull(1)) null else cursor.getLong(1),
+                        title = cursor.getString(2),
+                        positionMs = cursor.getLong(3),
+                        durationMs = cursor.getLong(4),
+                        completed = cursor.getInt(5) != 0,
+                        updatedAtMs = cursor.getLong(6),
+                    )
+                    result[row.episodeKey] = row
+                }
+                result
+            }
+        }.getOrDefault(emptyMap())
+    }
+
+    fun latestEpisodeForAnime(animeId: Long): EpisodeProgress? {
+        if (animeId <= 0L) return null
+        return runCatching {
+            readableDatabase.rawQuery(
+                """
+                SELECT episode_key, anime_id, title, position_ms, duration_ms, completed, updated_at_ms
+                FROM episode_progress
+                WHERE anime_id = ? AND completed = 0 AND position_ms > 0
+                  AND length(trim(episode_key)) > 0 AND episode_key NOT LIKE 'fixture-%'
+                ORDER BY updated_at_ms DESC, episode_key DESC
+                LIMIT 1
+                """.trimIndent(),
+                arrayOf(animeId.toString()),
+            ).use { cursor ->
+                if (!cursor.moveToFirst()) return@use null
+                EpisodeProgress(
+                    episodeKey = cursor.getString(0),
+                    animeId = if (cursor.isNull(1)) null else cursor.getLong(1),
+                    title = cursor.getString(2),
+                    positionMs = cursor.getLong(3),
+                    durationMs = cursor.getLong(4),
+                    completed = cursor.getInt(5) != 0,
+                    updatedAtMs = cursor.getLong(6),
+                )
+            }
+        }.getOrNull()
+    }
 
     fun saveArtworkMapping(mapping: StoredArtworkMapping) {
+        if (mapping.anilistId <= 0L ||
+            mapping.rulesVersion <= 0 ||
+            mapping.mediaKind.isBlank() ||
+            mapping.externalId.isBlank()
+        ) {
+            return
+        }
         val values = ContentValues().apply {
             put("anilist_id", mapping.anilistId)
             put("rules_version", mapping.rulesVersion)
@@ -290,57 +447,68 @@ internal class StillDatabase private constructor(context: Context) :
             put("validated_at_ms", mapping.validatedAtMs)
         }
         runCatching {
-            val db = writableDatabase
-            db.insertWithOnConflict("artwork_mappings", null, values, SQLiteDatabase.CONFLICT_REPLACE)
-            // Keep mapping cache bounded per PLAN.md §9 (500 rows).
-            db.execSQL(
-                """
-                DELETE FROM artwork_mappings
-                WHERE rowid NOT IN (
-                    SELECT rowid FROM artwork_mappings
-                    ORDER BY validated_at_ms DESC
-                    LIMIT 500
-                )
-                """.trimIndent(),
-            )
+            synchronized(dbWriteLock) {
+                val db = writableDatabase
+                db.beginTransactionNonExclusive()
+                try {
+                    db.insertWithOnConflict("artwork_mappings", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+                    // Keep mapping cache bounded per PLAN.md §9 (500 rows).
+                    db.execSQL(
+                        """
+                        DELETE FROM artwork_mappings
+                        WHERE rowid NOT IN (
+                            SELECT rowid FROM artwork_mappings
+                            ORDER BY validated_at_ms DESC, rowid DESC
+                            LIMIT ${StillProgressPolicy.MAX_ARTWORK_MAPPINGS}
+                        )
+                        """.trimIndent(),
+                    )
+                    db.setTransactionSuccessful()
+                } finally {
+                    db.endTransaction()
+                }
+            }
         }.onFailure { error ->
             Log.w(TAG, "Failed saving artwork mapping", error)
         }
     }
 
-    fun getArtworkMapping(anilistId: Long, rulesVersion: Int): StoredArtworkMapping? = runCatching {
-        readableDatabase.rawQuery(
-            """
-            SELECT anilist_id, rules_version, media_kind, external_id, season_number, validated_at_ms
-            FROM artwork_mappings
-            WHERE anilist_id = ? AND rules_version = ?
-            LIMIT 1
-            """.trimIndent(),
-            arrayOf(anilistId.toString(), rulesVersion.toString()),
-        ).use { cursor ->
-            if (!cursor.moveToFirst()) return@use null
-            StoredArtworkMapping(
-                anilistId = cursor.getLong(0),
-                rulesVersion = cursor.getInt(1),
-                mediaKind = cursor.getString(2),
-                externalId = cursor.getString(3),
-                seasonNumber = if (cursor.isNull(4)) null else cursor.getInt(4),
-                validatedAtMs = cursor.getLong(5),
-            )
-        }
-    }.getOrNull()
+    fun getArtworkMapping(anilistId: Long, rulesVersion: Int): StoredArtworkMapping? {
+        if (anilistId <= 0L || rulesVersion <= 0) return null
+        return runCatching {
+            readableDatabase.rawQuery(
+                """
+                SELECT anilist_id, rules_version, media_kind, external_id, season_number, validated_at_ms
+                FROM artwork_mappings
+                WHERE anilist_id = ? AND rules_version = ?
+                LIMIT 1
+                """.trimIndent(),
+                arrayOf(anilistId.toString(), rulesVersion.toString()),
+            ).use { cursor ->
+                if (!cursor.moveToFirst()) return@use null
+                StoredArtworkMapping(
+                    anilistId = cursor.getLong(0),
+                    rulesVersion = cursor.getInt(1),
+                    mediaKind = cursor.getString(2),
+                    externalId = cursor.getString(3),
+                    seasonNumber = if (cursor.isNull(4)) null else cursor.getInt(4),
+                    validatedAtMs = cursor.getLong(5),
+                )
+            }
+        }.getOrNull()
+    }
 
     companion object {
         private const val TAG = "StillDatabase"
         private const val DATABASE_NAME = "still_local.db"
         private const val DATABASE_VERSION = 1
         private const val LEGACY_PREFS = "playback_progress"
-        private const val LEGACY_MIGRATED_KEY = "__migrated_to_sqlite_v1"
+        private const val LEGACY_MIGRATED_KEY = StillProgressPolicy.LEGACY_MIGRATED_KEY
 
-        private val progressVersionFlow = kotlinx.coroutines.flow.MutableStateFlow(0L)
-        val progressVersion: kotlinx.coroutines.flow.StateFlow<Long> = progressVersionFlow
+        private val progressVersionFlow = MutableStateFlow(0L)
+        val progressVersion: StateFlow<Long> = progressVersionFlow
 
-        private val writeExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { task ->
+        private val writeExecutor = Executors.newSingleThreadExecutor { task ->
             Thread(task, "still-db-writer").apply { isDaemon = true }
         }
 

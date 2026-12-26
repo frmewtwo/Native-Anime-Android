@@ -12,10 +12,51 @@ use std::{
 
 const SEARCH_CACHE_LIMIT: usize = 16;
 const SEARCH_CACHE_TTL: Duration = Duration::from_secs(60);
+const PERSISTED_MEMORY_LIMIT: usize = 32;
+const PERSISTED_TTL: Duration = Duration::from_secs(15 * 60);
 static SEARCH_CACHE: Mutex<VecDeque<(String, Instant, Value)>> = Mutex::new(VecDeque::new());
+static PERSISTED_MEMORY_CACHE: Mutex<VecDeque<(String, Instant, Value)>> =
+    Mutex::new(VecDeque::new());
 
 pub(crate) fn clear_search_cache() {
-    SEARCH_CACHE.lock().unwrap().clear();
+    SEARCH_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    PERSISTED_MEMORY_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
+fn read_memory_cache<T: serde::de::DeserializeOwned>(
+    cache: &Mutex<VecDeque<(String, Instant, Value)>>,
+    key: &str,
+    ttl: Duration,
+) -> Option<Result<T, CatalogError>> {
+    let mut entries = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    entries.retain(|(_, inserted, _)| now.duration_since(*inserted) < ttl);
+    entries
+        .iter()
+        .find(|(entry, _, _)| entry == key)
+        .map(|(_, _, data)| T::deserialize(data).map_err(|_| CatalogError::InvalidResponse))
+}
+
+fn write_memory_cache(
+    cache: &Mutex<VecDeque<(String, Instant, Value)>>,
+    key: String,
+    data: Value,
+    limit: usize,
+    ttl: Duration,
+) {
+    let mut entries = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    entries.retain(|(entry, inserted, _)| entry != &key && now.duration_since(*inserted) < ttl);
+    if entries.len() >= limit {
+        entries.pop_front();
+    }
+    entries.push_back((key, now, data));
 }
 
 const DISCOVERY_QUERY: &str = r#"
@@ -333,22 +374,51 @@ async fn graphql<T: serde::de::DeserializeOwned + Send + 'static>(
     body: Value,
     persisted: bool,
 ) -> Result<T, CatalogError> {
+    graphql_at(ENDPOINT, body, persisted, None).await
+}
+
+async fn graphql_at<T: serde::de::DeserializeOwned + Send + 'static>(
+    endpoint: &str,
+    body: Value,
+    persisted: bool,
+    custom_client_and_budget: Option<(&reqwest::Client, &network::Budget)>,
+) -> Result<T, CatalogError> {
     let key = format!("anilist:{body}");
     let _request = cache::request(&key).await;
     if persisted {
-        if let Some((data, _)) = cache::get::<T>(&key).await {
-            return Ok(data);
+        if let Some(hit) = read_memory_cache(&PERSISTED_MEMORY_CACHE, &key, PERSISTED_TTL) {
+            return hit;
         }
-    } else {
-        let mut search = SEARCH_CACHE.lock().unwrap();
-        let now = Instant::now();
-        search.retain(|(_, inserted, _)| now.duration_since(*inserted) < SEARCH_CACHE_TTL);
-        if let Some((_, _, data)) = search.iter().find(|(entry, _, _)| entry == &key) {
-            return T::deserialize(data).map_err(|_| CatalogError::InvalidResponse);
+        if let Some((data, remaining)) = cache::get::<Value>(&key).await {
+            let parsed = T::deserialize(&data).map_err(|_| CatalogError::InvalidResponse)?;
+            let age = PERSISTED_TTL.saturating_sub(remaining);
+            if let Some(inserted) = Instant::now().checked_sub(age) {
+                let mut entries = PERSISTED_MEMORY_CACHE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                entries.retain(|(entry, _, _)| entry != &key);
+                if entries.len() >= PERSISTED_MEMORY_LIMIT {
+                    entries.pop_front();
+                }
+                entries.push_back((key.clone(), inserted, data));
+            }
+            return Ok(parsed);
         }
+    } else if let Some(hit) = read_memory_cache(&SEARCH_CACHE, &key, SEARCH_CACHE_TTL) {
+        return hit;
     }
-    let request = network::client()?.post(ENDPOINT).json(&body);
-    let response: Response<Value> = match network::json(Origin::AniList, request).await {
+
+    let response_result: Result<Response<Value>, CatalogError> = match custom_client_and_budget {
+        Some((client, budget)) => {
+            let request = client.post(endpoint).json(&body);
+            network::json_with_budget(budget, request).await
+        }
+        None => {
+            let request = network::client()?.post(endpoint).json(&body);
+            network::json(Origin::AniList, request).await
+        }
+    };
+    let response = match response_result {
         Ok(response) => response,
         Err(error) => {
             if persisted
@@ -370,13 +440,22 @@ async fn graphql<T: serde::de::DeserializeOwned + Send + 'static>(
     let data = response.data.ok_or(CatalogError::Unavailable)?;
     let parsed = T::deserialize(&data).map_err(|_| CatalogError::InvalidResponse)?;
     if persisted {
-        cache::put(&key, data, Duration::from_secs(15 * 60)).await;
+        write_memory_cache(
+            &PERSISTED_MEMORY_CACHE,
+            key.clone(),
+            data.clone(),
+            PERSISTED_MEMORY_LIMIT,
+            PERSISTED_TTL,
+        );
+        cache::put(&key, data, PERSISTED_TTL).await;
     } else {
-        let mut search = SEARCH_CACHE.lock().unwrap();
-        if search.len() >= SEARCH_CACHE_LIMIT {
-            search.pop_front();
-        }
-        search.push_back((key, Instant::now(), data));
+        write_memory_cache(
+            &SEARCH_CACHE,
+            key,
+            data,
+            SEARCH_CACHE_LIMIT,
+            SEARCH_CACHE_TTL,
+        );
     }
     Ok(parsed)
 }
@@ -572,5 +651,120 @@ mod tests {
         assert_eq!(legacy.banner_image, None);
         assert_eq!(legacy.related[0].cover_image, None);
         assert_eq!(legacy.related[0].banner_image, None);
+    }
+
+    #[test]
+    fn discovery_returns_anilist_artwork_immediately_and_warm_cache_beats_cold_mock_http() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        clear_search_cache();
+        let payload = serde_json::json!({
+            "data": {
+                "trending": {
+                    "media": [{
+                        "id": 999001,
+                        "title": {"english": "Still Test", "romaji": "Still Test", "native": "テスト"},
+                        "seasonYear": 2026,
+                        "format": "TV",
+                        "genres": ["Drama"],
+                        "startDate": {"year": 2026, "month": 4, "day": 1},
+                        "averageScore": 85,
+                        "episodes": 12,
+                        "coverImage": {
+                            "medium": "https://s4.anilist.co/file/anilistcdn/media/anime/cover/small/m.jpg",
+                            "large": "https://s4.anilist.co/file/anilistcdn/media/anime/cover/medium/l.jpg",
+                            "extraLarge": "https://s4.anilist.co/file/anilistcdn/media/anime/cover/large/xl.jpg"
+                        },
+                        "bannerImage": "https://s4.anilist.co/file/anilistcdn/media/anime/banner/b.jpg"
+                    }]
+                },
+                "seasonal": {"media": []}
+            }
+        })
+        .to_string();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_server = Arc::clone(&hits);
+        let body_server = payload.clone();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            hits_server.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(25));
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_server}",
+                body_server.len()
+            );
+            stream.write_all(reply.as_bytes()).unwrap();
+        });
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let budget = network::Budget::new(10);
+        let endpoint = format!("http://{addr}/graphql");
+        let req_body = discovery_request(Season::Spring, 2026);
+
+        let cold_start = Instant::now();
+        let cold: Discovery = rt
+            .block_on(graphql_at(
+                &endpoint,
+                req_body.clone(),
+                true,
+                Some((&client, &budget)),
+            ))
+            .unwrap();
+        let cold_elapsed = cold_start.elapsed();
+
+        assert_eq!(cold.trending.media.len(), 1);
+        assert_eq!(
+            cold.trending.media[0]
+                .cover_image
+                .as_ref()
+                .and_then(|c| c.extra_large.as_deref()),
+            Some("https://s4.anilist.co/file/anilistcdn/media/anime/cover/large/xl.jpg")
+        );
+        assert_eq!(
+            cold.trending.media[0].banner_image.as_deref(),
+            Some("https://s4.anilist.co/file/anilistcdn/media/anime/banner/b.jpg")
+        );
+
+        let warm_start = Instant::now();
+        let warm: Discovery = rt
+            .block_on(graphql_at(
+                &endpoint,
+                req_body,
+                true,
+                Some((&client, &budget)),
+            ))
+            .unwrap();
+        let warm_elapsed = warm_start.elapsed();
+
+        assert_eq!(warm, cold);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(
+            warm_elapsed < cold_elapsed,
+            "warm cache ({warm_elapsed:?}) should be faster than cold HTTP ({cold_elapsed:?})"
+        );
+        eprintln!(
+            "anilist mock discovery latency: cold={cold_elapsed:?}, warm={warm_elapsed:?}, hits={}",
+            hits.load(Ordering::SeqCst)
+        );
+        server.join().unwrap();
+        clear_search_cache();
     }
 }

@@ -3,6 +3,7 @@ package dev.nativeanime.alpha
 import android.app.ActivityManager
 import android.app.Application
 import android.content.ComponentCallbacks2
+import android.os.Build
 import coil3.ImageLoader
 import coil3.PlatformContext
 import coil3.SingletonImageLoader
@@ -50,7 +51,7 @@ class StillApplication : Application(), SingletonImageLoader.Factory {
                     .build()
             }
             .crossfade(160)
-            .allowHardware(true)
+            .allowHardware(Build.HARDWARE != "ranchu")
             .build()
     }
 

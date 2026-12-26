@@ -19,9 +19,13 @@ static CONFIGURATION: OnceCell<ImageConfiguration> = OnceCell::const_new();
 static SCOPE: RwLock<String> = RwLock::new(String::new());
 static CACHE: LazyLock<Mutex<HashMap<String, CachedArtwork>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+static REVIEWED_FINGERPRINT: LazyLock<u64> =
+    LazyLock::new(|| cache::fingerprint(include_str!("reviewed_artwork.json")));
+static REVIEWED_ENTRIES: LazyLock<Result<Vec<Reviewed>, ()>> =
+    LazyLock::new(|| serde_json::from_str(include_str!("reviewed_artwork.json")).map_err(|_| ()));
 
 pub(crate) fn clear_memory_cache() {
-    CACHE.lock().unwrap().clear();
+    CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 #[derive(Clone, Deserialize, Serialize, uniffi::Record)]
@@ -172,7 +176,7 @@ pub fn set_tmdb_artwork_scope(scope: String) {
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || c == b'-')
     {
-        *SCOPE.write().unwrap() = scope;
+        *SCOPE.write().unwrap_or_else(|e| e.into_inner()) = scope;
     }
 }
 
@@ -185,12 +189,8 @@ async fn lookup_artwork(
     if token.is_empty() {
         return Ok(None);
     }
-    let scope = SCOPE.read().unwrap().clone();
-    let key = format!(
-        "tmdb:2:{scope}:{:016x}:{}",
-        cache::fingerprint(include_str!("reviewed_artwork.json")),
-        anime.id,
-    );
+    let scope = SCOPE.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let key = format!("tmdb:2:{scope}:{:016x}:{}", *REVIEWED_FINGERPRINT, anime.id);
     if let Some(value) = cached_artwork(&key, full) {
         return Ok(value);
     }
@@ -210,8 +210,9 @@ async fn lookup_artwork(
         remember_artwork(&key, false, value.clone(), ttl);
         return Ok(value);
     }
-    let reviewed: Vec<Reviewed> = serde_json::from_str(include_str!("reviewed_artwork.json"))
-        .map_err(|_| CatalogError::InvalidResponse)?;
+    let reviewed = REVIEWED_ENTRIES
+        .as_ref()
+        .map_err(|()| CatalogError::InvalidResponse)?;
     let result = if let Some(entry) = reviewed.iter().find(|entry| entry.anilist_id == anime.id) {
         reviewed_artwork(entry, token).await?
     } else {
@@ -232,7 +233,7 @@ async fn lookup_artwork(
 }
 
 fn cached_artwork(key: &str, full: bool) -> Option<Option<Artwork>> {
-    let cache = CACHE.lock().unwrap();
+    let cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let entry = cache.get(key)?;
     let covers_request = if full {
         entry.full
@@ -249,7 +250,11 @@ fn reusable_poster(artwork: Option<&Artwork>) -> bool {
 }
 
 fn remember_artwork(key: &str, full: bool, value: Option<Artwork>, ttl: Duration) {
-    let mut cache = CACHE.lock().unwrap();
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if cache.len() >= 256 && !cache.contains_key(key) {
+        cache.retain(|_, item| item.expires > now);
+    }
     if cache.len() >= 256
         && !cache.contains_key(key)
         && let Some(oldest) = cache
@@ -262,7 +267,7 @@ fn remember_artwork(key: &str, full: bool, value: Option<Artwork>, ttl: Duration
     cache.insert(
         key.to_owned(),
         CachedArtwork {
-            expires: Instant::now() + ttl,
+            expires: now + ttl,
             value,
             full,
         },
@@ -670,5 +675,48 @@ mod tests {
             None
         );
         assert_eq!(image(&sizes, "w300", Some("/x.png?token=secret")), None);
+    }
+
+    #[test]
+    fn empty_token_skips_tmdb_immediately_and_memory_cache_stays_bounded() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let summary = AnimeSummary {
+            id: 42,
+            title: crate::anilist::Titles {
+                english: Some("Test".into()),
+                romaji: None,
+                native: None,
+            },
+            season_year: Some(2026),
+            format: Some("TV".into()),
+            genres: Vec::new(),
+            start_date: None,
+            average_score: None,
+            episodes: Some(12),
+            cover_image: None,
+            banner_image: None,
+        };
+        assert!(
+            rt.block_on(load_poster(summary, "   ".into()))
+                .unwrap()
+                .is_none()
+        );
+
+        clear_memory_cache();
+        for idx in 0..300 {
+            remember_artwork(
+                &format!("art-{idx}"),
+                false,
+                None,
+                Duration::from_secs(60 + idx as u64),
+            );
+        }
+        assert_eq!(CACHE.lock().unwrap().len(), 256);
+        assert!(cached_artwork("art-0", false).is_none());
+        assert!(cached_artwork("art-299", false).is_some());
+        clear_memory_cache();
     }
 }

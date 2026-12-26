@@ -49,6 +49,7 @@ import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.text.CueGroup
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
@@ -59,8 +60,14 @@ import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy.LoadErrorInfo
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 internal data class PlayableEpisode(
     val key: String,
@@ -198,7 +205,9 @@ private class Media3PlayerTransport(
                 if (!group.isTrackSupported(trackIndex)) return@repeat
                 val format = group.getTrackFormat(trackIndex)
                 val id = "${kind.name}:$groupIndex:$trackIndex"
-                val label = format.label ?: format.language ?: "Track ${trackIndex + 1}"
+                val label = format.label?.takeIf { it.isNotBlank() }
+                    ?: format.language?.takeIf { it.isNotBlank() }
+                    ?: "Track ${trackIndex + 1}"
                 val selected = when (kind) {
                     PlayerTrackKind.Audio -> group.isTrackSelected(trackIndex)
                     PlayerTrackKind.Text -> !textDisabled && group.isTrackSelected(trackIndex)
@@ -264,9 +273,10 @@ private class Media3PlayerTransport(
     }
 
     override fun setSpeed(speed: Float) {
-        snapshot = snapshot.copy(speed = speed)
-        onSpeedChanged(speed)
-        engine?.setPlaybackSpeed(speed)
+        val safeSpeed = sanitizePlaybackSpeed(speed)
+        snapshot = snapshot.copy(speed = safeSpeed)
+        onSpeedChanged(safeSpeed)
+        engine?.setPlaybackSpeed(safeSpeed)
     }
 
     override fun selectTrack(option: PlayerTrackOption) {
@@ -313,8 +323,51 @@ private class Media3PlayerTransport(
     }
 
     override fun retry() {
-        snapshot = snapshot.copy(errorMessage = null, firstFrameRendered = false)
+        snapshot = snapshot.copy(
+            state = PlayerPlaybackState.Buffering,
+            errorMessage = null,
+            firstFrameRendered = false,
+        )
         engine?.prepare()
+    }
+}
+
+internal object PlaybackErrorPolicy {
+    fun isPermanentHttpStatus(responseCode: Int): Boolean =
+        responseCode == 401 || responseCode == 403 || responseCode == 404 || responseCode == 410
+
+    fun classifyErrorMessage(
+        errorCode: Int,
+        httpStatus: Int? = null,
+        fallbackAvailable: Boolean = false,
+    ): String = when {
+        httpStatus == 401 || httpStatus == 403 -> "Playback authorization failed."
+        httpStatus == 404 || httpStatus == 410 -> "This stream is no longer available."
+        httpStatus == 429 -> "Too many requests. Please try again shortly."
+        errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
+            errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
+            errorCode == PlaybackException.ERROR_CODE_IO_UNSPECIFIED ||
+            errorCode == PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE ->
+            "Connection interrupted. Retry playback."
+        errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ->
+            "Stream request failed. Retry playback."
+        errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ||
+            errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED ||
+            errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES ||
+            errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED ||
+            errorCode == PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED ->
+            if (fallbackAvailable) "Decoder error. Compatibility player available."
+            else "This video cannot be played on this device."
+        errorCode == PlaybackException.ERROR_CODE_DRM_SCHEME_UNSUPPORTED ||
+            errorCode == PlaybackException.ERROR_CODE_DRM_PROVISIONING_FAILED ||
+            errorCode == PlaybackException.ERROR_CODE_DRM_CONTENT_ERROR ||
+            errorCode == PlaybackException.ERROR_CODE_DRM_LICENSE_ACQUISITION_FAILED ||
+            errorCode == PlaybackException.ERROR_CODE_DRM_DISALLOWED_OPERATION ||
+            errorCode == PlaybackException.ERROR_CODE_DRM_SYSTEM_ERROR ||
+            errorCode == PlaybackException.ERROR_CODE_DRM_DEVICE_REVOKED ||
+            errorCode == PlaybackException.ERROR_CODE_DRM_LICENSE_EXPIRED ->
+            "Protected media is not supported."
+        else -> "Playback is currently unavailable. Please try again later."
     }
 }
 
@@ -398,8 +451,9 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
     }
     val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
 
+    val playbackScope = rememberCoroutineScope()
     val transport = remember {
-        Media3PlayerTransport(initialSpeed = speed, initialTextDisabled = textDisabled)
+        Media3PlayerTransport(initialSpeed = sanitizePlaybackSpeed(speed), initialTextDisabled = textDisabled)
     }
     SideEffect {
         transport.onSpeedChanged = { speed = it }
@@ -430,152 +484,189 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
     }
 
     DisposableEffect(lifecycle, episode) {
+        val safeInitialSpeed = sanitizePlaybackSpeed(speed)
         transport.resetForEpisode(
-            initialPositionMs = database.getPositionMs(episode.key),
-            speed = speed,
+            initialPositionMs = 0L,
+            speed = safeInitialSpeed,
             preferAudio = preferAudio,
             preferText = preferText,
             textDisabled = textDisabled,
         )
 
+        var disposed = false
+        var started = false
+        var openJob: Job? = null
+
         fun open() {
-            if (player != null) return
-            val renderers = DefaultRenderersFactory(context.applicationContext)
-                .setEnableDecoderFallback(true)
-            if (Build.HARDWARE == "ranchu" && Build.SUPPORTED_ABIS.firstOrNull() == "x86_64") {
-                renderers.setMediaCodecSelector { mime, secure, tunneling ->
-                    val decoders = MediaCodecSelector.DEFAULT.getDecoderInfos(mime, secure, tunneling)
-                    decoders.filter { it.softwareOnly }.ifEmpty { decoders }
-                }
-            }
-            val sourceFactory = DefaultMediaSourceFactory(context.applicationContext)
-                .setLoadErrorHandlingPolicy(object : DefaultLoadErrorHandlingPolicy(1) {
-                    override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorInfo): Long =
-                        if (loadErrorInfo.errorCount > 1) C.TIME_UNSET
-                        else super.getRetryDelayMsFor(loadErrorInfo)
-                })
-            val engine = ExoPlayer.Builder(context.applicationContext, renderers)
-                .setMediaSourceFactory(sourceFactory)
-                .build()
-            player = engine
-            transport.attach(engine, speed, preferAudio, preferText, textDisabled)
+            if (disposed || started || player != null || openJob != null) return
+            started = true
             transport.updateState(PlayerPlaybackState.Buffering)
-            engine.setAudioAttributes(AudioAttributes.DEFAULT, true)
-            engine.setHandleAudioBecomingNoisy(true)
-            engine.setPlaybackSpeed(speed)
-            engine.trackSelectionParameters = engine.trackSelectionParameters.buildUpon()
-                .setPreferredAudioLanguage(preferAudio)
-                .setPreferredTextLanguage(preferText)
-                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, textDisabled)
-                .build()
-            engine.addAnalyticsListener(object : AnalyticsListener {
-                override fun onVideoDecoderInitialized(
-                    eventTime: AnalyticsListener.EventTime,
-                    decoderName: String,
-                    initializedTimestampMs: Long,
-                    initializationDurationMs: Long,
-                ) {
-                    if (player === engine) transport.updateDecoder(decoderName)
+            openJob = playbackScope.launch {
+                val resumePositionMs = try {
+                    withContext(Dispatchers.IO) { database.getPositionMs(episode.key) }
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (_: Exception) {
+                    0L
                 }
-            })
-            engine.addListener(object : Player.Listener {
-                override fun onEvents(active: Player, events: Player.Events) {
-                    if (player !== active) return
-                    if (events.containsAny(
-                            Player.EVENT_TIMELINE_CHANGED,
-                            Player.EVENT_AVAILABLE_COMMANDS_CHANGED,
-                            Player.EVENT_PLAYBACK_STATE_CHANGED,
-                        )
+                if (disposed || !started || player != null) return@launch
+                transport.positionMs.longValue = resumePositionMs
+                transport.bufferedPositionMs.longValue = resumePositionMs
+
+                val renderers = DefaultRenderersFactory(context.applicationContext)
+                    .setEnableDecoderFallback(true)
+                if (Build.HARDWARE == "ranchu" && Build.SUPPORTED_ABIS.firstOrNull() == "x86_64") {
+                    renderers.setMediaCodecSelector { mime, secure, tunneling ->
+                        val decoders = MediaCodecSelector.DEFAULT.getDecoderInfos(mime, secure, tunneling)
+                        decoders.filter { it.softwareOnly }.ifEmpty { decoders }
+                    }
+                }
+                val sourceFactory = DefaultMediaSourceFactory(context.applicationContext)
+                    .setLoadErrorHandlingPolicy(object : DefaultLoadErrorHandlingPolicy(1) {
+                        override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorInfo): Long {
+                            val exception = loadErrorInfo.exception
+                            if (exception is HttpDataSource.InvalidResponseCodeException &&
+                                PlaybackErrorPolicy.isPermanentHttpStatus(exception.responseCode)
+                            ) {
+                                return C.TIME_UNSET
+                            }
+                            return if (loadErrorInfo.errorCount > 1) C.TIME_UNSET
+                            else super.getRetryDelayMsFor(loadErrorInfo)
+                        }
+                    })
+                val engine = ExoPlayer.Builder(context.applicationContext, renderers)
+                    .setMediaSourceFactory(sourceFactory)
+                    .build()
+                if (disposed || !started) {
+                    engine.release()
+                    return@launch
+                }
+                player = engine
+                val activeSpeed = sanitizePlaybackSpeed(speed)
+                transport.attach(engine, activeSpeed, preferAudio, preferText, textDisabled)
+                transport.updateState(PlayerPlaybackState.Buffering)
+                val audioAttributes = AudioAttributes.Builder()
+                    .setUsage(C.USAGE_MEDIA)
+                    .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+                    .build()
+                engine.setAudioAttributes(audioAttributes, true)
+                engine.setHandleAudioBecomingNoisy(true)
+                engine.setPlaybackSpeed(activeSpeed)
+                engine.trackSelectionParameters = engine.trackSelectionParameters.buildUpon()
+                    .setPreferredAudioLanguage(preferAudio)
+                    .setPreferredTextLanguage(preferText)
+                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, textDisabled)
+                    .build()
+                engine.addAnalyticsListener(object : AnalyticsListener {
+                    override fun onVideoDecoderInitialized(
+                        eventTime: AnalyticsListener.EventTime,
+                        decoderName: String,
+                        initializedTimestampMs: Long,
+                        initializationDurationMs: Long,
                     ) {
-                        transport.updateTimeline(
-                            durationMs = active.duration.coerceAtLeast(0L),
-                            seekable = active.isCurrentMediaItemSeekable,
+                        if (player === engine) transport.updateDecoder(decoderName)
+                    }
+                })
+                engine.addListener(object : Player.Listener {
+                    override fun onEvents(active: Player, events: Player.Events) {
+                        if (player !== active) return
+                        if (events.containsAny(
+                                Player.EVENT_TIMELINE_CHANGED,
+                                Player.EVENT_AVAILABLE_COMMANDS_CHANGED,
+                                Player.EVENT_PLAYBACK_STATE_CHANGED,
+                            )
+                        ) {
+                            transport.updateTimeline(
+                                durationMs = active.duration.coerceAtLeast(0L),
+                                seekable = active.isCurrentMediaItemSeekable,
+                            )
+                        }
+                        if (events.containsAny(
+                                Player.EVENT_POSITION_DISCONTINUITY,
+                                Player.EVENT_IS_PLAYING_CHANGED,
+                                Player.EVENT_PLAYBACK_STATE_CHANGED,
+                            )
+                        ) {
+                            transport.positionMs.longValue = active.currentPosition.coerceAtLeast(0L)
+                            transport.bufferedPositionMs.longValue = active.bufferedPosition.coerceAtLeast(0L)
+                        }
+                    }
+
+                    override fun onCues(cueGroup: CueGroup) {
+                        if (player === engine && cueGroup.cues.isNotEmpty()) {
+                            transport.updateCaptionReceived()
+                        }
+                    }
+
+                    override fun onPlaybackStateChanged(playbackState: Int) {
+                        if (player !== engine) return
+                        transport.updateState(playbackState.toPlayerPlaybackState())
+                        if (playbackState == Player.STATE_ENDED) {
+                            database.markCompletedAsync(
+                                episode.key,
+                                durationMs = engine.duration.coerceAtLeast(0L),
+                                animeId = episode.animeId,
+                                title = episode.title,
+                            )
+                        }
+                    }
+
+                    override fun onIsPlayingChanged(isPlaying: Boolean) {
+                        if (player === engine) transport.updatePlaying(isPlaying)
+                    }
+
+                    override fun onRenderedFirstFrame() {
+                        if (player === engine) transport.updateFirstFrame()
+                    }
+
+                    override fun onTracksChanged(currentTracks: Tracks) {
+                        if (player === engine) transport.updateTracks(currentTracks)
+                    }
+
+                    override fun onPlayerError(failure: PlaybackException) {
+                        if (player !== engine) return
+                        val httpStatus = (failure.cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode
+                        Log.w("StillPlayback", "${failure.errorCodeName} status=${httpStatus ?: -1}")
+                        val fallback = MpvFallbackPolicy.shouldOfferFallback(
+                            currentEngine = PlayerEngineKind.Media3,
+                            alreadyAttempted = false,
+                            errorCode = failure.errorCode,
+                            uri = episode.uri,
+                        )
+                        transport.updateError(
+                            message = PlaybackErrorPolicy.classifyErrorMessage(
+                                errorCode = failure.errorCode,
+                                httpStatus = httpStatus,
+                                fallbackAvailable = fallback,
+                            ),
+                            fallbackAvailable = fallback,
                         )
                     }
-                    if (events.containsAny(
-                            Player.EVENT_POSITION_DISCONTINUITY,
-                            Player.EVENT_IS_PLAYING_CHANGED,
-                            Player.EVENT_PLAYBACK_STATE_CHANGED,
-                        )
-                    ) {
-                        transport.positionMs.longValue = active.currentPosition.coerceAtLeast(0L)
-                        transport.bufferedPositionMs.longValue = active.bufferedPosition.coerceAtLeast(0L)
-                    }
-                }
-
-                override fun onCues(cueGroup: CueGroup) {
-                    if (player === engine && cueGroup.cues.isNotEmpty()) {
-                        transport.updateCaptionReceived()
-                    }
-                }
-
-                override fun onPlaybackStateChanged(playbackState: Int) {
-                    if (player !== engine) return
-                    transport.updateState(playbackState.toPlayerPlaybackState())
-                    if (playbackState == Player.STATE_ENDED) {
-                        database.markCompletedAsync(
-                            episode.key,
-                            durationMs = engine.duration.coerceAtLeast(0L),
-                            animeId = episode.animeId,
-                            title = episode.title,
-                        )
-                    }
-                }
-
-                override fun onIsPlayingChanged(isPlaying: Boolean) {
-                    if (player === engine) transport.updatePlaying(isPlaying)
-                }
-
-                override fun onRenderedFirstFrame() {
-                    if (player === engine) transport.updateFirstFrame()
-                }
-
-                override fun onTracksChanged(currentTracks: Tracks) {
-                    if (player === engine) transport.updateTracks(currentTracks)
-                }
-
-                override fun onPlayerError(failure: PlaybackException) {
-                    if (player !== engine) return
-                    Log.w("StillPlayback", failure.errorCodeName)
-                    val fallback = MpvFallbackPolicy.shouldOfferFallback(
-                        currentEngine = PlayerEngineKind.Media3,
-                        alreadyAttempted = false,
-                        errorCode = failure.errorCode,
-                        uri = episode.uri,
+                })
+                val item = MediaItem.Builder().setMediaId(episode.key).setUri(episode.uri)
+                episode.subtitle?.let {
+                    item.setSubtitleConfigurations(
+                        listOf(
+                            MediaItem.SubtitleConfiguration.Builder(it)
+                                .setMimeType(MimeTypes.TEXT_VTT)
+                                .setLanguage("en")
+                                .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
+                                .build(),
+                        ),
                     )
-                    transport.updateError(
-                        message = when (failure.errorCode) {
-                            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
-                            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ->
-                                "Connection interrupted. Retry playback."
-                            PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
-                            PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED ->
-                                if (fallback) "Decoder error. Compatibility fallback available."
-                                else "This device could not decode the video."
-                            else -> "Playback failed. Retry playback."
-                        },
-                        fallbackAvailable = fallback,
-                    )
                 }
-            })
-            val item = MediaItem.Builder().setMediaId(episode.key).setUri(episode.uri)
-            episode.subtitle?.let {
-                item.setSubtitleConfigurations(
-                    listOf(
-                        MediaItem.SubtitleConfiguration.Builder(it)
-                            .setMimeType(MimeTypes.TEXT_VTT)
-                            .setLanguage("en")
-                            .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
-                            .build(),
-                    ),
-                )
+                engine.setMediaItem(item.build(), resumePositionMs)
+                engine.playWhenReady = playIntent
+                engine.prepare()
+                openJob = null
             }
-            engine.setMediaItem(item.build(), transport.positionMs.longValue)
-            engine.playWhenReady = playIntent
-            engine.prepare()
         }
 
-        fun release() {
+        fun release(isDisposing: Boolean = false) {
+            if (isDisposing) disposed = true
+            started = false
+            openJob?.cancel()
+            openJob = null
             val engine = player ?: return
             transport.positionMs.longValue = engine.currentPosition.coerceAtLeast(0L)
             if (engine.playbackState != Player.STATE_ENDED && engine.isCurrentMediaItemSeekable) {
@@ -589,7 +680,7 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
             }
             playIntent = engine.playWhenReady
             player = null
-            transport.attach(null, speed, preferAudio, preferText, textDisabled)
+            transport.attach(null, sanitizePlaybackSpeed(speed), preferAudio, preferText, textDisabled)
             surface.view?.let { if (it.player === engine) it.player = null }
             engine.release()
         }
@@ -604,7 +695,7 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
         lifecycle.addObserver(observer)
         onDispose {
             lifecycle.removeObserver(observer)
-            release()
+            release(isDisposing = true)
         }
     }
 

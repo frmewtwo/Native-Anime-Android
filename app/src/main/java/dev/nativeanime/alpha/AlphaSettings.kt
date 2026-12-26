@@ -108,7 +108,6 @@ internal fun AlphaSettings(
     onBlur: (Boolean) -> Unit,
     motion: Boolean,
     onMotion: (Boolean) -> Unit,
-    onPlaybackTest: (() -> Unit)?,
     onToken: suspend (String) -> String?,
 ) {
     var query by rememberSaveable { mutableStateOf("") }
@@ -144,7 +143,7 @@ internal fun AlphaSettings(
         contentAlignment = Alignment.TopCenter,
     ) {
     Column(
-        Modifier.widthIn(max = 680.dp).fillMaxWidth().padding(start = 20.dp, end = 20.dp, top = 14.dp, bottom = 16.dp + LocalCatalogBottomPadding.current),
+        Modifier.widthIn(max = 680.dp).fillMaxWidth().padding(start = 20.dp, end = 20.dp, top = 14.dp, bottom = LocalCatalogBottomPadding.current),
         verticalArrangement = Arrangement.spacedBy(18.dp),
     ) {
         SettingsText("Settings", size = 34, weight = FontWeight.SemiBold)
@@ -197,12 +196,6 @@ internal fun AlphaSettings(
                         }
                     }
                 }
-            }
-        }
-        if (onPlaybackTest != null && query.isBlank()) {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                SettingsText("QA & diagnostics", size = 13, weight = FontWeight.SemiBold, color = alphaAccent)
-                SettingsButton("Play synthetic test episodes", onPlaybackTest)
             }
         }
     }

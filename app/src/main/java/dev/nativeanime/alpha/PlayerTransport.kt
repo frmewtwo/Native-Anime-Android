@@ -5,6 +5,8 @@ import androidx.compose.runtime.MutableLongState
 import java.util.Locale
 
 internal val PLAYBACK_SPEEDS = listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f)
+internal const val MIN_PLAYBACK_SPEED = 0.25f
+internal const val MAX_PLAYBACK_SPEED = 4.0f
 
 internal enum class PlayerFitMode(val label: String) {
     Fit("Fit"),
@@ -78,6 +80,38 @@ internal interface PlayerTransport {
     fun retry()
 }
 
+internal fun sanitizePlaybackSpeed(speed: Float): Float {
+    if (!speed.isFinite() || speed <= 0f) return 1f
+    return speed.coerceIn(MIN_PLAYBACK_SPEED, MAX_PLAYBACK_SPEED)
+}
+
+internal fun clampSeekPosition(positionMs: Long, durationMs: Long): Long =
+    if (durationMs > 0L) {
+        positionMs.coerceIn(0L, durationMs)
+    } else {
+        positionMs.coerceAtLeast(0L)
+    }
+
+internal fun computeResumePosition(positionMs: Long, durationMs: Long, completed: Boolean): Long =
+    if (completed) 0L else clampSeekPosition(positionMs, durationMs)
+
+internal fun isValidStreamUri(uriString: String?): Boolean {
+    val trimmed = uriString?.trim().orEmpty()
+    if (trimmed.isEmpty()) return false
+    val schemeEnd = trimmed.indexOf("://")
+    if (schemeEnd <= 0) return false
+    val scheme = trimmed.substring(0, schemeEnd).lowercase(Locale.US)
+    val remainder = trimmed.substring(schemeEnd + 3)
+    return when (scheme) {
+        "https" -> {
+            val authority = remainder.substringBefore('/').substringBefore('?').substringBefore('#')
+            authority.isNotBlank() && !authority.contains('@')
+        }
+        "asset", "file", "content" -> remainder.isNotBlank()
+        else -> false
+    }
+}
+
 internal fun formatPlayerTime(positionMs: Long): String {
     val totalSeconds = positionMs.coerceAtLeast(0L) / 1000L
     val hours = totalSeconds / 3600L
@@ -91,14 +125,18 @@ internal fun formatPlayerTime(positionMs: Long): String {
 }
 
 internal fun formatPlaybackSpeed(speed: Float): String {
+    val safe = sanitizePlaybackSpeed(speed)
     val label = when {
-        speed == 0.5f -> "0.5"
-        speed == 0.75f -> "0.75"
-        speed == 1f -> "1"
-        speed == 1.25f -> "1.25"
-        speed == 1.5f -> "1.5"
-        speed == 2f -> "2"
-        else -> speed.toString().trimEnd('0').trimEnd('.')
+        safe == 0.5f -> "0.5"
+        safe == 0.75f -> "0.75"
+        safe == 1f -> "1"
+        safe == 1.25f -> "1.25"
+        safe == 1.5f -> "1.5"
+        safe == 2f -> "2"
+        else -> {
+            val raw = safe.toString()
+            if ('.' in raw) raw.trimEnd('0').trimEnd('.') else raw
+        }
     }
     return "$label×"
 }

@@ -1,7 +1,6 @@
 package dev.nativeanime.alpha
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -103,12 +102,9 @@ internal fun EpisodeBrowserRow(
         0f
     }
     val containerColor = when {
-        item.isCurrent -> Color(0xFF233938)
+        item.isCurrent -> Color(0xFF213635)
+        item.completed -> StillColors.surfaceHigh.copy(alpha = 0.72f)
         else -> StillColors.surface
-    }
-    val borderColor = when {
-        item.isCurrent -> StillColors.accent.copy(alpha = 0.45f)
-        else -> StillColors.border
     }
     val subtitleText = when {
         item.isCurrent -> "Now playing"
@@ -128,7 +124,6 @@ internal fun EpisodeBrowserRow(
             .stillSpringPress(interaction, pressedScale = 0.985f)
             .clip(RoundedCornerShape(14.dp))
             .background(containerColor)
-            .then(if (item.isCurrent) Modifier.border(1.dp, borderColor, RoundedCornerShape(14.dp)) else Modifier)
             .clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -175,7 +170,7 @@ internal fun EpisodeBrowserRow(
                         .width(42.dp)
                         .height(42.dp)
                         .clip(RoundedCornerShape(11.dp))
-                        .background(if (item.isCurrent) StillColors.accent else StillColors.surfaceHighest),
+                        .background(if (item.isCurrent) StillColors.accent else StillColors.surfaceHigh),
                     contentAlignment = Alignment.Center,
                 ) {
                     BasicText(
@@ -202,15 +197,27 @@ internal fun EpisodeBrowserRow(
                     overflow = TextOverflow.Ellipsis,
                 )
                 if (subtitleText != null) {
-                    BasicText(
-                        text = subtitleText,
-                        style = TextStyle(
-                            color = if (item.isCurrent) StillColors.accent else StillColors.muted,
-                            fontSize = 12.sp,
-                        ),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        if (item.completed && !item.isCurrent) {
+                            StillIcon(
+                                icon = AlphaIcon.Check,
+                                tint = StillColors.accent,
+                                modifier = Modifier.size(13.dp),
+                            )
+                        }
+                        BasicText(
+                            text = subtitleText,
+                            style = TextStyle(
+                                color = if (item.isCurrent) StillColors.accent else StillColors.muted,
+                                fontSize = 12.sp,
+                            ),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
                 if (item.thumbnailUrl.isNullOrBlank() && progressFraction > 0f && !item.completed) {
                     Box(
