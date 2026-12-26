@@ -73,7 +73,7 @@ private val foreground = Color(0xFFEDF1F1)
 private val secondary = Color(0xFFAEB8BB)
 
 @Composable
-internal fun CatalogApp() {
+internal fun CatalogApp(onPlaybackTest: (() -> Unit)? = null) {
     val context = LocalContext.current
     val credential = remember(context.applicationContext) { ArtworkCredential(context.applicationContext) }
     val scope = rememberCoroutineScope()
@@ -146,6 +146,7 @@ internal fun CatalogApp() {
                 configured = token.isNotEmpty(),
                 error = credentialError,
                 saving = savingCredential,
+                onPlaybackTest = onPlaybackTest,
             ) { value ->
                 if (!savingCredential) {
                     savingCredential = true
@@ -442,6 +443,7 @@ private fun ArtworkSettings(
     configured: Boolean,
     error: Boolean,
     saving: Boolean,
+    onPlaybackTest: (() -> Unit)?,
     save: (String) -> Unit,
 ) {
     var value by remember { mutableStateOf("") }
@@ -462,6 +464,7 @@ private fun ArtworkSettings(
         if (error) Label("Could not save the artwork token")
         Label("This product uses the TMDB API but is not endorsed or certified by TMDB.", muted = true)
         Label("Anime metadata provided by AniList.", muted = true)
+        onPlaybackTest?.let { Action("Play synthetic test episodes", it) }
     }
 }
 

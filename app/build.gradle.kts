@@ -43,6 +43,8 @@ android {
             matchingFallbacks += "release"
         }
     }
+    sourceSets.maybeCreate("smoke").assets.directories +=
+        layout.buildDirectory.dir("generated/playbackAssets").get().asFile.path
     sourceSets.named("main") {
         jniLibs.directories += layout.buildDirectory.dir("generated/native/jniLibs").get().asFile.path
         kotlin.directories += layout.buildDirectory.dir("generated/native/kotlin").get().asFile.path
@@ -52,7 +54,12 @@ android {
 dependencies {
     implementation(platform(libs.compose.bom))
     implementation(libs.compose.foundation)
+    implementation(libs.compose.material)
+    implementation(libs.media3.player)
+    implementation(libs.media3.hls)
+    implementation(libs.media3.ui)
     implementation(libs.activity.compose)
+    implementation(libs.lifecycle.compose)
     implementation(libs.coroutines.android)
     implementation(libs.coil.compose)
     implementation(libs.coil.network)

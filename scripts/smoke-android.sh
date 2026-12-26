@@ -31,3 +31,34 @@ adb shell am force-stop "$package"
 adb shell am start -W -n "$package/dev.nativeanime.alpha.MainActivity"
 wait_for_text 'text="Trending"'
 printf '%s\n' 'PASS: the Android Home screen loaded the live AniList catalog.'
+
+adb shell am force-stop "$package"
+adb shell am start -W -n "$package/dev.nativeanime.alpha.MainActivity" --ez playbackSmoke true
+wait_for_text 'text="Video ready"'
+wait_for_text 'text="Caption received"'
+tap_text() {
+    coords=$(adb shell cat "$window" | python3 -c '
+import re, sys, xml.etree.ElementTree as ET
+for node in ET.parse(sys.stdin).iter("node"):
+    if node.get("text") == sys.argv[1]:
+        a, b, c, d = map(int, re.findall(r"\d+", node.get("bounds")))
+        print((a + c)//2, (b + d)//2)
+        break
+else:
+    sys.exit(1)
+' "$1")
+    set -- $coords
+    adb shell input tap "$1" "$2"
+}
+wait_for_text 'text="Audio"'
+tap_text Audio
+wait_for_text 'text="Close tracks"'
+tap_text 'Close tracks'
+wait_for_text 'text="Ahead 10s"'
+tap_text 'Ahead 10s'
+wait_for_text 'text="Next"'
+adb shell cat "$window" | grep -Eq 'text="(1[0-9]|2[0-4])s / 24s"'
+tap_text Next
+wait_for_text 'text="Synthetic episode 2"'
+wait_for_text 'text="Caption received"'
+printf '%s\n' 'PASS: Media3 rendered frames and WebVTT cues, exposed audio controls, sought and switched synthetic episodes.'

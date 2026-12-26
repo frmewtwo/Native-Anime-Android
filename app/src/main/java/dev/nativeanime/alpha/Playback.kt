@@ -1,0 +1,352 @@
+package dev.nativeanime.alpha
+
+import android.app.Activity
+import android.content.Context
+import android.net.Uri
+import android.view.WindowManager
+import androidx.activity.compose.BackHandler
+import androidx.annotation.OptIn
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.text.BasicText
+import androidx.compose.material3.Slider
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.common.text.CueGroup
+import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.ui.PlayerView
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+
+internal data class PlayableEpisode(
+    val key: String,
+    val title: String,
+    val uri: Uri,
+    val subtitle: Uri? = null,
+)
+
+internal val TEST_EPISODES = (1..2).map { index ->
+    PlayableEpisode(
+        key = "fixture-$index",
+        title = "Synthetic episode $index",
+        uri = Uri.parse("asset:///playback/episode-$index.mp4"),
+        subtitle = Uri.parse("asset:///playback/episode-$index.vtt"),
+    )
+}
+
+@OptIn(UnstableApi::class)
+@Composable
+internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) {
+    val context = LocalContext.current
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val progress = remember(context.applicationContext) {
+        context.applicationContext.getSharedPreferences("playback_progress", Context.MODE_PRIVATE)
+    }
+    var index by rememberSaveable { mutableIntStateOf(0) }
+    val episode = episodes[index]
+    var player by remember { mutableStateOf<ExoPlayer?>(null) }
+    var playing by remember { mutableStateOf(false) }
+    var state by remember { mutableIntStateOf(Player.STATE_IDLE) }
+    var firstFrame by remember { mutableStateOf(false) }
+    var captionReceived by remember { mutableStateOf(false) }
+    var decoder by remember { mutableStateOf<String?>(null) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var tracks by remember { mutableStateOf(Tracks.EMPTY) }
+    var position by remember { mutableLongStateOf(0L) }
+    var duration by remember { mutableLongStateOf(0L) }
+    var seekable by remember { mutableStateOf(false) }
+    var scrubbing by remember { mutableStateOf<Float?>(null) }
+    var panel by remember { mutableIntStateOf(C.TRACK_TYPE_UNKNOWN) }
+    var playIntent by rememberSaveable { mutableStateOf(true) }
+
+    BackHandler {
+        if (panel != C.TRACK_TYPE_UNKNOWN) panel = C.TRACK_TYPE_UNKNOWN else close()
+    }
+
+    DisposableEffect(lifecycle, episode) {
+        position = progress.getLong(episode.key, 0)
+        duration = 0
+        playing = false
+        error = null
+        firstFrame = false
+        captionReceived = false
+        decoder = null
+        tracks = Tracks.EMPTY
+        seekable = false
+        scrubbing = null
+
+        fun open() {
+            if (player != null) return
+            val engine = ExoPlayer.Builder(context.applicationContext).build()
+            player = engine
+            state = Player.STATE_BUFFERING
+            engine.setAudioAttributes(AudioAttributes.DEFAULT, true)
+            engine.setHandleAudioBecomingNoisy(true)
+            engine.addAnalyticsListener(object : AnalyticsListener {
+                override fun onVideoDecoderInitialized(
+                    eventTime: AnalyticsListener.EventTime,
+                    decoderName: String,
+                    initializedTimestampMs: Long,
+                    initializationDurationMs: Long,
+                ) {
+                    if (player === engine) decoder = decoderName
+                }
+            })
+            engine.addListener(object : Player.Listener {
+                override fun onCues(cueGroup: CueGroup) {
+                    if (player === engine && cueGroup.cues.isNotEmpty()) captionReceived = true
+                }
+
+                override fun onPlaybackStateChanged(playbackState: Int) {
+                    if (player !== engine) return
+                    state = playbackState
+                    if (playbackState == Player.STATE_ENDED) {
+                        progress.edit().remove(episode.key).apply()
+                    }
+                }
+
+                override fun onIsPlayingChanged(isPlaying: Boolean) {
+                    if (player === engine) playing = isPlaying
+                }
+
+                override fun onRenderedFirstFrame() {
+                    if (player === engine) firstFrame = true
+                }
+
+                override fun onTracksChanged(currentTracks: Tracks) {
+                    if (player === engine) tracks = currentTracks
+                }
+
+                override fun onPlayerError(failure: PlaybackException) {
+                    if (player !== engine) return
+                    error = when (failure.errorCode) {
+                        PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+                        PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ->
+                            "Connection interrupted. Retry playback."
+                        PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+                        PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED ->
+                            "This device could not decode the video."
+                        else -> "Playback failed. Retry playback."
+                    }
+                }
+            })
+            val item = MediaItem.Builder().setMediaId(episode.key).setUri(episode.uri)
+            episode.subtitle?.let {
+                item.setSubtitleConfigurations(
+                    listOf(
+                        MediaItem.SubtitleConfiguration.Builder(it)
+                            .setMimeType(MimeTypes.TEXT_VTT)
+                            .setLanguage("en")
+                            .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
+                            .build(),
+                    ),
+                )
+            }
+            engine.setMediaItem(item.build(), position)
+            engine.playWhenReady = playIntent
+            engine.prepare()
+        }
+
+        fun release() {
+            val engine = player ?: return
+            position = engine.currentPosition.coerceAtLeast(0)
+            if (engine.playbackState != Player.STATE_ENDED && engine.isCurrentMediaItemSeekable) {
+                progress.edit().putLong(episode.key, position).apply()
+            }
+            playIntent = engine.playWhenReady
+            player = null
+            engine.release()
+        }
+
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> open()
+                Lifecycle.Event.ON_STOP -> release()
+                else -> Unit
+            }
+        }
+        lifecycle.addObserver(observer)
+        onDispose {
+            lifecycle.removeObserver(observer)
+            release()
+        }
+    }
+
+    DisposableEffect(context, playing) {
+        val window = (context as? Activity)?.window
+        if (playing) window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        onDispose { window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+    }
+
+    LaunchedEffect(player, playing, state) {
+        val engine = player ?: return@LaunchedEffect
+        var ticks = 0
+        do {
+            position = engine.currentPosition.coerceAtLeast(0)
+            duration = engine.duration.coerceAtLeast(0)
+            seekable = engine.isCurrentMediaItemSeekable
+            if (!playing) break
+            if (++ticks % 60 == 0 && seekable) {
+                progress.edit().putLong(episode.key, position).apply()
+            }
+            delay(250)
+        } while (isActive)
+    }
+
+    Box(Modifier.fillMaxSize().background(Color.Black)) {
+        AndroidView(
+            factory = { viewContext ->
+                PlayerView(viewContext).apply {
+                    useController = false
+                    this.player = player
+                }
+            },
+            modifier = Modifier.fillMaxSize(),
+            update = { it.player = player },
+            onRelease = { it.player = null },
+        )
+        Column(Modifier.fillMaxSize().safeDrawingPadding().padding(12.dp)) {
+            Row(Modifier.fillMaxWidth().background(Color(0xCC151719)), verticalAlignment = Alignment.CenterVertically) {
+                PlaybackButton("Back", close)
+                PlaybackLabel(episode.title, Modifier.weight(1f))
+                PlaybackLabel("Test media")
+            }
+            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                if (!firstFrame || error != null) {
+                    val message = error ?: if (state == Player.STATE_ENDED) "Episode ended" else "Loading video…"
+                    Column(
+                        Modifier.background(Color(0xCC151719)).padding(12.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        PlaybackLabel(message)
+                        if (error != null) PlaybackButton("Retry") {
+                            error = null
+                            firstFrame = false
+                            player?.prepare()
+                        }
+                    }
+                }
+            }
+            Column(Modifier.fillMaxWidth().background(Color(0xDA151719)).padding(horizontal = 10.dp)) {
+                if (firstFrame) PlaybackLabel("Video ready")
+                if (captionReceived) PlaybackLabel("Caption received")
+                decoder?.let { PlaybackLabel(it) }
+                val range = maxOf(1L, duration).toFloat()
+                Slider(
+                    value = (scrubbing ?: position.toFloat()).coerceIn(0f, range),
+                    onValueChange = { scrubbing = it },
+                    onValueChangeFinished = {
+                        scrubbing?.let {
+                            player?.seekTo(it.toLong())
+                            position = it.toLong()
+                        }
+                        scrubbing = null
+                    },
+                    valueRange = 0f..range,
+                    enabled = seekable && duration > 0,
+                )
+                PlaybackLabel("${position / 1000}s / ${duration / 1000}s")
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
+                    if (index > 0) PlaybackButton("Previous") { index-- }
+                    PlaybackButton("Back 10s") {
+                        player?.seekTo((position - 10000).coerceAtLeast(0))
+                    }
+                    PlaybackButton(if (playing) "Pause" else "Play") {
+                        player?.let {
+                            if (it.isPlaying) it.pause() else {
+                                if (it.playbackState == Player.STATE_ENDED) it.seekTo(0L)
+                                it.play()
+                            }
+                        }
+                    }
+                    PlaybackButton("Ahead 10s") {
+                        player?.seekTo((position + 10000).coerceAtMost(duration))
+                    }
+                    if (index < episodes.lastIndex) PlaybackButton("Next") { index++ }
+                }
+                Row {
+                    PlaybackButton("Audio") { panel = C.TRACK_TYPE_AUDIO }
+                    PlaybackButton("Subtitles") { panel = C.TRACK_TYPE_TEXT }
+                    if (panel != C.TRACK_TYPE_UNKNOWN) PlaybackButton("Close tracks") { panel = C.TRACK_TYPE_UNKNOWN }
+                }
+                if (panel != C.TRACK_TYPE_UNKNOWN) {
+                    val trackType = panel
+                    if (trackType == C.TRACK_TYPE_TEXT) PlaybackButton("Off") {
+                        player?.let { engine ->
+                            engine.trackSelectionParameters = engine.trackSelectionParameters.buildUpon()
+                                .setTrackTypeDisabled(trackType, true).build()
+                        }
+                        panel = C.TRACK_TYPE_UNKNOWN
+                    }
+                    tracks.groups.filter { it.type == trackType }.forEach { group ->
+                        repeat(group.length) { trackIndex ->
+                            if (group.isTrackSupported(trackIndex)) {
+                                val format = group.getTrackFormat(trackIndex)
+                                PlaybackButton(format.label ?: format.language ?: "Track ${trackIndex + 1}") {
+                                    player?.let { engine ->
+                                        engine.trackSelectionParameters = engine.trackSelectionParameters.buildUpon()
+                                            .setTrackTypeDisabled(trackType, false)
+                                            .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, trackIndex))
+                                            .build()
+                                    }
+                                    panel = C.TRACK_TYPE_UNKNOWN
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PlaybackButton(text: String, action: () -> Unit) {
+    PlaybackLabel(
+        text,
+        Modifier.clickable(role = Role.Button, onClick = action).padding(10.dp),
+    )
+}
+
+@Composable
+private fun PlaybackLabel(text: String, modifier: Modifier = Modifier) {
+    BasicText(text, modifier, style = TextStyle(color = Color(0xFFEDF1F1), fontSize = 14.sp))
+}
