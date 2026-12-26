@@ -51,3 +51,7 @@ The ARM64 job produced a 2 MiB minified APK at `11a9d7a`, signed with the CI smo
 ## Phase 1 — Metadata and Images
 
 Started with the Rust AniList discovery request and response model. The same GraphQL document used in the code returned 20 trending summaries and 20 seasonal summaries from AniList, with no GraphQL errors. The model preserves unknown counts, years and ratings and distinguishes GraphQL errors from empty shelves. Android catalog integration, search/details, and TMDB artwork are pending. Phase 0's APK remains the verified installable foundation.
+
+The Android catalog now loads AniList discovery, paginated search, details, related seasons and numbered episodes through UniFFI. Optional TMDB artwork uses an on-device Keystore-protected token, official image sizes and conservative identity matching. Reviewed backdrops, logos and nontrivial season locators require verified entries in `native/src/reviewed_artwork.json`. Artwork failures leave catalog navigation available. TMDB live verification still needs an authorized token and reviewed hero assets. Validated automatic matches are cached in-process.
+
+The ARM64 phase build passed five Rust tests, Clippy, Android Lint, signing and 16 KiB ELF/ZIP alignment. The local APK matched its checksum. [ARM64 verification](https://github.com/frmewtwo/Native-Anime-Android/actions/runs/51908410679)

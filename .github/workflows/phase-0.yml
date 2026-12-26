@@ -121,6 +121,9 @@ jobs:
         run: ./gradlew --no-daemon -PnativeAbi=x86_64 :app:assembleSmoke
       - name: Make room for the emulator data partition
         run: |
+          # The installed test APK is the only build output the emulator needs.
+          rm -rf native/target
+          sudo rm -rf /usr/share/dotnet /opt/ghc
           sudo find "$ANDROID_HOME/ndk" -mindepth 1 -maxdepth 1 -type d ! -name '28.2.13676358' -exec rm -rf -- {} +
           df -h "$ANDROID_HOME" "$HOME"
       - name: Enable KVM access
@@ -135,5 +138,6 @@ jobs:
           target: google_apis_ps16k
           disable-animations: true
           disk-size: 2048M
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -partition-size 2048
           emulator-boot-timeout: 240
           script: scripts/smoke-android.sh app/build/outputs/apk/smoke/app-smoke.apk
