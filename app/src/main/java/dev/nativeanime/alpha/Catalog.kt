@@ -155,8 +155,17 @@ internal fun CatalogApp(onPlaybackTest: (() -> Unit)? = null) {
     BackHandler(animeId != null || tabHistory.size > 1, onBack = back)
     val keyboardVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
 
-    Column(Modifier.fillMaxSize().background(background).safeDrawingPadding().imePadding()) {
-        Box(Modifier.weight(1f).fillMaxWidth()) {
+    CatalogFrameRate {
+        CatalogBody(
+            keyboardVisible = keyboardVisible,
+            animeId = animeId,
+            tab = tab,
+            select = { selected ->
+                if (selected != tab) {
+                    tabHistory = ArrayList(tabHistory.filterNot { it == selected.name } + selected.name)
+                }
+            },
+        ) {
             val detailsId = animeId
             if (detailsId != null) {
                 if (catalogReady) DetailsScreen(
@@ -204,14 +213,23 @@ internal fun CatalogApp(onPlaybackTest: (() -> Unit)? = null) {
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun CatalogBody(
+    keyboardVisible: Boolean,
+    animeId: Long?,
+    tab: CatalogTab,
+    select: (CatalogTab) -> Unit,
+    content: @Composable () -> Unit,
+) {
+    Column(Modifier.fillMaxSize().background(background).safeDrawingPadding().imePadding()) {
+        Box(Modifier.weight(1f).fillMaxWidth()) { content() }
         if (animeId == null && !keyboardVisible) {
             AlphaNavigation(
                 selected = tab,
-                select = { selected ->
-                    if (selected != tab) {
-                        tabHistory = ArrayList(tabHistory.filterNot { it == selected.name } + selected.name)
-                    }
-                },
+                select = select,
                 modifier = Modifier.align(Alignment.CenterHorizontally).padding(horizontal = 16.dp, vertical = 8.dp),
             )
         }
@@ -311,6 +329,7 @@ private fun HomeScreen(
     open: (UInt) -> Unit,
 ) {
     val state = rememberLazyListState()
+    HintDuringScroll(state)
     LazyColumn(state = state, verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item("hero", contentType = "hero") {
             val featured = home?.trending?.media?.firstOrNull() ?: home?.seasonal?.media?.firstOrNull()
@@ -339,6 +358,7 @@ private fun Shelf(
 ) {
     val unique = remember(entries) { entries.distinctBy { it.id } }
     val list = rememberLazyListState()
+    HintDuringScroll(list)
     val context = LocalContext.current
     val density = LocalDensity.current
     val width = with(density) { 116.dp.roundToPx() }
@@ -412,10 +432,12 @@ private fun SearchScreen(
         search.loading = false
     }
 
+    val list = rememberLazyListState()
+    HintDuringScroll(list)
     Column {
         Label("Search", Modifier.padding(horizontal = 20.dp, vertical = 16.dp), size = 32, weight = FontWeight.SemiBold)
         SearchField(query, onQuery)
-        LazyColumn(state = rememberLazyListState()) {
+        LazyColumn(state = list) {
             items(search.rows, key = { it.id.toLong() }, contentType = { "result" }) { entry ->
                 Row(
                     Modifier.fillMaxWidth().clickable(role = Role.Button) { open(entry.id) }
@@ -507,6 +529,7 @@ private fun DetailsScreen(
         anime.description?.let { Html.fromHtml(it, Html.FROM_HTML_MODE_LEGACY).toString().trim() }
     }
     val list = rememberLazyListState()
+    HintDuringScroll(list)
     val scope = rememberCoroutineScope()
     val episodeCount = anime.episodes?.toInt()?.coerceAtLeast(0) ?: 0
     var descending by rememberSaveable(id.toLong()) { mutableStateOf(false) }
