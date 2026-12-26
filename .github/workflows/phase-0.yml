@@ -79,6 +79,10 @@ jobs:
       - name: Assemble and verify minified ARM64 APK
         if: github.event_name != 'workflow_dispatch' || inputs.host_checks_only == false
         run: |
+          if ! command -v ffmpeg >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
           scripts/make-playback-fixtures.sh
           ./gradlew --no-daemon :app:assembleSmoke :app:lintSmoke
           scripts/verify-apk.sh app/build/outputs/apk/smoke/app-smoke.apk
@@ -120,6 +124,10 @@ jobs:
           scripts/build-native.sh x86_64
       - name: Assemble minified emulator APK
         run: |
+          if ! command -v ffmpeg >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
           scripts/make-playback-fixtures.sh
           ./gradlew --no-daemon -PnativeAbi=x86_64 :app:assembleSmoke
       - name: Make room for the emulator data partition
