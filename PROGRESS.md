@@ -307,3 +307,7 @@ MPV caption evidence now comes from subtitle text emitted during playback. Engin
 The owner confirmed that an operator-approved native Android contract and authorized test episode are currently unavailable. The owner adapter and Zangetsu remain architectural references. Zangetsu's source repository separates episodes from source resolution and can refresh full playback requests. Neither reference establishes authorized Android playback through the published AniKoto API. Unlabeled native media is eligible only for automatic audio selection.
 
 Local validation passed 25 Rust tests, Rust formatting and Clippy, and 26 Android JVM tests. The Android tests ran on the corrected Kotlin source with the pinned SDK and JDK. CI caches the verified native prefix as soon as compilation succeeds, so later Android failures can reuse it.
+
+Smoke lint completed with zero errors, 34 warnings and two hints. The UniFFI bindings used by the Kotlin run match the bindings generated from the APK source. [Final verification run](https://github.com/frmewtwo/Native-Anime-Android/actions/runs/52075610777) uses source commit `e9c86863b404633048f49a5d260f8c3a52e668df`.
+
+Review the [native license inventory](native/mpv/LICENSES_NATIVE.md) before distribution. FFmpeg is built with `--enable-version3`, which selects LGPL-3.0-or-later for the configured build.

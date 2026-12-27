@@ -6,6 +6,6 @@ AniList identifies anime and provides default artwork. Rust `native/src/anikoto.
 
 Title artwork should reuse optional TMDB mapping and cache infrastructure while retaining immediate accessible text and AniList posters. Preserve preferences and history. Existing Kotlin regression tests are in `app/src/test`.
 
-The owner reports a baseline of 23 passing Rust tests. CI status for this base is pending inspection. Acceptance requires current tests, lint, signed ARM64 smoke APK, 16 KiB checks and engine runtime verification. Keep synthetic engine evidence separate from live provider evidence.
+The owner reports a baseline of 23 passing Rust tests. The latest local run passed 25 Rust and 26 Kotlin tests with zero smoke lint errors. Acceptance requires current tests, lint, signed ARM64 smoke APK, 16 KiB checks and engine runtime verification. Keep synthetic engine evidence separate from live provider evidence.
 
 Base CI run [52070311771](https://github.com/frmewtwo/Native-Anime-Android/actions/runs/52070311771) passed ARM64 assembly and artifact verification. Its emulator step failed. See the latest branch entries in [PROGRESS.md](../PROGRESS.md) for subsequent evidence.

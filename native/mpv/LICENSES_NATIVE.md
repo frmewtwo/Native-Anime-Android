@@ -1,6 +1,6 @@
 # Native Media Engine Licenses (`libmpv_still` & Dependencies)
 
-This directory builds an **LGPL-2.1+** compatible native `libmpv` playback engine for `Native-Anime-Android` (`still.`).
+This directory builds the native `libmpv` playback engine for `Native-Anime-Android` (`still.`). The bundled FFmpeg build uses LGPL-3.0-or-later.
 GPL-only components (such as FFmpeg `--enable-gpl`, `x264`, `x265`, etc.) are explicitly **omitted**.
 
 ## Components & Licenses
@@ -9,7 +9,7 @@ GPL-only components (such as FFmpeg `--enable-gpl`, `x264`, `x265`, etc.) are ex
 | --- | --- | --- | --- |
 | `still_mpv_jni.cpp` | Local | MIT / Project License | Independent JNI bridge for `Native-Anime-Android` |
 | `mpv` (`libmpv.so`) | `v0.42.0` | LGPL-2.1-or-later | Built with `-Dlibmpv=true -Dcplayer=false -Dgpl=false` |
-| `FFmpeg` (`libavcodec`, `libavdevice`, `libavformat`, `libavutil`, `libswresample`, `libswscale`, `libavfilter`) | `7.1.x` | LGPL-2.1-or-later | Built **without** `--enable-gpl` and **without** `--enable-nonfree`; MediaCodec & mbedTLS enabled |
+| `FFmpeg` (`libavcodec`, `libavdevice`, `libavformat`, `libavutil`, `libswresample`, `libswscale`, `libavfilter`) | `n7.1.6` | LGPL-3.0-or-later | Configured with `--enable-version3 --disable-gpl --disable-nonfree`; MediaCodec and mbedTLS enabled |
 | `libplacebo` | `v7.387.0` | LGPL-2.1-or-later | GPU video output renderer used by `vo=gpu` |
 | `libass` | `0.17.4` | ISC | ASS/SSA/SRT subtitle rendering |
 | `harfbuzz` | `10.4.0` | Old MIT | Text shaping for `libass` |
@@ -26,6 +26,8 @@ GPL-only components (such as FFmpeg `--enable-gpl`, `x264`, `x265`, etc.) are ex
 
 ## Compliance Notes
 
-- FFmpeg is configured with `--disable-gpl` (no `--enable-gpl`) and `mpv` is configured with `-Dgpl=false`.
+- FFmpeg is configured with `--enable-version3 --disable-gpl --disable-nonfree` and mpv with `-Dgpl=false`. [FFmpeg licensing](https://ffmpeg.org/legal.html)
 - All shared libraries are dynamically linked and packaged under `jniLibs/<abi>/` with 16 KiB ELF page alignment (`-Wl,-z,max-page-size=16384`).
 - Source archives are fetched reproducibly by `scripts/build-mpv.sh` from official upstream release tarballs/tags.
+
+Before distribution, verify the final APK’s license notices, corresponding source for the exact native builds, and any relinking or replacement obligations. The dependency manifest and 16 KiB checks cover different parts of that review.
