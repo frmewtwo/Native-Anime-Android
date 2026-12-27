@@ -1,6 +1,7 @@
 package dev.nativeanime.alpha
 
 import android.app.Activity
+import android.content.pm.ActivityInfo
 import android.net.Uri
 import android.os.Bundle
 import androidx.annotation.OptIn
@@ -33,6 +34,15 @@ internal class PlaybackSessionModel(private val state: SavedStateHandle) : ViewM
         state.remove<Bundle>("options")
         state["request"] = request.saveRequest()
         create(activity, request)
+        val isPhone = activity.resources.configuration.smallestScreenWidthDp < 600
+        if (isPhone && !activity.isInMultiWindowMode) {
+            val target = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            activity.requestedOrientation = target
+            session?.let { active ->
+                active.orientationOverride = target
+                active.persist()
+            }
+        }
     }
 
     private fun create(activity: Activity, request: PlaybackSessionRequest) {

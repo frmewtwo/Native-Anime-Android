@@ -762,12 +762,21 @@ internal class MpvPlayerTransport(
                     fileLoaded = true
                     if (!externalSubtitleAdded && handle != 0L) {
                         externalSubtitleAdded = true
-                        currentSubtitles.forEach { track ->
-                            val selected = !textDisabled && (preferText?.let { it == track.language } ?: track.isDefault)
-                            MpvNative.nativeCommand(handle, arrayOf(
+                        val preferredIdx = SubtitlePolicy.selectPreferredIndex(
+                            tracks = currentSubtitles,
+                            preferredLanguage = preferText,
+                            textDisabled = textDisabled,
+                        )
+                        currentSubtitles.forEachIndexed { idx, track ->
+                            val selected = preferredIdx == idx
+                            val normalizedLang = SubtitlePolicy.normalizeLanguage(track.language) ?: track.language
+                            val rc = MpvNative.nativeCommand(handle, arrayOf(
                                 "sub-add", track.uri.toString(), if (selected) "select" else "auto",
-                                track.label, track.language,
+                                track.label, normalizedLang,
                             ))
+                            if (rc < 0) {
+                                Log.w(TAG, "libmpv sub-add failed rc=$rc lang=$normalizedLang")
+                            }
                         }
                     }
                     recomputePlaybackState()

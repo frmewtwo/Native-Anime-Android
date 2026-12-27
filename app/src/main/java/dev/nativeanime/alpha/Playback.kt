@@ -72,6 +72,7 @@ internal data class ExternalPlaybackSubtitle(
     val language: String,
     val label: String,
     val isDefault: Boolean,
+    val format: String? = null,
 )
 
 internal data class PlayableEpisode(
@@ -190,13 +191,11 @@ internal fun resolvedMediaDataSource(
     return DefaultDataSource.Factory(context, OkHttpDataSource.Factory(client))
 }
 
-internal fun subtitleMimeType(uri: Uri): String? = when (uri.lastPathSegment?.substringAfterLast('.')?.lowercase()) {
-    "vtt" -> MimeTypes.TEXT_VTT
-    "srt" -> MimeTypes.APPLICATION_SUBRIP
-    "ass", "ssa" -> MimeTypes.TEXT_SSA
-    "ttml" -> MimeTypes.APPLICATION_TTML
-    else -> null
-}
+internal fun subtitleMimeType(uri: Uri, declaredFormat: String? = null): String? =
+    SubtitlePolicy.resolveMimeType(
+        declaredFormat = declaredFormat,
+        uriPath = uri.lastPathSegment ?: uri.path,
+    ).mimeType
 
 internal val TEST_EPISODES = (1..2).map { index ->
     PlayableEpisode(

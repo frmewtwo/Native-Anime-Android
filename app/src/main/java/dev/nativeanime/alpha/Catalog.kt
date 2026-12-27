@@ -2404,169 +2404,131 @@ private fun DetailsHeroHeader(
     val palette = LocalStillPalette.current
     val screen = LocalConfiguration.current
     val isLandscape = screen.screenWidthDp > screen.screenHeightDp
-    val backdropHeight = if (isLandscape) 170.dp else 220.dp
+    val heroHeight = if (isLandscape) {
+        260.dp
+    } else {
+        (screen.screenHeightDp * 0.56f).dp.coerceIn(340.dp, 500.dp)
+    }
 
     var bannerFailed by remember(anime.bannerImage) { mutableStateOf(false) }
     val safeBanner = anime.bannerImage?.takeIf { !bannerFailed && it.startsWith("https://") }
     val coverUrl = anime.coverImage?.best()
     val backdropUrl = artwork?.backdrop ?: safeBanner ?: coverUrl
 
-    Column(Modifier.fillMaxWidth()) {
-        Box(
-            Modifier
-                .fillMaxWidth()
-                .height(backdropHeight),
-        ) {
-            if (backdropUrl != null) {
-                LayeredArtwork(
-                    base = safeBanner ?: coverUrl,
-                    enhancement = artwork?.backdrop,
-                    modifier = Modifier.fillMaxSize(),
-                    baseScale = ContentScale.Crop,
-                    baseAlignment = Alignment.TopCenter,
-                    onBaseError = { if (safeBanner != null) bannerFailed = true },
-                )
-            } else {
-                Box(
-                    Modifier
-                        .fillMaxSize()
-                        .background(
-                            Brush.verticalGradient(
-                                0f to palette.surfaceHighest,
-                                1f to palette.background,
-                            ),
-                        ),
-                )
-            }
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .height(heroHeight),
+    ) {
+        if (backdropUrl != null) {
+            LayeredArtwork(
+                base = safeBanner ?: coverUrl,
+                enhancement = artwork?.backdrop,
+                modifier = Modifier.fillMaxSize(),
+                baseScale = ContentScale.Crop,
+                baseAlignment = Alignment.TopCenter,
+                onBaseError = { if (safeBanner != null) bannerFailed = true },
+            )
+        } else {
             Box(
                 Modifier
-                    .matchParentSize()
+                    .fillMaxSize()
                     .background(
                         Brush.verticalGradient(
-                            0f to Color(0x990B1012),
-                            0.35f to Color(0x1A0B1012),
-                            0.72f to palette.background.copy(alpha = 0.72f),
+                            0f to palette.surfaceHighest,
                             1f to palette.background,
                         ),
                     ),
             )
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .statusBarsPadding()
-                    .displayCutoutPadding()
-                    .padding(horizontal = 16.dp, vertical = 8.dp)
-                    .align(Alignment.TopCenter),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
+        }
+
+        // Subtle top scrim for icon legibility + smooth bottom dissolve into page background.
+        Box(
+            Modifier
+                .matchParentSize()
+                .background(
+                    Brush.verticalGradient(
+                        0f to Color(0x8A0B1012),
+                        0.28f to Color(0x140B1012),
+                        0.58f to palette.background.copy(alpha = 0.35f),
+                        0.82f to palette.background.copy(alpha = 0.84f),
+                        1f to palette.background,
+                    ),
+                ),
+        )
+
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .statusBarsPadding()
+                .displayCutoutPadding()
+                .padding(horizontal = 16.dp, vertical = 10.dp)
+                .align(Alignment.TopCenter),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            AlphaAction(AlphaIcon.Back, "Back", onBack)
+            StillIconButton(
+                description = if (inWatchlist) "Remove from watchlist" else "Add to watchlist",
+                onClick = onToggleWatchlist,
+                containerColor = if (inWatchlist) palette.accent else palette.surfaceHigh.copy(alpha = 0.72f),
+                haptic = true,
             ) {
-                AlphaAction(AlphaIcon.Back, "Back", onBack)
-                StillIconButton(
-                    description = if (inWatchlist) "Remove from watchlist" else "Add to watchlist",
-                    onClick = onToggleWatchlist,
-                    containerColor = if (inWatchlist) palette.accent else palette.surfaceHigh.copy(alpha = 0.85f),
-                    haptic = true,
-                ) {
-                    StillIcon(
-                        icon = if (inWatchlist) AlphaIcon.Bookmark else AlphaIcon.BookmarkBorder,
-                        tint = if (inWatchlist) palette.onAccent else palette.ink,
-                        filled = inWatchlist,
-                        modifier = Modifier.size(20.dp),
-                    )
-                }
+                StillIcon(
+                    icon = if (inWatchlist) AlphaIcon.Bookmark else AlphaIcon.BookmarkBorder,
+                    tint = if (inWatchlist) palette.onAccent else palette.ink,
+                    filled = inWatchlist,
+                    modifier = Modifier.size(20.dp),
+                )
             }
         }
 
-        // Balanced Poster + Title & Metadata Row overlapping the lower backdrop dissolve cleanly.
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .offset(y = (-36).dp)
-                .padding(horizontal = 20.dp),
-            horizontalArrangement = Arrangement.spacedBy(14.dp),
-            verticalAlignment = Alignment.Bottom,
+                .align(Alignment.BottomCenter)
+                .padding(horizontal = 24.dp, vertical = 14.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Poster(
-                url = coverUrl,
-                modifier = Modifier
-                    .width(if (isLandscape) 94.dp else 108.dp)
-                    .aspectRatio(2f / 3f)
-                    .border(1.dp, palette.borderStrong, RoundedCornerShape(StillSpacing.posterRadius))
-                    .stillSharedPosterBounds("poster-${anime.id}"),
-                enhancement = artwork?.poster,
-            )
-
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(top = 38.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                HeroTitle(
-                    title = anime.title.display(),
-                    logo = artwork?.logo,
-                    logoModifier = Modifier.fillMaxWidth(.88f).height(48.dp),
-                ) { title ->
-                    BasicText(
-                        text = title,
-                        style = TextStyle(
-                            color = palette.ink,
-                            fontSize = if (isLandscape) 20.sp else 22.sp,
-                            lineHeight = 26.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        ),
-                        maxLines = 3,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-
-                val metaParts = listOfNotNull(
-                    anime.seasonYear?.toString() ?: anime.startDate.year?.toString(),
-                    formatDisplayFormat(anime.format),
-                    formatDisplayStatus(anime.status),
-                    anime.episodes?.let { if (it == 1u) "1 ep" else "$it eps" },
-                    anime.duration?.let { "${it}m" },
+            HeroTitle(
+                title = anime.title.display(),
+                logo = artwork?.logo,
+                logoModifier = Modifier.fillMaxWidth(0.78f).height(64.dp),
+            ) { title ->
+                BasicText(
+                    text = title,
+                    style = TextStyle(
+                        color = palette.ink,
+                        fontSize = if (isLandscape) 24.sp else 27.sp,
+                        lineHeight = if (isLandscape) 29.sp else 32.sp,
+                        fontWeight = FontWeight.Bold,
+                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                    ),
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
                 )
-                if (metaParts.isNotEmpty()) {
-                    BasicText(
-                        text = metaParts.joinToString(" · "),
-                        style = TextStyle(color = palette.muted, fontSize = 12.5.sp, lineHeight = 17.sp),
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
+            }
 
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    anime.averageScore?.let { score ->
-                        Box(
-                            Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(palette.accentDim)
-                                .padding(horizontal = 8.dp, vertical = 3.dp),
-                        ) {
-                            BasicText(
-                                text = "${score.toInt()}% score",
-                                style = TextStyle(
-                                    color = palette.accent,
-                                    fontSize = 11.5.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                ),
-                            )
-                        }
-                    }
-                    val studioText = anime.studios.filter { it.isNotBlank() }.take(2).joinToString(", ")
-                    if (studioText.isNotEmpty()) {
-                        BasicText(
-                            text = studioText,
-                            style = TextStyle(color = palette.subtle, fontSize = 12.sp),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
+            val metaParts = listOfNotNull(
+                anime.seasonYear?.toString() ?: anime.startDate.year?.toString(),
+                formatDisplayFormat(anime.format),
+                anime.averageScore?.let { "★ ${String.format(java.util.Locale.US, "%.1f", it.toFloat() / 10f)}" },
+                anime.episodes?.let { if (it == 1u) "1 ep" else "$it eps" } ?: formatDisplayStatus(anime.status),
+            )
+            if (metaParts.isNotEmpty()) {
+                BasicText(
+                    text = metaParts.joinToString("  ·  "),
+                    style = TextStyle(
+                        color = palette.muted,
+                        fontSize = 13.sp,
+                        lineHeight = 18.sp,
+                        fontWeight = FontWeight.Medium,
+                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                    ),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         }
     }

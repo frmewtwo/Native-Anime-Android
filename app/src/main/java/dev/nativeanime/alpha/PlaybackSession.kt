@@ -900,19 +900,60 @@ internal class PlaybackSession(
                 val subtitles = resolvedEpisode.externalSubtitles + listOfNotNull(resolvedEpisode.subtitle?.let {
                     ExternalPlaybackSubtitle(it, "en", "English", true)
                 })
+                val preferredSubIdx = SubtitlePolicy.selectPreferredIndex(
+                    tracks = subtitles,
+                    preferredLanguage = preferText,
+                    textDisabled = textDisabled,
+                )
+                val subtitleConfigs = ArrayList<MediaItem.SubtitleConfiguration>(subtitles.size)
+                val recognizedFormats = LinkedHashSet<String>()
+                subtitles.forEachIndexed { idx, track ->
+                    val resolution = SubtitlePolicy.resolveMimeType(
+                        declaredFormat = track.format,
+                        uriPath = track.uri.lastPathSegment ?: track.uri.path,
+                    )
+                    val mime = resolution.mimeType
+                    if (mime == null) {
+                        diagnosticBuffer.record(
+                            PlaybackDiagnosticEvent(
+                                timestampMs = System.currentTimeMillis(),
+                                stage = "subtitle-format-unknown",
+                                resourceType = "subtitle",
+                                redactedUrl = PlaybackDiagnosticBuffer.redactUrl(track.uri.toString()),
+                                detail = "lang=${track.language} declared=${track.format ?: "none"}",
+                            ),
+                        )
+                        Log.w("StillPlayback", "Unknown subtitle format for lang=${track.language} declared=${track.format ?: "none"}")
+                        return@forEachIndexed
+                    }
+                    recognizedFormats += "${SubtitlePolicy.formatLabel(mime)}(${resolution.source})"
+                    val normalizedLang = SubtitlePolicy.normalizeLanguage(track.language) ?: track.language
+                    val isSelected = preferredSubIdx == idx
+                    val isForced = SubtitlePolicy.classifyRole(track.label, track.language) == SubtitleTrackRole.Forced
+                    val flags = (if (isSelected || track.isDefault) C.SELECTION_FLAG_DEFAULT else 0) or
+                        (if (isForced) C.SELECTION_FLAG_FORCED else 0)
+                    subtitleConfigs += MediaItem.SubtitleConfiguration.Builder(track.uri)
+                        .setMimeType(mime)
+                        .setLanguage(normalizedLang)
+                        .setLabel(track.label)
+                        .setSelectionFlags(flags)
+                        .build()
+                }
+                if (subtitles.isNotEmpty()) {
+                    diagnosticBuffer.record(
+                        PlaybackDiagnosticEvent(
+                            timestampMs = System.currentTimeMillis(),
+                            stage = "subtitles-discovered",
+                            resourceType = "subtitle",
+                            detail = "count=${subtitles.size} loaded=${subtitleConfigs.size} formats=${recognizedFormats.joinToString(",")} pref=${preferText ?: "auto"}",
+                        ),
+                    )
+                }
                 val item = MediaItem.Builder()
                     .setMediaId(episode.key)
                     .setUri(resolvedEpisode.uri)
                     .setMimeType(resolvedEpisode.mimeType)
-                    .setSubtitleConfigurations(subtitles.mapNotNull { track ->
-                        val mime = subtitleMimeType(track.uri) ?: return@mapNotNull null
-                        MediaItem.SubtitleConfiguration.Builder(track.uri)
-                            .setMimeType(mime)
-                            .setLanguage(track.language)
-                            .setLabel(track.label)
-                            .setSelectionFlags(if (track.isDefault) C.SELECTION_FLAG_DEFAULT else 0)
-                            .build()
-                    })
+                    .setSubtitleConfigurations(subtitleConfigs)
                 engine.setMediaItem(item.build(), resumePositionMs)
                 engine.playWhenReady = isInForeground && userPlayIntent
                 tracePlayback("PrepareMedia3")

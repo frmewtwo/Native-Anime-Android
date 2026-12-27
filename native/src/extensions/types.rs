@@ -136,6 +136,8 @@ pub struct SubtitleTrack {
     pub language: String,
     pub label: String,
     pub is_default: bool,
+    #[serde(default, alias = "mime_type", alias = "mimeType")]
+    pub format: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]

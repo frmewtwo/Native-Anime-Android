@@ -637,13 +637,13 @@ internal fun PlayerControlsOverlay(
                 ) {
                     val playInteraction = remember { MutableInteractionSource() }
                     val playCorner by animateDpAsState(
-                        targetValue = if (playRequested) 21.dp else 32.dp,
+                        targetValue = if (playRequested) 18.dp else 28.dp,
                         animationSpec = if (effectiveMotion) StillMotion.dpSpatial else tween(0),
                         label = "Play pause corner morph",
                     )
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         AnimatedVisibility(
                             visible = !videoReady || isBuffering || snapshot.state == PlayerPlaybackState.Ended,
@@ -664,14 +664,17 @@ internal fun PlayerControlsOverlay(
 
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(if (compact) 18.dp else 34.dp),
+                            horizontalArrangement = Arrangement.spacedBy(if (compact) 20.dp else 36.dp),
                         ) {
-                            if (snapshot.seekable) {
+                            Box(
+                                modifier = Modifier.alpha(if (snapshot.seekable) 1f else 0.35f),
+                            ) {
                                 SeekStepButton(
                                     label = "-${safeSeekSec}s",
                                     description = "Rewind $safeSeekSec seconds",
                                     icon = AlphaIcon.Rewind,
                                     onClick = {
+                                        if (!snapshot.seekable) return@SeekStepButton
                                         onUserInteraction()
                                         if (hapticsEnabled) {
                                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -684,10 +687,10 @@ internal fun PlayerControlsOverlay(
 
                             Box(
                                 modifier = Modifier
-                                    .size(64.dp)
-                                    .stillSpringPress(playInteraction, pressedScale = 0.89f)
+                                    .size(56.dp)
+                                    .stillSpringPress(playInteraction, pressedScale = 0.90f)
                                     .clip(RoundedCornerShape(playCorner))
-                                    .background(palette.accent)
+                                    .background(Color(0x880D1114))
                                     .clickable(
                                         interactionSource = playInteraction,
                                         indication = null,
@@ -718,18 +721,21 @@ internal fun PlayerControlsOverlay(
                                 ) { playing ->
                                     StillIcon(
                                         icon = if (playing) AlphaIcon.Pause else AlphaIcon.Play,
-                                        tint = palette.onAccent,
-                                        modifier = Modifier.size(27.dp),
+                                        tint = PlayerInk,
+                                        modifier = Modifier.size(26.dp),
                                     )
                                 }
                             }
 
-                            if (snapshot.seekable) {
+                            Box(
+                                modifier = Modifier.alpha(if (snapshot.seekable) 1f else 0.35f),
+                            ) {
                                 SeekStepButton(
                                     label = "+${safeSeekSec}s",
                                     description = "Forward $safeSeekSec seconds",
                                     icon = AlphaIcon.Forward,
                                     onClick = {
+                                        if (!snapshot.seekable) return@SeekStepButton
                                         onUserInteraction()
                                         if (hapticsEnabled) {
                                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)

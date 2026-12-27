@@ -1,0 +1,197 @@
+package dev.nativeanime.alpha
+
+import androidx.media3.common.MimeTypes
+import java.util.Locale
+
+internal enum class SubtitleTrackRole(val badge: String) {
+    Standard(""),
+    Sdh("CC"),
+    Forced("Forced"),
+}
+
+internal data class SubtitleResolution(
+    val mimeType: String?,
+    val source: String,
+)
+
+/**
+ * Pure, JVM-testable subtitle format resolution, language normalization,
+ * and track-selection policy shared by Media3 and libmpv.
+ */
+internal object SubtitlePolicy {
+
+    /**
+     * Resolves a subtitle MIME type using the documented priority order:
+     * 1. Valid declared format or MIME type
+     * 2. Recognized URI path suffix
+     * 3. Authorized response Content-Type header
+     * 4. Bounded content inspection snippet
+     */
+    fun resolveMimeType(
+        declaredFormat: String? = null,
+        uriPath: String? = null,
+        contentType: String? = null,
+        contentPrefix: String? = null,
+    ): SubtitleResolution {
+        normalizeFormatOrMime(declaredFormat)?.let {
+            return SubtitleResolution(it, "declared")
+        }
+        mimeFromUriPath(uriPath)?.let {
+            return SubtitleResolution(it, "extension")
+        }
+        normalizeFormatOrMime(contentType?.substringBefore(';'))?.let {
+            return SubtitleResolution(it, "content-type")
+        }
+        mimeFromContentPrefix(contentPrefix)?.let {
+            return SubtitleResolution(it, "sniffed")
+        }
+        return SubtitleResolution(null, "unknown")
+    }
+
+    fun normalizeFormatOrMime(raw: String?): String? {
+        val value = raw?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() } ?: return null
+        return when (value) {
+            "text/vtt", "vtt", "webvtt", "application/vtt" -> MimeTypes.TEXT_VTT
+            "application/x-subrip", "text/srt", "application/srt", "srt", "subrip" -> MimeTypes.APPLICATION_SUBRIP
+            "text/x-ssa", "text/x-ass", "text/ass", "text/ssa", "ass", "ssa", "application/x-ass", "application/x-ssa" -> MimeTypes.TEXT_SSA
+            "application/ttml+xml", "text/ttml", "ttml", "dfxp", "application/xml+ttml" -> MimeTypes.APPLICATION_TTML
+            else -> null
+        }
+    }
+
+    fun mimeFromUriPath(rawPath: String?): String? {
+        val clean = rawPath?.substringBefore('?')?.substringBefore('#')?.trim().orEmpty()
+        if (clean.isEmpty()) return null
+        val ext = clean.substringAfterLast('.', "").lowercase(Locale.US)
+        if (ext.isEmpty() || ext.contains('/')) return null
+        return normalizeFormatOrMime(ext)
+    }
+
+    fun mimeFromContentPrefix(prefix: String?): String? {
+        val sample = prefix?.trimStart('\uFEFF', ' ', '\t', '\r', '\n')?.take(512).orEmpty()
+        if (sample.isEmpty()) return null
+        val lower = sample.lowercase(Locale.US)
+        return when {
+            lower.startsWith("webvtt") -> MimeTypes.TEXT_VTT
+            lower.contains("[script info]") || lower.contains("[v4+ styles]") || lower.contains("[v4 styles]") ->
+                MimeTypes.TEXT_SSA
+            lower.startsWith("<tt") || lower.contains("<tt ") || lower.contains("http://www.w3.org/ns/ttml") ->
+                MimeTypes.APPLICATION_TTML
+            srtCueRegex.containsMatchIn(sample) -> MimeTypes.APPLICATION_SUBRIP
+            else -> null
+        }
+    }
+
+    private val srtCueRegex = Regex("""\d{2}:\d{2}:\d{2}[,]\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}[,]\d{3}""")
+
+    fun formatLabel(mimeType: String?): String = when (mimeType) {
+        MimeTypes.TEXT_VTT -> "VTT"
+        MimeTypes.APPLICATION_SUBRIP -> "SRT"
+        MimeTypes.TEXT_SSA -> "ASS/SSA"
+        MimeTypes.APPLICATION_TTML -> "TTML"
+        null -> "Unknown"
+        else -> mimeType.substringAfterLast('/').uppercase(Locale.US)
+    }
+
+    /**
+     * Normalizes common ISO 639-1, ISO 639-2/T/B, BCP-47, and English display names
+     * to a canonical lowercase 2-letter code where known.
+     */
+    fun normalizeLanguage(raw: String?): String? {
+        val value = raw?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() } ?: return null
+        val primary = value.substringBefore('-').substringBefore('_').trim()
+        return when (primary) {
+            "en", "eng", "english" -> "en"
+            "ja", "jpn", "jp", "japanese" -> "ja"
+            "es", "spa", "spanish" -> "es"
+            "fr", "fra", "fre", "french" -> "fr"
+            "de", "deu", "ger", "german" -> "de"
+            "it", "ita", "italian" -> "it"
+            "pt", "por", "portuguese" -> "pt"
+            "ru", "rus", "russian" -> "ru"
+            "ko", "kor", "korean" -> "ko"
+            "zh", "zho", "chi", "chinese" -> "zh"
+            "ar", "ara", "arabic" -> "ar"
+            "hi", "hin", "hindi" -> "hi"
+            "pl", "pol", "polish" -> "pl"
+            "tr", "tur", "turkish" -> "tr"
+            "vi", "vie", "vietnamese" -> "vi"
+            "id", "ind", "indonesian" -> "id"
+            "th", "tha", "thai" -> "th"
+            else -> if (primary.length in 2..3 && primary.all(Char::isLetter)) primary else null
+        }
+    }
+
+    fun classifyRole(label: String?, language: String? = null): SubtitleTrackRole {
+        val combined = listOfNotNull(label, language).joinToString(" ").lowercase(Locale.US)
+        return when {
+            combined.contains("forced") ||
+                combined.contains("signs") ||
+                combined.contains("songs") ||
+                combined.contains("sign/song") ||
+                combined.contains("signs & songs") -> SubtitleTrackRole.Forced
+            combined.contains("sdh") ||
+                combined.contains("[cc]") ||
+                Regex("""\bcc\b""").containsMatchIn(combined) ||
+                combined.contains("closed caption") ||
+                combined.contains("hearing impaired") -> SubtitleTrackRole.Sdh
+            else -> SubtitleTrackRole.Standard
+        }
+    }
+
+    fun languagesMatch(a: String?, b: String?): Boolean {
+        val na = normalizeLanguage(a) ?: return false
+        val nb = normalizeLanguage(b) ?: return false
+        return na == nb
+    }
+
+    /**
+     * Selects the best subtitle index for [tracks] according to preference:
+     * - Returns null when [textDisabled] is true or no suitable track exists.
+     * - Matches normalized [preferredLanguage], preferring Standard > SDH/CC > Forced.
+     * - When no preference is set, honors explicit `isDefault` first, otherwise falls
+     *   back to English Standard/SDH if present. Never picks an arbitrary unrelated language.
+     */
+    fun selectPreferredIndex(
+        tracks: List<ExternalPlaybackSubtitle>,
+        preferredLanguage: String?,
+        textDisabled: Boolean,
+    ): Int? = selectPreferredTrackIndex(
+        tracks = tracks.map { Triple(it.language, it.label, it.isDefault) },
+        preferredLanguage = preferredLanguage,
+        textDisabled = textDisabled,
+    )
+
+    internal fun selectPreferredTrackIndex(
+        tracks: List<Triple<String, String, Boolean>>,
+        preferredLanguage: String?,
+        textDisabled: Boolean,
+    ): Int? {
+        if (textDisabled || tracks.isEmpty()) return null
+        val normalizedPref = normalizeLanguage(preferredLanguage)
+        if (normalizedPref != null) {
+            return tracks.withIndex()
+                .filter { languagesMatch(it.value.first, normalizedPref) || languagesMatch(it.value.second, normalizedPref) }
+                .minByOrNull { (_, track) ->
+                    val roleRank = when (classifyRole(track.second, track.first)) {
+                        SubtitleTrackRole.Standard -> 0
+                        SubtitleTrackRole.Sdh -> 1
+                        SubtitleTrackRole.Forced -> 2
+                    }
+                    val defaultRank = if (track.third) 0 else 1
+                    roleRank * 10 + defaultRank
+                }?.index
+        }
+        val explicitDefault = tracks.indexOfFirst { it.third }
+        if (explicitDefault >= 0) return explicitDefault
+        return tracks.withIndex()
+            .filter { languagesMatch(it.value.first, "en") || languagesMatch(it.value.second, "en") }
+            .minByOrNull { (_, track) ->
+                when (classifyRole(track.second, track.first)) {
+                    SubtitleTrackRole.Standard -> 0
+                    SubtitleTrackRole.Sdh -> 1
+                    SubtitleTrackRole.Forced -> 2
+                }
+            }?.index
+    }
+}

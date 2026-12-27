@@ -566,6 +566,7 @@ internal object StillExtensionController {
                         language = it.language,
                         label = it.label,
                         isDefault = it.isDefault,
+                        format = it.format,
                     )
                 },
                 expiresAtMs = option.expiresAtMs,
