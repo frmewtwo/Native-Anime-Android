@@ -111,7 +111,7 @@ class PlaybackAndProviderTest {
                     hasSub = true,
                     hasDub = true,
                     updatedAt = "2026-10-03 18:55:03",
-                    directStreamUrl = null,
+                    hasNativeSource = false,
                     hasEmbedOnly = true,
                 ),
                 AnikotoEpisodeInfo(
@@ -122,7 +122,7 @@ class PlaybackAndProviderTest {
                     hasSub = true,
                     hasDub = false,
                     updatedAt = "2026-10-10 17:01:59",
-                    directStreamUrl = null,
+                    hasNativeSource = false,
                     hasEmbedOnly = true,
                 ),
             ),
@@ -187,7 +187,7 @@ class PlaybackAndProviderTest {
                     hasSub = true,
                     hasDub = true,
                     updatedAt = "2026-05-01 00:00:00",
-                    directStreamUrl = "https://cdn.example.com/movie/master.m3u8",
+                    hasNativeSource = true,
                     hasEmbedOnly = false,
                 ),
                 AnikotoEpisodeInfo(
@@ -198,7 +198,7 @@ class PlaybackAndProviderTest {
                     hasSub = true,
                     hasDub = false,
                     updatedAt = null,
-                    directStreamUrl = "http://insecure.example.com/bad.mp4",
+                    hasNativeSource = false,
                     hasEmbedOnly = false,
                 ),
             ),
@@ -210,8 +210,23 @@ class PlaybackAndProviderTest {
         assertEquals(2, availability.episodes.size)
         val playable = ProviderCatalog.selectPlayableItems(availability)
         assertEquals(1, playable.size)
-        assertEquals("https://cdn.example.com/movie/master.m3u8", playable[0].directStreamUrl)
         assertEquals(110L * 60_000L, playable[0].durationMs)
+    }
+
+    @Test
+    fun requestedEpisodeMustMatchUniqueKey() {
+        val keys = listOf("al-5-ep-1", "al-5-ep-4-32", "al-5-ep-4-33")
+        assertEquals(0, ProviderCatalog.episodeIndex(keys, null))
+        assertEquals(2, ProviderCatalog.episodeIndex(keys, "al-5-ep-4-33"))
+        assertEquals(null, ProviderCatalog.episodeIndex(keys, "al-5-ep-4"))
+        assertEquals(null, ProviderCatalog.episodeIndex(keys + keys[0], keys[0]))
+    }
+
+    @Test
+    fun choosesProviderVariantFromConfiguredAudioLanguage() {
+        assertEquals("dub", ProviderCatalog.audioVariant("en"))
+        assertEquals("sub", ProviderCatalog.audioVariant("ja"))
+        assertEquals("", ProviderCatalog.audioVariant(null))
     }
 
     @Test

@@ -40,6 +40,7 @@ internal data class PlayerPlaybackSnapshot(
     val state: PlayerPlaybackState = PlayerPlaybackState.Idle,
     val isPlaying: Boolean = false,
     val firstFrameRendered: Boolean = false,
+    val videoOutputReady: Boolean = false,
     val captionReceived: Boolean = false,
     val decoderName: String? = null,
     val errorMessage: String? = null,

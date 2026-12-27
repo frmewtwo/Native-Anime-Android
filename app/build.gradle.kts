@@ -80,6 +80,8 @@ dependencies {
     implementation(libs.core.splashscreen)
     implementation(libs.media3.player)
     implementation(libs.media3.hls)
+    implementation(libs.media3.dash)
+    implementation(libs.media3.http)
     implementation(libs.media3.ui)
     implementation(libs.activity.compose)
     implementation(libs.lifecycle.compose)

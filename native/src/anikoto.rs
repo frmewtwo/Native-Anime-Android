@@ -12,7 +12,7 @@ use unicode_normalization::UnicodeNormalization;
 
 const DEFAULT_BASE_URL: &str = "https://anikotoapi.site";
 const RECENT_PER_PAGE: u32 = 100;
-const MAX_RECENT_PAGES_TO_SCAN: u32 = 6;
+const MAX_RECENT_PAGES_TO_SCAN: u32 = 12;
 const CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 const MEMORY_CACHE_LIMIT: usize = 64;
 
@@ -48,7 +48,7 @@ pub struct AnikotoEpisodeInfo {
     pub has_sub: bool,
     pub has_dub: bool,
     pub updated_at: Option<String>,
-    pub direct_stream_url: Option<String>,
+    pub has_native_source: bool,
     pub has_embed_only: bool,
 }
 
@@ -287,9 +287,18 @@ pub async fn load_anikoto_episodes(series_id: u32) -> Result<AnikotoSeriesEpisod
 pub async fn resolve_anikoto_stream(
     series_id: u32,
     episode_id: u32,
+    anilist_id: u32,
     audio: String,
 ) -> Result<AnikotoResolvedStream, CatalogError> {
-    resolve_anikoto_stream_at(DEFAULT_BASE_URL, None, series_id, episode_id, audio).await
+    resolve_anikoto_stream_at(
+        DEFAULT_BASE_URL,
+        None,
+        series_id,
+        episode_id,
+        Some(anilist_id),
+        audio,
+    )
+    .await
 }
 
 async fn check_anikoto_health_at(
@@ -321,7 +330,7 @@ async fn lookup_anikoto_series_at(
     format: Option<String>,
 ) -> Result<Option<AnikotoSeriesMatch>, CatalogError> {
     let hints_fp = cache::fingerprint((&title_hints, season_year, &format));
-    let lookup_key = format!("anikoto:lookup:v1:{base_url}:{anilist_id}:{hints_fp:016x}");
+    let lookup_key = format!("anikoto:lookup:v2:{base_url}:{anilist_id}:{hints_fp:016x}");
     let _gate = cache::request(&lookup_key).await;
 
     if let Some(hit) = read_memory_cache::<Option<AnikotoSeriesMatch>>(&lookup_key) {
@@ -340,7 +349,8 @@ async fn lookup_anikoto_series_at(
         .filter(|h| !h.is_empty())
         .collect();
 
-    let mut fallback_match: Option<AnikotoSeriesMatch> = None;
+    let mut fallback_matches = Vec::new();
+    let mut complete = false;
     let mut page_num = 1u32;
 
     while page_num <= MAX_RECENT_PAGES_TO_SCAN {
@@ -351,48 +361,46 @@ async fn lookup_anikoto_series_at(
             .and_then(|p| p.total_pages)
             .unwrap_or(page_num);
 
-        // 1. Exact AniList ID match always wins immediately.
-        if anilist_id > 0
-            && let Some(exact) = response
-                .data
-                .iter()
-                .find(|item| item.ani_id == Some(anilist_id))
-        {
-            let matched = Some(exact.to_match());
-            write_memory_cache(lookup_key.clone(), &matched);
-            if custom.is_none() {
-                cache::put(&lookup_key, matched.clone(), CACHE_TTL).await;
+        let mut exact = response
+            .data
+            .iter()
+            .filter(|item| item.ani_id == Some(anilist_id) && anilist_id != 0);
+        if let Some(item) = exact.next() {
+            if exact.any(|other| other.id != item.id) {
+                return Ok(None);
             }
+            let matched = Some(item.to_match());
+            write_memory_cache(lookup_key, &matched);
             return Ok(matched);
         }
 
-        // 2. Otherwise track the first unambiguous normalized title + year/format match.
-        if fallback_match.is_none() && !normalized_hints.is_empty() {
-            for item in &response.data {
-                if matches_title_year_format(
-                    item,
-                    anilist_id,
-                    &normalized_hints,
-                    season_year,
-                    format.as_deref(),
-                ) {
-                    fallback_match = Some(item.to_match());
-                    break;
-                }
+        for item in &response.data {
+            if matches_title_year_format(
+                item,
+                anilist_id,
+                &normalized_hints,
+                season_year,
+                format.as_deref(),
+            ) && !fallback_matches
+                .iter()
+                .any(|other: &AnikotoSeriesMatch| other.series_id == item.id)
+            {
+                fallback_matches.push(item.to_match());
             }
         }
 
         if response.data.is_empty() || page_num >= total_pages {
+            complete = true;
             break;
         }
         page_num += 1;
     }
 
-    write_memory_cache(lookup_key.clone(), &fallback_match);
-    if custom.is_none() {
-        cache::put(&lookup_key, fallback_match.clone(), CACHE_TTL).await;
-    }
-    Ok(fallback_match)
+    Ok(if complete && fallback_matches.len() == 1 {
+        fallback_matches.pop()
+    } else {
+        None
+    })
 }
 
 async fn load_anikoto_episodes_at(
@@ -403,19 +411,25 @@ async fn load_anikoto_episodes_at(
     if series_id == 0 {
         return Err(CatalogError::InvalidResponse);
     }
-    let key = format!("anikoto:series:v1:{base_url}:{series_id}");
+    let key = format!("anikoto:series-metadata:v2:{base_url}:{series_id}");
     let _gate = cache::request(&key).await;
-
-    if let Some(hit) = read_memory_cache::<CachedSeriesPayload>(&key) {
-        return Ok(hit);
+    if let Some(result) = read_memory_cache(&key) {
+        return Ok(CachedSeriesPayload {
+            result,
+            resolved_streams: Vec::new(),
+        });
     }
-    if custom.is_none()
-        && let Some((hit, _)) = cache::get::<CachedSeriesPayload>(&key).await
-    {
-        write_memory_cache(key, &hit);
-        return Ok(hit);
-    }
+    let mut payload = fetch_series_payload(base_url, custom, series_id).await?;
+    write_memory_cache(key, &payload.result);
+    payload.resolved_streams.clear();
+    Ok(payload)
+}
 
+async fn fetch_series_payload(
+    base_url: &str,
+    custom: Option<(&reqwest::Client, &network::Budget)>,
+    series_id: u32,
+) -> Result<CachedSeriesPayload, CatalogError> {
     let url = format!("{}/series/{series_id}", base_url.trim_end_matches('/'));
     let response: SeriesResponse = get_json(url, custom).await?;
     if !response.ok && response.data.is_none() {
@@ -424,11 +438,25 @@ async fn load_anikoto_episodes_at(
     let data = response.data.ok_or(CatalogError::Unavailable)?;
 
     let series = data.anime.to_match();
+    if series.series_id != series_id {
+        return Err(CatalogError::InvalidResponse);
+    }
+    let is_single = series.is_movie_or_single && data.episodes.len() == 1;
+    let mut episode_ids = HashSet::new();
     let mut episodes = Vec::with_capacity(data.episodes.len());
     let mut resolved_streams = Vec::new();
 
     for raw in data.episodes {
-        let number = raw.number.unwrap_or(1);
+        if raw.id == 0 || !episode_ids.insert(raw.id) {
+            return Err(CatalogError::InvalidResponse);
+        }
+        let Some(number) = raw
+            .number
+            .filter(|&number| number > 0)
+            .or(is_single.then_some(1))
+        else {
+            continue;
+        };
         let title = raw
             .title
             .as_deref()
@@ -463,7 +491,7 @@ async fn load_anikoto_episodes_at(
             .filter(|s| !s.is_empty());
 
         let candidates = extract_direct_streams(&raw, embed_sub, embed_dub);
-        let direct_stream_url = candidates.first().map(|c| c.url.clone());
+        let has_native_source = !candidates.is_empty();
 
         let has_sub = embed_sub.is_some()
             || candidates
@@ -474,7 +502,7 @@ async fn load_anikoto_episodes_at(
             || candidates
                 .iter()
                 .any(|c| c.audio.eq_ignore_ascii_case("dub"));
-        let has_embed_only = direct_stream_url.is_none()
+        let has_embed_only = !has_native_source
             && (embed_sub.is_some()
                 || embed_dub.is_some()
                 || raw.episode_embed_id.as_ref().is_some_and(|v| !v.is_null()));
@@ -494,23 +522,17 @@ async fn load_anikoto_episodes_at(
             has_sub,
             has_dub,
             updated_at,
-            direct_stream_url,
+            has_native_source,
             has_embed_only,
         });
     }
 
     episodes.sort_by_key(|ep| (ep.number, ep.id));
 
-    let payload = CachedSeriesPayload {
+    Ok(CachedSeriesPayload {
         result: AnikotoSeriesEpisodes { series, episodes },
         resolved_streams,
-    };
-
-    write_memory_cache(key.clone(), &payload);
-    if custom.is_none() {
-        cache::put(&key, payload.clone(), CACHE_TTL).await;
-    }
-    Ok(payload)
+    })
 }
 
 async fn resolve_anikoto_stream_at(
@@ -518,31 +540,24 @@ async fn resolve_anikoto_stream_at(
     custom: Option<(&reqwest::Client, &network::Budget)>,
     series_id: u32,
     episode_id: u32,
+    anilist_id: Option<u32>,
     audio: String,
 ) -> Result<AnikotoResolvedStream, CatalogError> {
-    let payload = load_anikoto_episodes_at(base_url, custom, series_id).await?;
+    let payload = fetch_series_payload(base_url, custom, series_id).await?;
+    if let (Some(expected), Some(actual)) = (anilist_id, payload.result.series.anilist_id)
+        && expected != actual
+    {
+        return Err(CatalogError::InvalidResponse);
+    }
     let wanted_audio = audio.trim().to_ascii_lowercase();
 
-    let matching: Vec<&AnikotoResolvedStream> = payload
+    payload
         .resolved_streams
-        .iter()
+        .into_iter()
         .filter(|item| item.episode_id == episode_id)
-        .map(|item| &item.stream)
-        .collect();
-
-    if matching.is_empty() {
-        return Err(CatalogError::Unavailable);
-    }
-
-    if !wanted_audio.is_empty()
-        && let Some(exact) = matching
-            .iter()
-            .find(|s| s.audio.eq_ignore_ascii_case(&wanted_audio))
-    {
-        return Ok((*exact).clone());
-    }
-
-    Ok(matching[0].clone())
+        .map(|item| item.stream)
+        .find(|stream| wanted_audio.is_empty() || stream.audio == wanted_audio)
+        .ok_or(CatalogError::Unavailable)
 }
 
 async fn fetch_recent_page(
@@ -652,21 +667,18 @@ fn matches_title_year_format(
         return false;
     }
 
-    if let (Some(expected_year), Some(item_year)) = (season_year, item.year)
-        && expected_year != item_year
-    {
+    let (Some(expected_year), Some(item_year), Some(fmt)) =
+        (season_year, item.year, expected_format)
+    else {
         return false;
-    }
-
-    if let Some(fmt) = expected_format {
-        let item_types = item
-            .terms_by_type
-            .as_ref()
-            .map(|t| t.media_types.as_slice())
-            .unwrap_or(&[]);
-        if !item_types.is_empty() && !formats_compatible(fmt, item_types) {
-            return false;
-        }
+    };
+    let item_types = item
+        .terms_by_type
+        .as_ref()
+        .map(|t| t.media_types.as_slice())
+        .unwrap_or(&[]);
+    if expected_year != item_year || item_types.is_empty() || !formats_compatible(fmt, item_types) {
+        return false;
     }
 
     let mut candidates = Vec::new();
@@ -699,14 +711,15 @@ fn formats_compatible(anilist_format: &str, anikoto_types: &[String]) -> bool {
         .map(|t| t.trim().to_ascii_uppercase())
         .collect();
     match target.as_str() {
-        "TV" | "TV_SHORT" => normalized_types
+        "TV" => normalized_types.iter().any(|t| t == "TV"),
+        "TV_SHORT" => normalized_types
             .iter()
-            .any(|t| t == "TV" || t == "TV_SHORT" || t == "TV SHORT"),
+            .any(|t| t == "TV_SHORT" || t == "TV SHORT"),
         "MOVIE" => normalized_types.iter().any(|t| t == "MOVIE"),
         "OVA" => normalized_types.iter().any(|t| t == "OVA"),
         "ONA" => normalized_types.iter().any(|t| t == "ONA"),
         "SPECIAL" => normalized_types.iter().any(|t| t == "SPECIAL"),
-        _ => true,
+        _ => false,
     }
 }
 
@@ -750,10 +763,12 @@ fn extract_direct_streams(
                         .or(source.src)
                         .filter(|u| is_direct_media_url(u, embed_sub, embed_dub))
                 {
-                    let kind = detect_stream_kind(
+                    let Some(kind) = detect_stream_kind(
                         &url,
                         source.kind.as_deref().or(source.media_type.as_deref()),
-                    );
+                    ) else {
+                        continue;
+                    };
                     let headers = source
                         .headers
                         .map(|hs| {
@@ -796,10 +811,11 @@ fn extract_direct_streams(
                 if let Some(url) = val
                     .as_str()
                     .filter(|u| is_direct_media_url(u, embed_sub, embed_dub))
+                    && let Some(kind) = detect_stream_kind(url, None)
                 {
                     out.push(AnikotoResolvedStream {
                         url: url.to_owned(),
-                        kind: detect_stream_kind(url, None),
+                        kind,
                         audio: audio_key.to_ascii_lowercase(),
                         headers: default_headers.clone(),
                         subtitles: default_subs.clone(),
@@ -815,10 +831,11 @@ fn extract_direct_streams(
     {
         if is_direct_media_url(url, embed_sub, embed_dub)
             && !out.iter().any(|existing| existing.url == url)
+            && let Some(kind) = detect_stream_kind(url, None)
         {
             out.push(AnikotoResolvedStream {
                 url: url.to_owned(),
-                kind: detect_stream_kind(url, None),
+                kind,
                 audio: "sub".to_owned(),
                 headers: default_headers.clone(),
                 subtitles: default_subs.clone(),
@@ -830,12 +847,14 @@ fn extract_direct_streams(
 }
 
 fn is_valid_https_media_url(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    let Some(rest) = trimmed.strip_prefix("https://") else {
-        return false;
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    !authority.is_empty() && !authority.contains('@')
+    reqwest::Url::parse(raw).is_ok_and(|url| {
+        raw == raw.trim()
+            && !raw.chars().any(char::is_whitespace)
+            && url.scheme() == "https"
+            && url.host_str().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+    })
 }
 
 fn is_direct_media_url(raw: &str, embed_sub: Option<&str>, embed_dub: Option<&str>) -> bool {
@@ -857,27 +876,29 @@ fn is_direct_media_url(raw: &str, embed_sub: Option<&str>, embed_dub: Option<&st
         || lower.contains("megaplay.buzz"))
 }
 
-fn detect_stream_kind(url: &str, explicit: Option<&str>) -> AnikotoStreamKind {
+fn detect_stream_kind(url: &str, explicit: Option<&str>) -> Option<AnikotoStreamKind> {
     if let Some(kind) = explicit {
         let lower = kind.trim().to_ascii_lowercase();
         if lower.contains("hls") || lower.contains("m3u8") {
-            return AnikotoStreamKind::Hls;
+            return Some(AnikotoStreamKind::Hls);
         }
         if lower.contains("dash") || lower.contains("mpd") {
-            return AnikotoStreamKind::Dash;
+            return Some(AnikotoStreamKind::Dash);
         }
         if lower.contains("mp4") {
-            return AnikotoStreamKind::Mp4;
+            return Some(AnikotoStreamKind::Mp4);
         }
     }
     let path = url.to_ascii_lowercase();
     let path_only = path.split(['?', '#']).next().unwrap_or("");
     if path_only.ends_with(".m3u8") {
-        AnikotoStreamKind::Hls
+        Some(AnikotoStreamKind::Hls)
     } else if path_only.ends_with(".mpd") {
-        AnikotoStreamKind::Dash
+        Some(AnikotoStreamKind::Dash)
+    } else if path_only.ends_with(".mp4") {
+        Some(AnikotoStreamKind::Mp4)
     } else {
-        AnikotoStreamKind::Mp4
+        None
     }
 }
 
@@ -1089,6 +1110,34 @@ mod tests {
     }
 
     #[test]
+    fn ambiguous_title_is_not_selected() {
+        let page = serde_json::json!({
+            "ok": true,
+            "pagination": { "total_pages": 1 },
+            "data": [
+                { "id": 10, "title": "Same title", "year": 2025, "terms_by_type": { "type": ["TV"] } },
+                { "id": 11, "title": "Same title", "year": 2025, "terms_by_type": { "type": ["TV"] } }
+            ]
+        })
+        .to_string();
+        let (base_url, _, server) = spawn_mock_server(vec![("200 OK", page)]);
+        let client = test_client();
+        let budget = network::Budget::new(25);
+        let found = test_runtime()
+            .block_on(lookup_anikoto_series_at(
+                &base_url,
+                Some((&client, &budget)),
+                101,
+                vec!["Same title".into()],
+                Some(2025),
+                Some("TV".into()),
+            ))
+            .unwrap();
+        assert!(found.is_none());
+        server.join().unwrap();
+    }
+
+    #[test]
     fn embed_only_series_surfaces_episodes_and_rejects_stream_resolution() {
         clear_memory_cache();
         let series_json = serde_json::json!({
@@ -1136,7 +1185,7 @@ mod tests {
         })
         .to_string();
 
-        let (base_url, hits, server) = spawn_mock_server(vec![("200 OK", series_json)]);
+        let (base_url, hits, server) = spawn_mock_server(vec![("200 OK", series_json); 2]);
         let rt = test_runtime();
         let client = test_client();
         let budget = network::Budget::new(25);
@@ -1154,7 +1203,7 @@ mod tests {
         assert!(loaded.episodes[0].has_sub);
         assert!(loaded.episodes[0].has_dub);
         assert!(loaded.episodes[0].has_embed_only);
-        assert_eq!(loaded.episodes[0].direct_stream_url, None);
+        assert!(!loaded.episodes[0].has_native_source);
         assert!(loaded.episodes[1].has_sub);
         assert!(!loaded.episodes[1].has_dub);
         assert!(loaded.episodes[1].has_embed_only);
@@ -1165,11 +1214,12 @@ mod tests {
                 Some((&client, &budget)),
                 9039,
                 135582,
+                None,
                 "sub".into(),
             ))
             .unwrap_err();
         assert!(matches!(err, CatalogError::Unavailable));
-        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
         server.join().unwrap();
     }
 
@@ -1217,7 +1267,7 @@ mod tests {
         })
         .to_string();
 
-        let (base_url, _, server) = spawn_mock_server(vec![("200 OK", series_json)]);
+        let (base_url, _, server) = spawn_mock_server(vec![("200 OK", series_json); 4]);
         let rt = test_runtime();
         let client = test_client();
         let budget = network::Budget::new(25);
@@ -1232,10 +1282,7 @@ mod tests {
             .result;
         assert!(loaded.series.is_movie_or_single);
         assert!(!loaded.episodes[0].has_embed_only);
-        assert_eq!(
-            loaded.episodes[0].direct_stream_url.as_deref(),
-            Some("https://cdn.example.com/ova/master.m3u8")
-        );
+        assert!(loaded.episodes[0].has_native_source);
 
         let sub_stream = rt
             .block_on(resolve_anikoto_stream_at(
@@ -1243,6 +1290,7 @@ mod tests {
                 Some((&client, &budget)),
                 777,
                 9001,
+                None,
                 "sub".into(),
             ))
             .unwrap();
@@ -1256,11 +1304,24 @@ mod tests {
                 Some((&client, &budget)),
                 777,
                 9001,
+                None,
                 "dub".into(),
             ))
             .unwrap();
         assert_eq!(dub_stream.kind, AnikotoStreamKind::Mp4);
         assert_eq!(dub_stream.url, "https://cdn.example.com/ova/dub.mp4");
+
+        assert!(matches!(
+            rt.block_on(resolve_anikoto_stream_at(
+                &base_url,
+                Some((&client, &budget)),
+                777,
+                42,
+                None,
+                "dub".into()
+            )),
+            Err(CatalogError::Unavailable)
+        ));
 
         server.join().unwrap();
     }

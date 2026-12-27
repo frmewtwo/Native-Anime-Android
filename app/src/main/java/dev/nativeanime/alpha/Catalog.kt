@@ -203,7 +203,7 @@ internal fun CatalogApp() {
     val tab = CatalogTab.valueOf(tabHistory.last())
     var animeId by rememberSaveable { mutableStateOf<Long?>(null) }
     var watchFromHome by rememberSaveable { mutableStateOf(false) }
-    var watchEpisodeFromHome by rememberSaveable { mutableStateOf<Int?>(null) }
+    var watchEpisodeFromHome by rememberSaveable { mutableStateOf<String?>(null) }
     var activePlayback by remember { mutableStateOf<PlaybackSessionRequest?>(null) }
 
     var query by rememberSaveable { mutableStateOf("") }
@@ -368,7 +368,7 @@ internal fun CatalogApp() {
                                 token = artworkToken,
                                 onArtworkError = reportArtworkError,
                                 startWatching = watchFromHome,
-                                initialEpisode = watchEpisodeFromHome,
+                                initialEpisodeKey = watchEpisodeFromHome,
                                 back = back,
                                 blur = themeConfig.blurEnabled,
                                 cacheClearEpoch = cacheClearEpoch,
@@ -380,7 +380,10 @@ internal fun CatalogApp() {
                                 launchPlayback = { request ->
                                     activePlayback = request
                                 },
-                                rememberPoster = { id, url -> posters.cache(id, url) },
+                                rememberArtwork = { anime, artwork ->
+                                    artwork.poster?.let { posters.cache(anime.id, it) }
+                                    posters.cacheTitle(anime.id, anime.title.display(), artwork.logo)
+                                },
                             )
                         } else tabState.SaveableStateProvider(activeTab.name) {
                             when (activeTab) {
@@ -393,9 +396,9 @@ internal fun CatalogApp() {
                                     cacheClearEpoch = cacheClearEpoch,
                                     posters = posters,
                                     state = homeListState,
-                                    watch = { id, episodeNumber ->
+                                    watch = { id, episodeKey ->
                                         watchFromHome = true
-                                        watchEpisodeFromHome = episodeNumber
+                                        watchEpisodeFromHome = episodeKey
                                         animeId = id.toLong()
                                     },
                                     open = { id ->
@@ -497,6 +500,7 @@ internal fun CatalogApp() {
             if (request != null) {
                 PlaybackScreen(
                     request = request,
+                    titleLogo = posters.cachedTitle(request.animeId)?.url,
                     close = {
                         activePlayback = null
                         watchFromHome = false
@@ -574,13 +578,27 @@ private class VisiblePosters(
 ) {
     private data class Entry(val url: String?, val retryAt: Long? = null)
     private class Pending(val request: Deferred<Unit>, var readers: Int = 0)
+    data class TitleLogo(val title: String, val url: String)
 
+    private val titles = mutableStateMapOf<UInt, TitleLogo>()
     private val values = mutableStateMapOf<UInt, Entry>()
     private val pending = mutableMapOf<UInt, Pending>()
 
     fun clear() {
         values.clear()
+        titles.clear()
     }
+
+    fun cacheTitle(id: UInt, title: String, url: String?) {
+        if (url.isNullOrBlank()) return
+        if (titles.size >= 256 && id !in titles) {
+            titles.keys.firstOrNull()?.let(titles::remove)
+        }
+        titles[id] = TitleLogo(title, url)
+    }
+
+    fun cachedTitle(id: Long): TitleLogo? =
+        if (id in 1L..UInt.MAX_VALUE.toLong()) titles[id.toUInt()] else null
 
     fun cache(id: UInt, url: String?) {
         val retryAt = if (url == null) elapsedMillis() + 24 * 60 * 60 * 1_000L else null
@@ -672,7 +690,7 @@ private fun HomeScreen(
     cacheClearEpoch: Long,
     posters: VisiblePosters,
     state: LazyListState,
-    watch: (UInt, Int?) -> Unit,
+    watch: (UInt, String?) -> Unit,
     open: (UInt) -> Unit,
 ) {
     val context = LocalContext.current
@@ -727,6 +745,7 @@ private fun HomeScreen(
                     loading = loading && home == null,
                     token = token,
                     cacheClearEpoch = cacheClearEpoch,
+                    posters = posters,
                     progressVersion = progressVersion,
                     onRefresh = retry,
                     watch = watch,
@@ -737,10 +756,10 @@ private fun HomeScreen(
                 item("continue-watching", contentType = "continue-shelf") {
                     ContinueWatchingShelf(
                         items = continueItems,
+                        posters = posters,
                         onResume = { entry ->
                             val id = entry.animeId ?: return@ContinueWatchingShelf
-                            val ep = parseEpisodeNumber(entry.episodeKey, id)
-                            watch(id.toUInt(), ep)
+                            watch(id.toUInt(), entry.episodeKey)
                         },
                         onDetails = { entry ->
                             entry.animeId?.let { open(it.toUInt()) }
@@ -752,6 +771,7 @@ private fun HomeScreen(
                 item("watchlist", contentType = "watchlist-shelf") {
                     WatchlistShelf(
                         entries = watchlistItems,
+                        posters = posters,
                         open = open,
                     )
                 }
@@ -781,9 +801,10 @@ private fun HomeHeroShowcase(
     loading: Boolean,
     token: String,
     cacheClearEpoch: Long,
+    posters: VisiblePosters,
     progressVersion: Long,
     onRefresh: () -> Unit,
-    watch: (UInt, Int?) -> Unit,
+    watch: (UInt, String?) -> Unit,
     open: (UInt) -> Unit,
 ) {
     val context = LocalContext.current
@@ -847,6 +868,7 @@ private fun HomeHeroShowcase(
         delay(220)
         catalogCall { loadArtwork(loadAnime(activeFeatured.id), token) }?.let { artwork ->
             enhancements[activeFeatured.id] = artwork
+            posters.cacheTitle(activeFeatured.id, activeFeatured.title.display(), artwork.logo)
         }
     }
 
@@ -1052,7 +1074,7 @@ private fun HomeHeroShowcase(
                             glyph = AlphaIcon.Play,
                             primary = true,
                             solo = false,
-                            onClick = { watch(activeFeatured.id, activeResumeEpisode) },
+                            onClick = { watch(activeFeatured.id, activeResume?.episodeKey) },
                         )
                     }
                     StillSplitButton(
@@ -1151,6 +1173,7 @@ private fun HomeBrandHeader(
 @Composable
 private fun ContinueWatchingShelf(
     items: List<EpisodeProgress>,
+    posters: VisiblePosters,
     onResume: (EpisodeProgress) -> Unit,
     onDetails: (EpisodeProgress) -> Unit,
 ) {
@@ -1197,7 +1220,16 @@ private fun ContinueWatchingShelf(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Label(entry.title.ifBlank { entry.episodeKey }, size = 14, weight = FontWeight.SemiBold, maxLines = 1)
+                            val logo = entry.animeId?.let(posters::cachedTitle)
+                            val episodeTitle = entry.title.ifBlank { entry.episodeKey }
+                            HeroTitle(
+                                title = logo?.title ?: episodeTitle,
+                                logo = logo?.url,
+                                logoModifier = Modifier.fillMaxWidth().height(30.dp),
+                                surface = TitleArtworkSurface.Featured,
+                            ) {
+                                Label(episodeTitle, size = 14, weight = FontWeight.SemiBold, maxLines = 1)
+                            }
                             Label(sub, size = 12, muted = true, maxLines = 1)
                         }
                         if (entry.animeId != null) {
@@ -1248,6 +1280,7 @@ private fun ContinueWatchingShelf(
 @Composable
 private fun WatchlistShelf(
     entries: List<WatchlistEntry>,
+    posters: VisiblePosters,
     open: (UInt) -> Unit,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -1276,7 +1309,14 @@ private fun WatchlistShelf(
                             .height(164.dp)
                             .stillSharedPosterBounds("poster-${item.animeId}"),
                     )
-                    Label(item.title, maxLines = 1, weight = FontWeight.SemiBold)
+                    HeroTitle(
+                        title = item.title,
+                        logo = posters.cachedTitle(item.animeId)?.url,
+                        logoModifier = Modifier.fillMaxWidth().height(30.dp),
+                        surface = TitleArtworkSurface.Featured,
+                    ) { title ->
+                        Label(title, maxLines = 1, weight = FontWeight.SemiBold)
+                    }
                     val meta = listOfNotNull(
                         item.year?.toString(),
                         item.format?.replace('_', ' '),
@@ -1792,13 +1832,13 @@ private fun DetailsScreen(
     token: String,
     onArtworkError: (CatalogException) -> Unit,
     startWatching: Boolean,
-    initialEpisode: Int?,
+    initialEpisodeKey: String?,
     back: () -> Unit,
     blur: Boolean,
     cacheClearEpoch: Long,
     open: (UInt) -> Unit,
     launchPlayback: (PlaybackSessionRequest) -> Unit,
-    rememberPoster: (UInt, String) -> Unit,
+    rememberArtwork: (Details, Artwork) -> Unit,
 ) {
     val context = LocalContext.current
     val palette = LocalStillPalette.current
@@ -1841,7 +1881,7 @@ private fun DetailsScreen(
             onArtworkError(err)
             null
         }
-        artwork?.poster?.let { rememberPoster(id, it) }
+        artwork?.let { rememberArtwork(anime, it) }
     }
 
     LaunchedEffect(details, providerRetry) {
@@ -1896,17 +1936,19 @@ private fun DetailsScreen(
         anime.description?.let { Html.fromHtml(it, Html.FROM_HTML_MODE_LEGACY).toString().trim() }
     }
 
-    val playableEpisodes = remember(anime, availability, playbackPrefs.preferredAudio) {
-        ProviderCatalog.toPlayableEpisodes(anime, availability, playbackPrefs.preferredAudio)
+    val playableEpisodes = remember(anime, availability) {
+        ProviderCatalog.toPlayableEpisodes(anime, availability)
     }
+    var unavailableEpisode by remember(id) { mutableStateOf(false) }
 
-    fun launchEpisodePlayback(targetNumber: Int?) {
-        if (playableEpisodes.isEmpty()) return
-        val targetIndex = if (targetNumber != null) {
-            playableEpisodes.indexOfFirst { it.number == targetNumber }.takeIf { it >= 0 } ?: 0
-        } else {
-            0
+    fun launchEpisodePlayback(episodeKey: String?) {
+        val targetIndex = ProviderCatalog.episodeIndex(playableEpisodes.map { it.key }, episodeKey)
+        if (targetIndex == null) {
+            unavailableEpisode = episodeKey != null
+            selectedSegmentName = DetailsSegment.Episodes.name
+            return
         }
+        unavailableEpisode = false
         launchPlayback(
             PlaybackSessionRequest(
                 animeId = anime.id.toLong(),
@@ -1918,26 +1960,22 @@ private fun DetailsScreen(
         )
     }
 
-    var autoOpened by rememberSaveable(id.toLong(), startWatching, initialEpisode) { mutableStateOf(false) }
+    var autoOpened by rememberSaveable(id.toLong(), startWatching, initialEpisodeKey) { mutableStateOf(false) }
     LaunchedEffect(
         startWatching,
-        initialEpisode,
+        initialEpisodeKey,
         availability.status,
         playableEpisodes,
         resumeLoaded,
-        resumeEpisodeNumber,
+        latestResume?.episodeKey,
     ) {
         if (startWatching && !autoOpened && availability.status != PlaybackAvailabilityStatus.Loading && resumeLoaded) {
             autoOpened = true
-            if (playableEpisodes.isNotEmpty()) {
-                launchEpisodePlayback(initialEpisode ?: resumeEpisodeNumber)
-            } else {
-                selectedSegmentName = DetailsSegment.Episodes.name
-            }
+            launchEpisodePlayback(initialEpisodeKey ?: latestResume?.episodeKey)
         }
     }
 
-    val browserItems = remember(availability.episodes, savedProgress, episodeImages, resumeEpisodeNumber, anime) {
+    val browserItems = remember(availability.episodes, savedProgress, episodeImages, latestResume?.episodeKey, anime) {
         val fallbackDurationMs = anime.duration?.toLong()?.takeIf { it > 0L }?.times(60_000L) ?: 0L
         availability.episodes.map { ep ->
             val progress = savedProgress[ep.key]
@@ -1950,7 +1988,7 @@ private fun DetailsScreen(
                 positionMs = progress?.positionMs ?: 0L,
                 durationMs = (progress?.durationMs ?: 0L).takeIf { it > 0L } ?: ep.durationMs ?: fallbackDurationMs,
                 completed = progress?.completed == true,
-                isCurrent = resumeEpisodeNumber == ep.number,
+                isCurrent = latestResume?.episodeKey == ep.key,
                 releaseLabel = ep.releaseLabel,
                 hasSub = ep.hasSub,
                 hasDub = ep.hasDub,
@@ -2014,12 +2052,14 @@ private fun DetailsScreen(
             // 2. Clearly separated Action Dock (Watch/Status + Watchlist + Trailer).
             item("action-dock", contentType = "action-dock") {
                 DetailsActionDock(
-                    availability = availability,
-                    playableCount = playableEpisodes.size,
+                    availability = if (unavailableEpisode) availability.copy(
+                        statusMessage = "The requested episode is unavailable.",
+                    ) else availability,
+                    firstPlayableEpisodeNumber = playableEpisodes.firstOrNull()?.number,
                     resumeEpisodeNumber = resumeEpisodeNumber,
                     inWatchlist = inWatchlist,
                     trailerUrl = trailerUrl,
-                    onWatch = { launchEpisodePlayback(resumeEpisodeNumber ?: playableEpisodes.firstOrNull()?.number) },
+                    onWatch = { launchEpisodePlayback(latestResume?.episodeKey) },
                     onJumpToEpisodes = { selectedSegmentName = DetailsSegment.Episodes.name },
                     onRetryAvailability = { providerRetry++ },
                     onToggleWatchlist = {
@@ -2142,6 +2182,15 @@ private fun DetailsScreen(
                 }
 
                 DetailsSegment.Episodes -> {
+                    if (unavailableEpisode) {
+                        item("requested-episode-unavailable") {
+                            Text(
+                                "The requested episode is unavailable.",
+                                color = palette.muted,
+                                modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
+                            )
+                        }
+                    }
                     when (availability.status) {
                         PlaybackAvailabilityStatus.Loading -> {
                             item("episodes-loading", contentType = "status") {
@@ -2260,7 +2309,7 @@ private fun DetailsScreen(
                                             item = item,
                                             onClick = {
                                                 if (isPlayable) {
-                                                    launchEpisodePlayback(item.number)
+                                                    launchEpisodePlayback(item.key)
                                                 } else {
                                                     actionTargetEpisode = item
                                                 }
@@ -2306,7 +2355,7 @@ private fun DetailsScreen(
             blur = blur,
             onDismiss = { actionTargetEpisode = null },
             onResume = if (playableMatch && sheetTarget.positionMs > 0L && !sheetTarget.completed) {
-                { launchEpisodePlayback(sheetTarget.number) }
+                { launchEpisodePlayback(sheetTarget.key) }
             } else null,
             onPlayFromStart = if (playableMatch) {
                 {
@@ -2321,7 +2370,7 @@ private fun DetailsScreen(
                                 completed = false,
                             )
                         }
-                        launchEpisodePlayback(sheetTarget.number)
+                        launchEpisodePlayback(sheetTarget.key)
                     }
                 }
             } else null,
@@ -2522,7 +2571,7 @@ private fun DetailsHeroHeader(
 @Composable
 private fun DetailsActionDock(
     availability: ProviderAnimeAvailability,
-    playableCount: Int,
+    firstPlayableEpisodeNumber: Int?,
     resumeEpisodeNumber: Int?,
     inWatchlist: Boolean,
     trailerUrl: String?,
@@ -2556,7 +2605,7 @@ private fun DetailsActionDock(
                     val watchLabel = when {
                         resumeEpisodeNumber != null -> "Resume E$resumeEpisodeNumber"
                         availability.isMovieOrSingle -> "Watch movie"
-                        playableCount > 0 -> "Watch E1"
+                        firstPlayableEpisodeNumber != null -> "Watch E$firstPlayableEpisodeNumber"
                         else -> "Watch"
                     }
                     Box(Modifier.weight(1f)) {
@@ -2913,27 +2962,27 @@ private fun Poster(url: String?, modifier: Modifier, enhancement: String? = null
 }
 
 @Composable
-private fun HeroTitle(
+internal fun HeroTitle(
     title: String,
     logo: String?,
     logoModifier: Modifier,
+    surface: TitleArtworkSurface = TitleArtworkSurface.Hero,
     textTitle: @Composable (String) -> Unit,
 ) {
     val config = LocalStillThemeConfig.current
-    val logoUrl = logo?.takeIf { config.titleArtworkEnabled && it.isNotBlank() }
-    val crossfade = if (config.expressiveMotion && LocalStillMotionEnabled.current) 160 else 0
+    val logoUrl = config.titleArtworkMode.logoFor(surface, logo)
     var logoLoaded by remember(title, logoUrl) { mutableStateOf(false) }
+    var logoFailed by remember(title, logoUrl) { mutableStateOf(false) }
     Box(Modifier.fillMaxWidth()) {
         if (!logoLoaded) textTitle(title)
-        if (logoUrl != null) {
+        if (logoUrl != null && !logoFailed) {
             val context = LocalContext.current
             AsyncImage(
-                model = remember(context, logoUrl, crossfade) {
+                model = remember(context, logoUrl) {
                     ImageRequest.Builder(context)
                         .data(logoUrl)
                         .memoryCacheKey(logoUrl)
                         .diskCacheKey(logoUrl)
-                        .crossfade(crossfade)
                         .build()
                 },
                 contentDescription = title.takeIf { logoLoaded },
@@ -2942,7 +2991,10 @@ private fun HeroTitle(
                 alignment = Alignment.BottomStart,
                 onLoading = { logoLoaded = false },
                 onSuccess = { logoLoaded = true },
-                onError = { logoLoaded = false },
+                onError = {
+                    logoLoaded = false
+                    logoFailed = true
+                },
             )
         }
     }

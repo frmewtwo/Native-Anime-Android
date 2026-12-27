@@ -269,6 +269,7 @@ internal class MpvPlayerTransport(
     override val positionMs: MutableLongState = mutableLongStateOf(0L)
     override val bufferedPositionMs: MutableLongState = mutableLongStateOf(0L)
 
+    var onResolveRetry: (() -> Unit)? = null
     var onSpeedChanged: (Float) -> Unit = {}
     var onTrackPreferencesChanged: (preferAudio: String?, preferText: String?, textDisabled: Boolean) -> Unit =
         { _, _, _ -> }
@@ -282,7 +283,9 @@ internal class MpvPlayerTransport(
 
     private var currentUri: Uri? = null
     private var currentHeaders: Map<String, String> = emptyMap()
-    private var currentSubtitleUri: Uri? = null
+    private var currentSubtitles: List<ExternalPlaybackSubtitle> = emptyList()
+    private var playbackRestarted = false
+    private var videoWidth = 0L
     private var externalSubtitleAdded: Boolean = false
     private var preferAudio: String? = null
     private var preferText: String? = null
@@ -356,7 +359,7 @@ internal class MpvPlayerTransport(
     fun loadMedia(
         uri: Uri,
         headers: Map<String, String> = emptyMap(),
-        subtitleUri: Uri? = null,
+        subtitles: List<ExternalPlaybackSubtitle> = emptyList(),
         startPositionMs: Long = 0L,
         playWhenReady: Boolean = true,
         speed: Float = snapshot.speed,
@@ -380,7 +383,9 @@ internal class MpvPlayerTransport(
 
         this.currentUri = uri
         this.currentHeaders = headers
-        this.currentSubtitleUri = subtitleUri
+        this.currentSubtitles = subtitles
+        this.playbackRestarted = false
+        this.videoWidth = 0L
         this.externalSubtitleAdded = false
         this.preferAudio = preferAudio
         this.preferText = preferText
@@ -585,11 +590,12 @@ internal class MpvPlayerTransport(
     }
 
     override fun retry() {
+        onResolveRetry?.let { it(); return }
         val uri = currentUri ?: return
         loadMedia(
             uri = uri,
             headers = currentHeaders,
-            subtitleUri = currentSubtitleUri,
+            subtitles = currentSubtitles,
             startPositionMs = positionMs.longValue,
             playWhenReady = true,
             speed = snapshot.speed,
@@ -678,8 +684,9 @@ internal class MpvPlayerTransport(
     override fun onPropertyLong(name: String, value: Long) {
         mainHandler.post {
             if (destroyed.get()) return@post
-            if (name == "video-params/w" && value > 0L) {
-                snapshot = snapshot.copy(firstFrameRendered = true, loadingStage = null)
+            if (name == "video-params/w") {
+                videoWidth = value
+                recomputePlaybackState()
             }
         }
     }
@@ -717,6 +724,7 @@ internal class MpvPlayerTransport(
             when (eventId) {
                 MPV_EVENT_START_FILE -> {
                     fileLoaded = false
+                    playbackRestarted = false
                     snapshot = snapshot.copy(
                         state = PlayerPlaybackState.Buffering,
                         loadingStage = "Connecting",
@@ -726,14 +734,20 @@ internal class MpvPlayerTransport(
                 }
                 MPV_EVENT_FILE_LOADED -> {
                     fileLoaded = true
-                    if (!externalSubtitleAdded && currentSubtitleUri != null && handle != 0L) {
+                    if (!externalSubtitleAdded && handle != 0L) {
                         externalSubtitleAdded = true
-                        val mode = if (textDisabled) "auto" else "select"
-                        MpvNative.nativeCommand(handle, arrayOf("sub-add", currentSubtitleUri.toString(), mode))
+                        currentSubtitles.forEach { track ->
+                            val selected = !textDisabled && (preferText?.let { it == track.language } ?: track.isDefault)
+                            MpvNative.nativeCommand(handle, arrayOf(
+                                "sub-add", track.uri.toString(), if (selected) "select" else "auto",
+                                track.label, track.language,
+                            ))
+                        }
                     }
                     recomputePlaybackState()
                 }
                 MPV_EVENT_PLAYBACK_RESTART -> {
+                    playbackRestarted = true
                     recomputePlaybackState()
                 }
                 MPV_EVENT_SEEK -> {
@@ -758,6 +772,22 @@ internal class MpvPlayerTransport(
                 }
             }
         }
+    }
+
+    fun showResolving() {
+        snapshot = PlayerPlaybackSnapshot(
+            engine = PlayerEngineKind.LibMpv,
+            state = PlayerPlaybackState.Buffering,
+            loadingStage = "Resolving AniKoto source",
+        )
+    }
+
+    fun showSourceError(message: String, kind: PlayerErrorKind) {
+        snapshot = PlayerPlaybackSnapshot(
+            engine = PlayerEngineKind.LibMpv,
+            errorMessage = message,
+            errorKind = kind,
+        )
     }
 
     private fun handleMpvFailure(detail: String) {
@@ -815,6 +845,7 @@ internal class MpvPlayerTransport(
             state = nextState,
             isPlaying = playing,
             loadingStage = stage,
+            videoOutputReady = playbackRestarted && videoWidth > 0L && activeSurface != null,
         )
     }
 

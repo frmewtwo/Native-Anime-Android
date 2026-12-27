@@ -10,8 +10,17 @@ import uniffi.native_anime_core.CatalogException
 import uniffi.native_anime_core.Details
 import uniffi.native_anime_core.loadAnikotoEpisodes
 import uniffi.native_anime_core.lookupAnikotoSeries
+import uniffi.native_anime_core.resolveAnikotoStream
+import uniffi.native_anime_core.AnikotoStreamKind
+import androidx.media3.common.MimeTypes
+import kotlinx.coroutines.withTimeoutOrNull
 
 internal object ProviderCatalog {
+    private val httpHeaderName = Regex("[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+    private val transportHeaders = setOf(
+        "host", "connection", "content-length", "transfer-encoding", "proxy-authorization", "range",
+    )
+
     internal const val EMBED_ONLY_MESSAGE =
         "AniKoto returned embed-only links; direct native media stream contract is required for playback"
 
@@ -33,7 +42,10 @@ internal object ProviderCatalog {
             seasonYear: UShort?,
             format: String?,
         ): AnikotoSeriesMatch? = withContext(Dispatchers.IO) {
-            lookupAnikotoSeries(anilistId, titleHints, seasonYear, format)
+            val result = withTimeoutOrNull(10_000) {
+                Result.success(lookupAnikotoSeries(anilistId, titleHints, seasonYear, format))
+            } ?: throw CatalogException.Offline()
+            result.getOrThrow()
         }
 
         override suspend fun loadEpisodes(seriesId: UInt): AnikotoSeriesEpisodes =
@@ -83,7 +95,7 @@ internal object ProviderCatalog {
             val msg = if (statusUpper == "RELEASING" && nextEp != null) {
                 "Not yet indexed on AniKoto. Episode ${nextEp.episode} airs soon."
             } else {
-                "No matching AniKoto catalog entry found."
+                "No verified match found in the available AniKoto catalog results."
             }
             return ProviderAnimeAvailability(
                 status = PlaybackAvailabilityStatus.Unavailable,
@@ -104,6 +116,11 @@ internal object ProviderCatalog {
             )
         }
 
+        if (seriesEpisodes.series.seriesId != match.seriesId ||
+            seriesEpisodes.series.anilistId?.let { it != anime.id } == true
+        ) {
+            return mapCatalogException(CatalogException.InvalidResponse(), singleFormat)
+        }
         return mapSeriesEpisodes(anime, seriesEpisodes)
     }
 
@@ -114,17 +131,16 @@ internal object ProviderCatalog {
         val match = seriesEpisodes.series
         val isSingle = isMovieOrSingleFormat(anime, match)
         val durationMs = anime.duration?.toLong()?.takeIf { it > 0L }?.times(60_000L)
-        val seenKeys = HashSet<String>(seriesEpisodes.episodes.size)
-
-        val mappedEpisodes = seriesEpisodes.episodes.map { ep ->
-            val epNum = ep.number.toInt().let { if (it <= 0 && isSingle) 1 else it }
+        val numberCounts = seriesEpisodes.episodes.groupingBy { it.number }.eachCount()
+        val mappedEpisodes = seriesEpisodes.episodes.mapNotNull { ep ->
+            val epNum = ep.number.toInt().let { if (it == 0 && isSingle && seriesEpisodes.episodes.size == 1) 1 else it }
+            if (epNum <= 0 || ep.id == 0u) return@mapNotNull null
             val baseKey = "al-${anime.id}-ep-$epNum"
-            val uniqueKey = if (seenKeys.add(baseKey)) baseKey else "$baseKey-${ep.id}"
+            val uniqueKey = if (numberCounts[ep.number] == 1) baseKey else "$baseKey-${ep.id}"
             val cleanTitle = ep.title.trim().ifBlank {
                 if (isSingle) anime.title.english ?: anime.title.romaji ?: "Full Feature"
                 else "Episode $epNum"
             }
-            val directUrl = ep.directStreamUrl?.trim()?.takeIf { isValidStreamUri(it) }
             ProviderEpisodeItem(
                 key = uniqueKey,
                 number = epNum,
@@ -137,18 +153,16 @@ internal object ProviderCatalog {
                 hasDub = ep.hasDub,
                 providerSeriesId = match.seriesId.toInt(),
                 providerEpisodeId = ep.id.toInt(),
-                directStreamUrl = directUrl,
-                isPlayableNatively = directUrl != null,
+                isPlayableNatively = ep.hasNativeSource,
             )
         }
 
         val hasNativePlayable = mappedEpisodes.any { it.isPlayableNatively }
-        val hasEmbedOnly = seriesEpisodes.episodes.any { it.hasEmbedOnly && it.directStreamUrl == null } ||
-            (mappedEpisodes.isNotEmpty() && !hasNativePlayable)
+        val hasEmbedOnly = seriesEpisodes.episodes.any { it.hasEmbedOnly }
 
         val (status, message) = when {
             hasNativePlayable -> {
-                PlaybackAvailabilityStatus.Available to "${mappedEpisodes.count { it.isPlayableNatively }} episode(s) ready"
+                PlaybackAvailabilityStatus.Available to "${mappedEpisodes.count { it.isPlayableNatively }} episode(s) with native sources"
             }
             hasEmbedOnly -> {
                 PlaybackAvailabilityStatus.EmbedOnlyBlocked to EMBED_ONLY_MESSAGE
@@ -173,41 +187,68 @@ internal object ProviderCatalog {
     }
 
     internal fun selectPlayableItems(availability: ProviderAnimeAvailability): List<ProviderEpisodeItem> =
-        availability.episodes.filter { ep ->
-            ep.isPlayableNatively && isValidStreamUri(ep.directStreamUrl)
-        }
+        availability.episodes.filter { it.isPlayableNatively }
 
     fun toPlayableEpisodes(
         anime: Details,
         availability: ProviderAnimeAvailability,
-        audioPreference: String,
-    ): List<PlayableEpisode> {
-        val preferred = audioPreference.trim().lowercase()
-        val playable = selectPlayableItems(availability)
-        if (playable.isEmpty()) return emptyList()
+    ): List<PlayableEpisode> = selectPlayableItems(availability).map { ep ->
+        PlayableEpisode(
+            key = ep.key,
+            title = ep.title,
+            uri = Uri.EMPTY,
+            animeId = anime.id.toLong(),
+            number = ep.number,
+            jpTitle = ep.jpTitle,
+            thumbnailUrl = ep.thumbnailUrl,
+            durationMs = ep.durationMs,
+            releaseLabel = ep.releaseLabel,
+            hasSub = ep.hasSub,
+            hasDub = ep.hasDub,
+            providerEpisode = AniKotoEpisodeRef(
+                requireNotNull(ep.providerSeriesId).toUInt(),
+                requireNotNull(ep.providerEpisodeId).toUInt(),
+            ),
+        )
+    }
 
-        return playable.map { ep ->
-            val streamUri = Uri.parse(ep.directStreamUrl!!)
-            val title = if (preferred == "dub" && ep.hasDub) {
-                ep.title
-            } else {
-                ep.title
-            }
-            PlayableEpisode(
-                key = ep.key,
-                title = title,
-                uri = streamUri,
-                subtitle = null,
-                animeId = anime.id.toLong(),
-                number = ep.number,
-                jpTitle = ep.jpTitle,
-                thumbnailUrl = ep.thumbnailUrl,
-                durationMs = ep.durationMs,
-                releaseLabel = ep.releaseLabel,
-                hasSub = ep.hasSub,
-                hasDub = ep.hasDub,
+    internal fun episodeIndex(keys: List<String>, requestedKey: String?): Int? {
+        if (requestedKey == null) return 0.takeIf { keys.isNotEmpty() }
+        return keys.indexOf(requestedKey).takeIf { it >= 0 && it == keys.lastIndexOf(requestedKey) }
+    }
+
+    internal fun audioVariant(preference: String?): String = when (preference?.trim()?.lowercase()) {
+        "ja", "jpn", "sub" -> "sub"
+        "en", "eng", "dub" -> "dub"
+        else -> ""
+    }
+
+    suspend fun resolveEpisode(episode: PlayableEpisode, audioPreference: String?): PlayableEpisode {
+        val ref = episode.providerEpisode ?: return episode
+        val stream = withTimeoutOrNull(10_000) {
+            resolveAnikotoStream(
+                ref.seriesId, ref.episodeId, requireNotNull(episode.animeId).toUInt(), audioVariant(audioPreference),
             )
-        }
+        } ?: throw CatalogException.Offline()
+        if (!isValidStreamUri(stream.url) || stream.headers.any { header ->
+                !header.name.matches(httpHeaderName) ||
+                    header.name.lowercase() in transportHeaders ||
+                    header.value.any { it.code !in 32..126 && it != '\t' }
+            }
+        ) throw CatalogException.InvalidResponse()
+        return episode.copy(
+            uri = Uri.parse(stream.url),
+            mimeType = when (stream.kind) {
+                AnikotoStreamKind.HLS -> MimeTypes.APPLICATION_M3U8
+                AnikotoStreamKind.MP4 -> MimeTypes.VIDEO_MP4
+                AnikotoStreamKind.DASH -> MimeTypes.APPLICATION_MPD
+            },
+            providerAudio = stream.audio,
+            headers = stream.headers.associate { it.name to it.value },
+            externalSubtitles = stream.subtitles.map { track ->
+                ExternalPlaybackSubtitle(Uri.parse(track.url), track.language, track.label, track.isDefault)
+            },
+        )
     }
 
     private fun mapCatalogException(

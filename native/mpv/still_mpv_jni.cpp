@@ -238,9 +238,13 @@ void eventLoop(StillMpvInstance* instance) {
             }
             case MPV_EVENT_END_FILE: {
                 auto* ef = static_cast<mpv_event_end_file*>(ev->data);
+                if (ef == nullptr || (ef->reason != MPV_END_FILE_REASON_EOF &&
+                                      ef->reason != MPV_END_FILE_REASON_ERROR)) {
+                    break;
+                }
                 int errorCode = 0;
                 const char* errText = "";
-                if (ef != nullptr && ef->reason == MPV_END_FILE_REASON_ERROR) {
+                if (ef->reason == MPV_END_FILE_REASON_ERROR) {
                     errorCode = ef->error != 0 ? ef->error : -1;
                     errText = mpv_error_string(ef->error);
                 }

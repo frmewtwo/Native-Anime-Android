@@ -47,7 +47,7 @@ internal data class StillThemeConfig(
     val ambientGlow: Boolean = false,
     val expressiveMotion: Boolean = true,
     val hapticsEnabled: Boolean = true,
-    val titleArtworkEnabled: Boolean = true,
+    val titleArtworkMode: TitleArtworkMode = TitleArtworkMode.WhereverAppropriate,
 )
 
 @Immutable
@@ -196,7 +196,6 @@ internal data class ProviderEpisodeItem(
     val hasDub: Boolean = false,
     val providerSeriesId: Int? = null,
     val providerEpisodeId: Int? = null,
-    val directStreamUrl: String? = null,
     val isPlayableNatively: Boolean = false,
 )
 
