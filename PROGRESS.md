@@ -31,11 +31,18 @@ Branch `codex/playback-overhaul` starts at `2956e9a1c940bdeee38c0ac3e98e7408992f
 - All 36 Kotlin tests passed. The player smoke script checks the new audio and subtitles control, preserves playback state across repeated fullscreen, background and font-scale changes, and captures portrait, landscape, large-text and options views when Android runtime verification is available.
 - The corrected emulator workflow did not start. GitHub's check annotation reports failed recent account payments or an insufficient spending limit. This workspace has no Android emulator or KVM. [Blocked check](https://github.com/frmewtwo/Native-Anime-Android/actions/runs/52111824487/job/161136392157)
 
-### Remaining work
+### Checkpoint 4 — Signed ARM64 validation
 
-1. Capture before and after player screenshots on Android, exercising portrait, landscape, large text and gestures.
-2. Complete the Android fixture runs. Verify fullscreen and background round trips, HLS, DASH, MP4, libmpv, subtitles and moving frames. Inspect authorized provider response, header and expiry behavior separately from fixture playback.
-3. Run lint and final signed ARM64 verification on the Cinema head. Publish the APK and SHA-256. Compare startup and first-frame measurements against both baselines when comparable Android traces exist. POCO X6 Pro 120 Hz timing, audible device audio and HyperOS behavior require physical-device verification.
+- The final minified smoke APK was built from `1d9d80b27f7f16befcdd25618d01d3b68a941a1f`, which is embedded in its version-control metadata. The artifact is Android debug-signed and installs as `dev.nativeanime.alpha.smoke`. Its SHA-256 is `5b9e769cf368e9a518c187c4099fc5965fe36672db3ac643322e00e90d2d7607`.
+- Passed 46 Rust tests, Kotlin binding generation, 36 Kotlin tests, and Android smoke lint with zero errors. APK signature, ZIP alignment, and 16 KiB ELF load alignment and dependencies passed for all 13 ARM64 libraries. The updated Rust library was cross-compiled and the previously verified libmpv and FFmpeg libraries were reused.
+- Host runtime verification used the native Rust library and generated JVM bindings. The Kotlin callback received the fast provider's validated HLS fixture at 21 ms while the slow fixture finished at 616 ms. This measures delivery of a synthetic source in the host process. FFmpeg also decoded audio and video from the synthetic MP4, HLS, and DASH fixture files.
+- The first checkpoint's emulator run received the native binding protocol on 16 KiB Android. Its first-frame UI check was blocked by Android's immersive education dialog. A subsequent workflow containing the dialog-handling fix was refused before runner allocation because of the account's payment or spending-limit configuration. [First checkpoint runtime](https://github.com/frmewtwo/Native-Anime-Android/actions/runs/52110325429) · [Blocked runner](https://github.com/frmewtwo/Native-Anime-Android/actions/runs/52111824487/job/161136392157)
+
+### Remaining Android acceptance checks
+
+1. Run the existing `phase-0.yml` emulator-only dispatch from the feature branch when runner access resumes. It reuses the synthetic assets and `scripts/smoke-android.sh` for moving video, captions, seeking, episode and engine transitions, repeated fullscreen rotation, and background/foreground checks. Collect the portrait, landscape, controls and large-text screenshots from the emulator evidence artifact. The exact starting branch's playback screenshots need a separate baseline capture.
+2. On the POCO X6 Pro, verify audible audio, both engines, source and track switching, process recreation, auto-next, orientation restoration, and app behavior at 120 Hz. Compare cold and warm startup, First Frame and FrameTimeline at the same settings against `main` and `agy/extension-system`. CPU and memory soak tests and a measured comparison with extension process isolation remain open.
+3. Verify authorized live providers separately from fixture results, including origin-scoped headers, redirects, external subtitles, expiry and access rejections. Scoped-header sources currently require Media3. The legacy AniKoto interface needs an authorized direct media contract for native playback.
 
 ## Phase 0 — Native Foundation
 
