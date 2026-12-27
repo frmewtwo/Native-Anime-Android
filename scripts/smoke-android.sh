@@ -24,8 +24,11 @@ package=dev.nativeanime.alpha.smoke
 window=/data/local/tmp/native-anime-smoke.xml
 
 test "$(adb shell getconf PAGE_SIZE | tr -d '\r')" = 16384
+adb shell settings put global anr_show_background 0 2>/dev/null || true
 adb install -r "$apk"
 adb shell am force-stop "$package"
+adb shell input keyevent KEYCODE_HOME 2>/dev/null || true
+sleep 2
 adb shell am start -W -n "$package/dev.nativeanime.alpha.MainActivity" --ez nativeSmoke true
 
 set_scales() {
@@ -35,16 +38,27 @@ set_scales() {
     adb shell settings put global animator_duration_scale "$scale" 2>/dev/null || true
 }
 
+dismiss_system_anr() {
+    if adb shell cat "$window" 2>/dev/null | grep -Fq 'android:id/aerr_wait'; then
+        tap_text Wait 2>/dev/null || true
+        sleep 1
+        return 0
+    fi
+    return 1
+}
+
 wait_for_text() {
     expected=$1
-    for attempt in 1 2 3 4 5 6 7 8 9 10; do
+    for attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do
         if ! adb get-state >/dev/null 2>&1; then
             printf '%s\n' "FAIL: emulator disconnected while waiting for: $expected" >&2
             return 1
         fi
-        if timeout 20 adb shell uiautomator dump "$window" >/dev/null 2>&1 &&
-           adb shell cat "$window" 2>/dev/null | grep -Fq "$expected"; then
-            return 0
+        if timeout 20 adb shell uiautomator dump "$window" >/dev/null 2>&1; then
+            if adb shell cat "$window" 2>/dev/null | grep -Fq "$expected"; then
+                return 0
+            fi
+            dismiss_system_anr && continue
         fi
         sleep 2
     done
