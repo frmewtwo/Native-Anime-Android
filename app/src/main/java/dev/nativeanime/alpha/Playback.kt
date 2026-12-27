@@ -950,9 +950,7 @@ internal fun PlaybackScreen(request: PlaybackSessionRequest, titleLogo: String? 
                 if (disposed || !started) return@launch
 
                 if (activeEngineKind == PlayerEngineKind.LibMpv) {
-                    if (resolvedEpisode.providerEpisode != null &&
-                        (resolvedEpisode.headers.isNotEmpty() || resolvedEpisode.mimeType != MimeTypes.VIDEO_MP4)
-                    ) {
+                    if (resolvedEpisode.providerEpisode != null) {
                         mpvTransport.showSourceError(
                             "Use Media3 for this AniKoto stream.",
                             PlayerErrorKind.UnsupportedFormat,
@@ -1116,8 +1114,7 @@ internal fun PlaybackScreen(request: PlaybackSessionRequest, titleLogo: String? 
                         if (media3Player !== engine) return
                         val httpStatus = (failure.cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode
                         Log.w("StillPlayback", "${failure.errorCodeName} status=${httpStatus ?: -1}")
-                        val fallbackEligible = (resolvedEpisode.providerEpisode == null ||
-                            (resolvedEpisode.headers.isEmpty() && resolvedEpisode.mimeType == MimeTypes.VIDEO_MP4)) &&
+                        val fallbackEligible = resolvedEpisode.providerEpisode == null &&
                             MpvFallbackPolicy.shouldOfferFallback(
                             currentEngine = PlayerEngineKind.Media3,
                             alreadyAttempted = fallbackAttemptedForEpisode,
@@ -1285,12 +1282,11 @@ internal fun PlaybackScreen(request: PlaybackSessionRequest, titleLogo: String? 
         controlsVisible = false
     }
 
-    val autoNext = remember(settings, playbackPrefs.autoNext) {
-        if (settings.contains("auto_next")) settings.getBoolean("auto_next", playbackPrefs.autoNext)
-        else playbackPrefs.autoNext
-    }
-    LaunchedEffect(playbackState, safeIndex, autoNext) {
-        if (autoNext && playbackState == PlayerPlaybackState.Ended && safeIndex < episodes.lastIndex) {
+    val nextEpisode = episodes.getOrNull(safeIndex + 1)
+    LaunchedEffect(playbackState, safeIndex, playbackPrefs.autoNext) {
+        if (playbackPrefs.autoNext && playbackState == PlayerPlaybackState.Ended &&
+            nextEpisode?.number == episode.number + 1
+        ) {
             index = safeIndex + 1
         }
     }

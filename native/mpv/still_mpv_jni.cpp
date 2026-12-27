@@ -381,7 +381,10 @@ Java_dev_nativeanime_alpha_MpvNative_nativeCreate(JNIEnv* env, jclass /*clazz*/,
     mpv_set_option_string(ctx, "keep-open", "yes");
     mpv_set_option_string(ctx, "ytdl", "no");
     mpv_set_option_string(ctx, "force-window", "no");
-    mpv_set_option_string(ctx, "sub-auto", "fuzzy");
+    mpv_set_option_string(ctx, "config", "no");
+    mpv_set_option_string(ctx, "load-scripts", "no");
+    mpv_set_option_string(ctx, "sub-auto", "no");
+    mpv_set_option_string(ctx, "tls-verify", "yes");
     mpv_set_option_string(ctx, "demuxer-max-bytes", "33554432");
     mpv_set_option_string(ctx, "demuxer-max-back-bytes", "16777216");
     mpv_set_option_string(ctx, "msg-level", "all=warn");
@@ -406,6 +409,7 @@ Java_dev_nativeanime_alpha_MpvNative_nativeCreate(JNIEnv* env, jclass /*clazz*/,
     mpv_observe_property(ctx, 11, "hwdec-current", MPV_FORMAT_STRING);
     mpv_observe_property(ctx, 12, "aid", MPV_FORMAT_STRING);
     mpv_observe_property(ctx, 13, "sid", MPV_FORMAT_STRING);
+    mpv_observe_property(ctx, 14, "sub-text", MPV_FORMAT_STRING);
 
     auto* instance = new StillMpvInstance();
     instance->ctx = ctx;

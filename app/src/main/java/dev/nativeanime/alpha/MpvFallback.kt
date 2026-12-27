@@ -607,11 +607,18 @@ internal class MpvPlayerTransport(
 
     fun stopForSwitch() {
         val h = handle
-        if (h == 0L || destroyed.get()) return
-        MpvNative.nativeSetPropertyFlag(h, "pause", true)
-        MpvNative.nativeCommand(h, arrayOf("stop"))
+        if (h != 0L && !destroyed.get()) {
+            MpvNative.nativeSetPropertyFlag(h, "pause", true)
+            MpvNative.nativeCommand(h, arrayOf("stop"))
+        }
+        currentUri = null
+        currentHeaders = emptyMap()
+        currentSubtitles = emptyList()
         fileLoaded = false
         eofReached = false
+        playbackRestarted = false
+        videoWidth = 0L
+        snapshot = PlayerPlaybackSnapshot(engine = PlayerEngineKind.LibMpv)
     }
 
     fun destroy() {
@@ -639,7 +646,7 @@ internal class MpvPlayerTransport(
                 "eof-reached" -> {
                     eofReached = value
                     recomputePlaybackState()
-                    if (value && !completedNotified) {
+                    if (value && fileLoaded && currentUri != null && !completedNotified) {
                         completedNotified = true
                         onEpisodeCompleted(snapshot.durationMs)
                     }
@@ -696,6 +703,11 @@ internal class MpvPlayerTransport(
         mainHandler.post {
             if (destroyed.get()) return@post
             when (name) {
+                "sub-text" -> {
+                    if (fileLoaded && !textDisabled && value.isNotBlank()) {
+                        snapshot = snapshot.copy(captionReceived = true)
+                    }
+                }
                 "hwdec-current" -> {
                     val label = if (value.isBlank() || value == "no") "libmpv (software)" else "libmpv ($value)"
                     snapshot = snapshot.copy(decoderName = label)
@@ -708,12 +720,7 @@ internal class MpvPlayerTransport(
     override fun onTrackListJson(json: String) {
         mainHandler.post {
             if (destroyed.get()) return@post
-            val parsed = parseTrackList(json, textDisabled)
-            val hasCaption = parsed.any { it.kind == PlayerTrackKind.Text && it.selected }
-            snapshot = snapshot.copy(
-                tracks = parsed,
-                captionReceived = snapshot.captionReceived || hasCaption,
-            )
+            snapshot = snapshot.copy(tracks = parseTrackList(json, textDisabled))
         }
     }
 
@@ -721,6 +728,7 @@ internal class MpvPlayerTransport(
     override fun onMpvEvent(eventId: Int, errorCode: Int, errorMessage: String) {
         mainHandler.post {
             if (destroyed.get()) return@post
+            if (currentUri == null) return@post
             when (eventId) {
                 MPV_EVENT_START_FILE -> {
                     fileLoaded = false
