@@ -108,7 +108,7 @@ internal fun AlphaSheet(
                 if (motion) {
                     offsetY.animateTo(
                         targetValue = 0f,
-                        animationSpec = spring(dampingRatio = 0.8f, stiffness = Spring.StiffnessMedium),
+                        animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMedium),
                     )
                 } else {
                     offsetY.snapTo(0f)
@@ -122,7 +122,7 @@ internal fun AlphaSheet(
             if (motion) {
                 offsetY.animateTo(
                     targetValue = 0f,
-                    animationSpec = spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow),
+                    animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMedium),
                 )
             } else {
                 offsetY.snapTo(0f)
@@ -225,7 +225,7 @@ internal fun AlphaSheet(
         val windowBackground = remember(view) { GradientDrawable() }
         val dimAmount = if (palette.isDark) 0.50f else 0.34f
         val useBlur = effectiveBlur && blurAvailable && Build.VERSION.SDK_INT >= 31
-        val targetBgColor = (if (useBlur) palette.sheetBg else palette.sheetFallbackBg).toArgb()
+        val targetBgColor = (if (useBlur) palette.sheetBg else palette.sheetFallbackBg.copy(alpha = 1f)).toArgb()
         val targetBlurRadius = if (useBlur) blurRadiusPx else 0
 
         androidx.compose.runtime.LaunchedEffect(view, dialogWidthPx) {

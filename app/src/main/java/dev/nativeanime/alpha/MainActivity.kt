@@ -108,20 +108,25 @@ class MainActivity : ComponentActivity() {
                 val palette = LocalStillPalette.current
                 val view = LocalView.current
                 if (!view.isInEditMode) {
-                    SideEffect {
-                        val barStyle = if (palette.isDark) {
-                            SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
-                        } else {
-                            SystemBarStyle.light(
-                                android.graphics.Color.TRANSPARENT,
-                                android.graphics.Color.TRANSPARENT,
-                            )
+                    val isDark = palette.isDark
+                    val bgArgb = palette.background.toArgb()
+                    val inPlayback = playback.session != null
+                    androidx.compose.runtime.LaunchedEffect(isDark, bgArgb, inPlayback) {
+                        if (!inPlayback) {
+                            val barStyle = if (isDark) {
+                                SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+                            } else {
+                                SystemBarStyle.light(
+                                    android.graphics.Color.TRANSPARENT,
+                                    android.graphics.Color.TRANSPARENT,
+                                )
+                            }
+                            enableEdgeToEdge(statusBarStyle = barStyle, navigationBarStyle = barStyle)
+                            if (Build.VERSION.SDK_INT >= 29) {
+                                window.isNavigationBarContrastEnforced = false
+                            }
                         }
-                        enableEdgeToEdge(statusBarStyle = barStyle, navigationBarStyle = barStyle)
-                        if (Build.VERSION.SDK_INT >= 29) {
-                            window.isNavigationBarContrastEnforced = false
-                        }
-                        window.setBackgroundDrawable(ColorDrawable(palette.background.toArgb()))
+                        window.setBackgroundDrawable(ColorDrawable(bgArgb))
                     }
                 }
 

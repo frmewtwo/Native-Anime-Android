@@ -395,7 +395,7 @@ internal fun PlayerControlsOverlay(
                     .align(Alignment.TopCenter),
                 enter = if (effectiveMotion) {
                     fadeIn(tween(200)) + slideInVertically(
-                        animationSpec = spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMediumLow),
+                        animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow),
                     ) { -it / 3 }
                 } else {
                     EnterTransition.None
@@ -625,7 +625,7 @@ internal fun PlayerControlsOverlay(
                     enter = if (effectiveMotion) {
                         fadeIn(tween(200)) + scaleIn(
                             initialScale = 0.92f,
-                            animationSpec = spring(dampingRatio = 0.75f, stiffness = Spring.StiffnessMediumLow),
+                            animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow),
                         )
                     } else {
                         EnterTransition.None
@@ -837,7 +837,7 @@ internal fun PlayerControlsOverlay(
                     .align(Alignment.BottomCenter),
                 enter = if (effectiveMotion) {
                     fadeIn(tween(200)) + slideInVertically(
-                        animationSpec = spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMediumLow),
+                        animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow),
                     ) { it / 3 }
                 } else {
                     EnterTransition.None

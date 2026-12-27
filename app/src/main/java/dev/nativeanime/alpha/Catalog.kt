@@ -487,7 +487,7 @@ internal fun CatalogApp(playback: PlaybackSessionModel) {
             enter = if (effectiveMotion) {
                 fadeIn(tween(220)) + scaleIn(
                     initialScale = 0.98f,
-                    animationSpec = spring(dampingRatio = 0.88f, stiffness = 420f),
+                    animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = 420f),
                 )
             } else {
                 EnterTransition.None
@@ -555,6 +555,14 @@ private fun CatalogBody(
             )
         }
         if (navigationVisible) {
+            val sharedScope = LocalSharedTransitionScope.current
+            val navOverlayModifier = if (sharedScope != null) {
+                with(sharedScope) {
+                    Modifier.renderInSharedTransitionScopeOverlay(zIndexInOverlay = 1f)
+                }
+            } else {
+                Modifier
+            }
             AlphaNavigation(
                 selected = tab,
                 select = select,
@@ -562,7 +570,7 @@ private fun CatalogBody(
                 hazeState = hazeState,
                 blur = blur,
                 onMeasuredHeight = { navHeightPx = it },
-                modifier = Modifier
+                modifier = navOverlayModifier
                     .align(Alignment.BottomCenter)
                     .navigationBarsPadding()
                     .displayCutoutPadding()
@@ -1310,7 +1318,7 @@ private fun WatchlistShelf(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(164.dp)
-                            .stillSharedPosterBounds("poster-${item.animeId}"),
+                            .stillSharedPosterBounds("cw-poster-${item.animeId}"),
                     )
                     HeroTitle(
                         title = item.title,
@@ -1404,7 +1412,7 @@ private fun Shelf(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(164.dp)
-                            .stillSharedPosterBounds("poster-${anime.id}"),
+                            .stillSharedPosterBounds("home-poster-${anime.id}"),
                         enhancement = posters.visible(anime),
                     )
                     Label(anime.title.display(), maxLines = 1, weight = FontWeight.SemiBold)
@@ -1646,7 +1654,7 @@ private fun SearchScreen(
                         url = entry.coverImage?.forWidth(thumbPx),
                         modifier = Modifier
                             .size(60.dp, 85.dp)
-                            .stillSharedPosterBounds("poster-${entry.id}"),
+                            .stillSharedPosterBounds("watchlist-poster-${entry.id}"),
                         enhancement = posters.visible(entry),
                     )
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -2808,7 +2816,7 @@ private fun RelatedAnimeCard(
             url = related.coverImage?.forWidth(140),
             modifier = Modifier
                 .size(54.dp, 78.dp)
-                .stillSharedPosterBounds("poster-${related.id}"),
+                .stillSharedPosterBounds("related-poster-${related.id}"),
         )
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
             if (relationLabel != null) {

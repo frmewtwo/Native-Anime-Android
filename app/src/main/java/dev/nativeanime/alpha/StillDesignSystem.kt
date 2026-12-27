@@ -151,12 +151,12 @@ internal object StillSpacing {
 }
 
 internal object StillMotion {
-    val spatialFast = spring<Float>(dampingRatio = 0.65f, stiffness = Spring.StiffnessMedium)
-    val spatialDefault = spring<Float>(dampingRatio = 0.72f, stiffness = Spring.StiffnessMediumLow)
-    val navPillSpring = spring<Float>(dampingRatio = 0.72f, stiffness = Spring.StiffnessMediumLow)
-    val dpSpatial = spring<Dp>(dampingRatio = 0.68f, stiffness = Spring.StiffnessMediumLow)
-    val colorEffect = spring<Color>(dampingRatio = 1f, stiffness = Spring.StiffnessMedium)
-    val fadeSpec = tween<Float>(durationMillis = 180)
+    val spatialFast = spring<Float>(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMedium)
+    val spatialDefault = spring<Float>(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow)
+    val navPillSpring = spring<Float>(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMedium)
+    val dpSpatial = spring<Dp>(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow)
+    val colorEffect = spring<Color>(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMedium)
+    val fadeSpec = tween<Float>(durationMillis = 160)
 }
 
 internal val LocalStillMotionEnabled = staticCompositionLocalOf { true }
