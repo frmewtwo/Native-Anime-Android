@@ -2197,9 +2197,9 @@ private fun DetailsScreen(
                 DetailsSegment.Episodes -> {
                     if (unavailableEpisode) {
                         item("requested-episode-unavailable") {
-                            Text(
-                                "The requested episode is unavailable.",
-                                color = palette.muted,
+                            BasicText(
+                                text = "The requested episode is unavailable.",
+                                style = TextStyle(color = palette.muted, fontSize = 13.sp),
                                 modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
                             )
                         }

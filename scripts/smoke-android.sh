@@ -61,6 +61,9 @@ wait_for_text() {
 
 report_pass() {
     printf 'PASS: %s\n' "$1"
+    if [ "${GITHUB_ACTIONS:-}" = true ]; then
+        printf '::notice title=Android runtime smoke::%s\n' "$1"
+    fi
     if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
         printf -- '- %s\n' "$1" >> "$GITHUB_STEP_SUMMARY"
     fi
@@ -70,7 +73,15 @@ wait_for_text 'Native bindings ready · Protocol 1'
 report_pass 'Minified APK launched and Kotlin received protocol 1 from Rust on 16 KiB Android.'
 
 screen_dims() {
-    adb shell wm size | sed -n 's/.*: \([0-9]*\)x\([0-9]*\).*/\1 \2/p' | head -n 1
+    adb exec-out screencap -p | python3 -c '
+import struct
+import sys
+
+image = sys.stdin.buffer.read()
+if image[:8] != b"\x89PNG\r\n\x1a\n":
+    sys.exit("Could not read emulator screenshot dimensions")
+print(*struct.unpack(">II", image[16:24]))
+'
 }
 
 tap_text() {
@@ -127,7 +138,8 @@ catalog_smoke() {
     capture home
     report_pass 'Home loaded live AniList catalog and rendered default artwork on the emulator.'
 
-    set -- $(screen_dims)
+    dimensions=$(screen_dims)
+    set -- $dimensions
     W=$1
     H=$2
 
@@ -209,7 +221,8 @@ catalog_smoke() {
 ensure_controls() {
     expected=$1
     if ! adb shell uiautomator dump "$window" >/dev/null 2>&1 || ! adb shell cat "$window" | grep -Fq "$expected"; then
-        set -- $(screen_dims)
+        dimensions=$(screen_dims)
+        set -- $dimensions
         adb shell input tap $(($1 / 2)) $(($2 / 2))
     fi
     wait_for_text "$expected"
