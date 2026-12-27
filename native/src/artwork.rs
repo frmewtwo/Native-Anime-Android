@@ -900,6 +900,23 @@ fn image(sizes: &[String], preferred: &str, path: Option<&str>) -> Option<String
     Some(format!("{CDN}{size}/{name}"))
 }
 
+fn is_tmdb_v3_api_key(token: &str) -> bool {
+    let trimmed = token.trim();
+    trimmed.len() == 32 && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn attach_tmdb_auth(
+    request: reqwest::RequestBuilder,
+    token: &str,
+) -> reqwest::RequestBuilder {
+    let trimmed = token.trim();
+    if is_tmdb_v3_api_key(trimmed) {
+        request.query(&[("api_key", trimmed)])
+    } else {
+        request.bearer_auth(trimmed)
+    }
+}
+
 async fn tmdb_with<T: serde::de::DeserializeOwned>(
     url: &str,
     token: &str,
@@ -908,11 +925,11 @@ async fn tmdb_with<T: serde::de::DeserializeOwned>(
 ) -> Result<T, CatalogError> {
     match custom {
         Some((client, budget)) => {
-            let request = client.get(url).bearer_auth(token).query(params);
+            let request = attach_tmdb_auth(client.get(url), token).query(params);
             network::json_with_budget(budget, request).await
         }
         None => {
-            let request = network::client()?.get(url).bearer_auth(token).query(params);
+            let request = attach_tmdb_auth(network::client()?.get(url), token).query(params);
             network::json(Origin::Tmdb, request).await
         }
     }
@@ -936,6 +953,15 @@ mod tests {
         assert!(reusable_poster(None));
         artwork.poster = Some("poster".to_owned());
         assert!(reusable_poster(Some(&artwork)));
+    }
+
+    #[test]
+    fn detects_tmdb_v3_api_key_vs_v4_bearer_token() {
+        assert!(is_tmdb_v3_api_key("0123456789abcdef0123456789abcdef"));
+        assert!(is_tmdb_v3_api_key("  0123456789ABCDEF0123456789abcdef  "));
+        assert!(!is_tmdb_v3_api_key("eyJhbGciOiJIUzI1NiJ9.payload.signature"));
+        assert!(!is_tmdb_v3_api_key("too-short"));
+        assert!(!is_tmdb_v3_api_key("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"));
     }
 
     #[test]

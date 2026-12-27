@@ -824,10 +824,10 @@ private fun HomeHeroShowcase(
     val effectiveMotion = LocalStillMotionEnabled.current
     val screen = LocalConfiguration.current
     val isLandscape = screen.screenWidthDp > screen.screenHeightDp
-    val artworkHeight = if (isLandscape) {
-        (screen.screenHeightDp * 0.44f).dp.coerceIn(170.dp, 240.dp)
+    val heroHeight = if (isLandscape) {
+        (screen.screenHeightDp * 0.72f).dp.coerceIn(260.dp, 360.dp)
     } else {
-        (screen.screenHeightDp * 0.37f).dp.coerceIn(240.dp, 360.dp)
+        (screen.screenHeightDp * 0.58f).dp.coerceIn(420.dp, 560.dp)
     }
 
     val enhancements = remember(token, cacheClearEpoch) { mutableStateMapOf<UInt, Artwork>() }
@@ -839,7 +839,7 @@ private fun HomeHeroShowcase(
             Box(
                 Modifier
                     .fillMaxWidth()
-                    .height(artworkHeight)
+                    .height(heroHeight)
                     .background(
                         Brush.verticalGradient(
                             0f to palette.surfaceHigh,
@@ -938,108 +938,105 @@ private fun HomeHeroShowcase(
         Modifier
     }
 
-    Column(
+    Box(
         modifier = Modifier
             .fillMaxWidth()
+            .height(heroHeight)
             .then(swipeModifier),
     ) {
-        // Layer A & B & C: Single-active-artwork stage with stationary brand header & vertical fade into background.
-        Box(
-            Modifier
-                .fillMaxWidth()
-                .height(artworkHeight),
-        ) {
-            AnimatedContent(
-                targetState = activeFeatured,
-                transitionSpec = {
-                    if (effectiveMotion) {
-                        (
-                            fadeIn(tween(340)) + scaleIn(
-                                initialScale = 1.04f,
-                                animationSpec = tween(420),
-                            )
-                            ) togetherWith fadeOut(tween(240))
-                    } else {
-                        EnterTransition.None togetherWith ExitTransition.None
-                    }
-                },
-                label = "Home hero artwork crossfade",
-            ) { item ->
-                val bannerFailed = failedBanners[item.id] == true
-                val safeBanner = item.bannerImage?.takeIf { !bannerFailed && it.startsWith("https://") }
-                val cover = item.coverImage?.best()
-                val backdrop = enhancements[item.id]?.backdrop
-                if (safeBanner == null && cover == null && backdrop == null) {
-                    Box(
-                        Modifier
-                            .fillMaxSize()
-                            .background(
-                                Brush.verticalGradient(
-                                    0f to palette.surfaceHighest,
-                                    1f to palette.background,
-                                ),
-                            ),
-                    )
+        AnimatedContent(
+            targetState = activeFeatured,
+            transitionSpec = {
+                if (effectiveMotion) {
+                    fadeIn(tween(260)) togetherWith fadeOut(tween(200))
                 } else {
-                    LayeredArtwork(
-                        base = safeBanner ?: cover,
-                        enhancement = backdrop,
-                        modifier = Modifier.fillMaxSize(),
-                        baseScale = ContentScale.Crop,
-                        baseAlignment = Alignment.TopCenter,
-                        onBaseError = {
-                            if (safeBanner != null) failedBanners[item.id] = true
-                        },
-                    )
+                    EnterTransition.None togetherWith ExitTransition.None
                 }
+            },
+            label = "Home hero artwork crossfade",
+        ) { item ->
+            val bannerFailed = failedBanners[item.id] == true
+            val safeBanner = item.bannerImage?.takeIf { !bannerFailed && it.startsWith("https://") }
+            val cover = item.coverImage?.best()
+            val backdrop = enhancements[item.id]?.backdrop
+            // Prefer tall cover artwork on portrait phones to avoid cropping landscape banners to empty sky.
+            val primaryArt = if (isLandscape) {
+                safeBanner ?: cover
+            } else {
+                cover ?: safeBanner
             }
-
-            // Top status bar scrim + clean vertical dissolve into palette.background.
-            Box(
-                Modifier
-                    .matchParentSize()
-                    .background(
-                        Brush.verticalGradient(
-                            0f to Color(0xBA090D0F),
-                            0.18f to Color(0x78090D0F),
-                            0.40f to Color.Transparent,
-                            0.62f to palette.background.copy(alpha = 0.55f),
-                            0.88f to palette.background.copy(alpha = 0.92f),
-                            1f to palette.background,
+            val enhancementArt = if (isLandscape) backdrop else null
+            if (primaryArt == null && enhancementArt == null) {
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .background(
+                            Brush.verticalGradient(
+                                0f to palette.surfaceHighest,
+                                1f to palette.background,
+                            ),
                         ),
-                    ),
-            )
-
-            // A: Stationary brand bar — never moves horizontally.
-            HomeBrandHeader(
-                refreshing = loading,
-                onRefresh = onRefresh,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .statusBarsPadding()
-                    .displayCutoutPadding()
-                    .padding(start = 20.dp, end = 12.dp, top = 8.dp)
-                    .align(Alignment.TopStart),
-            )
+                )
+            } else {
+                LayeredArtwork(
+                    base = primaryArt,
+                    enhancement = enhancementArt,
+                    modifier = Modifier.fillMaxSize(),
+                    baseScale = ContentScale.Crop,
+                    baseAlignment = Alignment.TopCenter,
+                    onBaseError = {
+                        if (!isLandscape && cover != null) {
+                            // no-op; fallback already handled by AsyncImage
+                        } else if (safeBanner != null) {
+                            failedBanners[item.id] = true
+                        }
+                    },
+                )
+            }
         }
 
-        // D & E & F: Separate title, metadata, actions BELOW the artwork (never overlaid on top of artwork).
+        // Top status bar scrim + smooth lower vignette blending seamlessly into palette.background.
+        Box(
+            Modifier
+                .matchParentSize()
+                .background(
+                    Brush.verticalGradient(
+                        0f to Color(0xBA090D0F),
+                        0.18f to Color(0x52090D0F),
+                        0.38f to Color.Transparent,
+                        0.58f to palette.background.copy(alpha = 0.42f),
+                        0.78f to palette.background.copy(alpha = 0.86f),
+                        1f to palette.background,
+                    ),
+                ),
+        )
+
+        // Stationary brand bar — never moves horizontally when swiping hero slides.
+        HomeBrandHeader(
+            refreshing = loading,
+            onRefresh = onRefresh,
+            modifier = Modifier
+                .fillMaxWidth()
+                .statusBarsPadding()
+                .displayCutoutPadding()
+                .padding(start = 20.dp, end = 12.dp, top = 8.dp)
+                .align(Alignment.TopStart),
+        )
+
+        // Zangetsu-inspired centered lower hero cluster: logo/title, compact metadata, actions, pagination dots.
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(palette.background)
-                .padding(start = 20.dp, end = 20.dp, top = 4.dp, bottom = 6.dp),
+                .align(Alignment.BottomCenter)
+                .padding(start = 24.dp, end = 24.dp, bottom = 14.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             AnimatedContent(
                 targetState = activeFeatured,
                 transitionSpec = {
                     if (effectiveMotion) {
-                        (
-                            fadeIn(tween(220)) + slideInVertically(tween(220)) { it / 6 }
-                            ) togetherWith (
-                            fadeOut(tween(140)) + slideOutVertically(tween(140)) { -it / 8 }
-                            )
+                        fadeIn(tween(220)) togetherWith fadeOut(tween(150))
                     } else {
                         EnterTransition.None togetherWith ExitTransition.None
                     }
@@ -1052,85 +1049,96 @@ private fun HomeHeroShowcase(
                     episodeCount = featured.episodes?.toInt(),
                     genres = featured.genres,
                 )
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
                     HeroTitle(
                         title = featured.title.display(),
                         logo = enhancements[featured.id]?.logo,
-                        logoModifier = Modifier.fillMaxWidth(.76f).height(56.dp),
+                        logoModifier = Modifier.fillMaxWidth(.72f).height(62.dp),
+                        contentAlignment = Alignment.Center,
                     ) { title ->
-                        Label(
+                        BasicText(
                             text = title,
-                            size = if (isLandscape) 24 else 28,
+                            style = TextStyle(
+                                color = palette.ink,
+                                fontSize = if (isLandscape) 24.sp else 28.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                textAlign = TextAlign.Center,
+                                lineHeight = if (isLandscape) 28.sp else 33.sp,
+                            ),
                             maxLines = 2,
-                            weight = FontWeight.SemiBold,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                     if (metadata.isNotEmpty()) {
-                        Label(metadata, size = 13, muted = true, maxLines = 1)
+                        BasicText(
+                            text = metadata,
+                            style = TextStyle(
+                                color = palette.muted,
+                                fontSize = 13.sp,
+                                textAlign = TextAlign.Center,
+                            ),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                 }
             }
 
-            // Actions BELOW artwork — decoupled from anime.episodes != null.
             val canWatch = activeFeatured.status?.equals("NOT_YET_RELEASED", ignoreCase = true) != true
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    if (canWatch) {
-                        StillSplitButton(
-                            text = activeWatchLabel,
-                            glyph = AlphaIcon.Play,
-                            primary = true,
-                            solo = false,
-                            onClick = { watch(activeFeatured.id, activeResume?.episodeKey) },
-                        )
-                    }
+                if (canWatch) {
                     StillSplitButton(
-                        text = "Details",
-                        glyph = AlphaIcon.Right,
-                        primary = !canWatch,
-                        solo = !canWatch,
-                        trailingIcon = true,
-                        onClick = { open(activeFeatured.id) },
+                        text = activeWatchLabel,
+                        glyph = AlphaIcon.Play,
+                        primary = true,
+                        solo = false,
+                        onClick = { watch(activeFeatured.id, activeResume?.episodeKey) },
                     )
                 }
+                StillSplitButton(
+                    text = "Details",
+                    glyph = AlphaIcon.Right,
+                    primary = !canWatch,
+                    solo = !canWatch,
+                    trailingIcon = true,
+                    onClick = { open(activeFeatured.id) },
+                )
+            }
 
-                if (featuredList.size > 1) {
-                    Row(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(percent = 50))
-                            .background(palette.surfaceHigh)
-                            .border(1.dp, palette.border, RoundedCornerShape(percent = 50))
-                            .padding(horizontal = 10.dp, vertical = 7.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        repeat(featuredList.size) { index ->
-                            val active = safeIndex == index
-                            val dotWidth by animateDpAsState(
-                                targetValue = if (active) 18.dp else 6.dp,
-                                animationSpec = if (effectiveMotion) StillMotion.dpSpatial else tween(0),
-                                label = "Hero indicator width",
-                            )
-                            Box(
-                                Modifier
-                                    .height(6.dp)
-                                    .width(dotWidth)
-                                    .clip(CircleShape)
-                                    .background(if (active) palette.accent else palette.subtle.copy(alpha = 0.55f))
-                                    .clickable(role = Role.Tab) {
-                                        if (safeIndex != index) {
-                                            if (hapticsEnabled) {
-                                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            }
-                                            activeIndex = index
+            if (featuredList.size > 1) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    repeat(featuredList.size) { index ->
+                        val active = safeIndex == index
+                        val dotWidth by animateDpAsState(
+                            targetValue = if (active) 18.dp else 6.dp,
+                            animationSpec = if (effectiveMotion) StillMotion.dpSpatial else tween(0),
+                            label = "Hero indicator width",
+                        )
+                        Box(
+                            Modifier
+                                .height(6.dp)
+                                .width(dotWidth)
+                                .clip(CircleShape)
+                                .background(if (active) palette.accent else palette.subtle.copy(alpha = 0.55f))
+                                .clickable(role = Role.Tab) {
+                                    if (safeIndex != index) {
+                                        if (hapticsEnabled) {
+                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                         }
-                                    },
-                            )
-                        }
+                                        activeIndex = index
+                                    }
+                                },
+                        )
                     }
                 }
             }
