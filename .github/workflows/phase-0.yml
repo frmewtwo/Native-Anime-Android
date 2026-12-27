@@ -100,6 +100,7 @@ jobs:
           cd app/build/outputs/apk/smoke
           mv app-smoke.apk still-phase-3-arm64.apk
           sha256sum still-phase-3-arm64.apk > SHA256SUMS
+          printf '::notice title=Verified ARM64 APK SHA-256::%s\n' "$(cut -d ' ' -f 1 SHA256SUMS)"
           {
             printf '### Signed ARM64 smoke APK\n\n'
             printf 'Rust checks, Kotlin unit tests, lint, APK signature, ZIP and ELF 16 KiB alignment, and native dependencies passed.\n\n'
