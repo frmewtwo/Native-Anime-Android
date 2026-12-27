@@ -1782,33 +1782,91 @@ private fun PlayerSubtitleStyleSheet(
     onChange: (SubtitleStyleConfig) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val palette = LocalStillPalette.current
     PlayerSheet(onDismiss = onDismiss) {
-        SheetHeader("Subtitle appearance", onDismiss)
+        SheetHeader("Subtitle Studio", onDismiss)
         Column(
             Modifier.fillMaxWidth().weight(1f, fill = false).verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            BasicText("Size", style = TextStyle(color = palette.muted, fontSize = 13.sp))
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                SubtitleSizePreset.entries.forEach { size ->
-                    SheetPillButton(size.label, style.size == size) { onChange(style.copy(size = size)) }
-                }
-            }
-            BasicText("Color", style = TextStyle(color = palette.muted, fontSize = 13.sp))
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                SubtitleColorPreset.entries.forEach { color ->
-                    SheetPillButton(color.label, style.color == color) { onChange(style.copy(color = color)) }
-                }
-            }
-            BasicText("Edge", style = TextStyle(color = palette.muted, fontSize = 13.sp))
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                SubtitleEdgePreset.entries.forEach { edge ->
-                    SheetPillButton(edge.label, style.edge == edge) { onChange(style.copy(edge = edge)) }
+            SubtitleStudioControls(style, onChange)
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun SubtitleStudioControls(style: SubtitleStyleConfig, onChange: (SubtitleStyleConfig) -> Unit) {
+    val palette = LocalStillPalette.current
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Box(
+            Modifier.fillMaxWidth().height(112.dp).clip(RoundedCornerShape(16.dp))
+                .background(palette.surfaceHigh).border(1.dp, palette.border, RoundedCornerShape(16.dp))
+                .padding(bottom = (7 + 100 * style.bottomMargin).dp, start = 8.dp, end = 8.dp),
+            contentAlignment = Alignment.BottomCenter,
+        ) {
+            BasicText(
+                "Even still frames carry momentum.",
+                modifier = Modifier.background(Color(style.backgroundArgb)).padding(horizontal = 5.dp, vertical = 2.dp),
+                style = TextStyle(
+                    color = Color(style.color.argb),
+                    fontSize = (16f * style.fontScale).sp,
+                    fontWeight = FontWeight.Medium,
+                    shadow = if (style.edge == SubtitleEdgePreset.None) null else
+                        androidx.compose.ui.graphics.Shadow(Color.Black, blurRadius = 4f),
+                ),
+            )
+        }
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            SubtitleStudioPreset.entries.forEach { preset ->
+                SheetPillButton(preset.label, false) {
+                    onChange(preset.style.copy(autoPairForcedSigns = style.autoPairForcedSigns, delayMs = style.delayMs))
                 }
             }
         }
+        SubtitleStudioSlider("Font size", style.fontScale, 0.7f..1.6f) { onChange(style.copy(fontScale = it)) }
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            SubtitleColorPreset.entries.forEach { color ->
+                Box(
+                    Modifier.size(42.dp).clip(CircleShape).background(Color(color.argb))
+                        .border(if (style.color == color) 3.dp else 1.dp, palette.accent, CircleShape)
+                        .semantics { contentDescription = color.label; selected = style.color == color }
+                        .clickable(role = Role.RadioButton) { onChange(style.copy(color = color)) },
+                )
+            }
+        }
+        StillSegmentedGroup(
+            options = SubtitleEdgePreset.entries.filter { it != SubtitleEdgePreset.BackgroundBox },
+            selected = style.edge,
+            labelOf = { it.label },
+            onSelect = { onChange(style.copy(edge = it)) },
+        )
+        SubtitleStudioSlider("Background box", style.boxOpacity, 0f..1f) { onChange(style.copy(boxOpacity = it)) }
+        SubtitleStudioSlider("Bottom margin", style.bottomMargin, 0f..0.25f) { onChange(style.copy(bottomMargin = it)) }
+        StillSwitchRow("Auto-pair forced signs", checked = style.autoPairForcedSigns,
+            subtitle = "Pairs signs with dialogue in libmpv", onCheckedChange = { onChange(style.copy(autoPairForcedSigns = it)) })
+        StillSwitchRow("Override ASS styles", checked = style.overrideAssStyles,
+            onCheckedChange = { onChange(style.copy(overrideAssStyles = it)) })
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            BasicText("Delay  ${style.delayMs} ms", Modifier.weight(1f), style = TextStyle(color = palette.ink, fontSize = 14.sp))
+            SheetPillButton("−50 ms", false) { onChange(style.copy(delayMs = (style.delayMs - 50).coerceAtLeast(-5000))) }
+            SheetPillButton("+50 ms", false) { onChange(style.copy(delayMs = (style.delayMs + 50).coerceAtMost(5000))) }
+        }
     }
+}
+
+@Composable
+private fun SubtitleStudioSlider(
+    label: String,
+    value: Float,
+    range: ClosedFloatingPointRange<Float>,
+    onChange: (Float) -> Unit,
+) {
+    BasicText(label, style = TextStyle(color = LocalStillPalette.current.ink, fontSize = 14.sp))
+    StillExpressiveSlider(
+        value = value,
+        valueRange = range,
+        onValueChange = onChange,
+        modifier = Modifier.fillMaxWidth().semantics { contentDescription = label },
+    )
 }
 
 @Composable
@@ -1927,7 +1985,7 @@ internal fun PlayerEngineSheet(
                 TrackOptionRow(
                     label = PlayerEngineKind.LibMpv.label,
                     detail = decoderName?.takeIf { activeEngine == PlayerEngineKind.LibMpv }
-                        ?: "Native LGPL libmpv engine for ASS/MKV compatibility",
+                        ?: "Spyou-MPV backend for ASS and MKV playback",
                     selected = activeEngine == PlayerEngineKind.LibMpv,
                     onClick = { onSelectEngine(PlayerEngineKind.LibMpv) },
                 )
@@ -1986,7 +2044,10 @@ internal fun PlayerTracksSheet(
                         snapshot.textTracks.forEach { option ->
                             TrackOptionRow(
                                 label = option.label,
-                                detail = option.language?.takeIf { !it.equals(option.label, ignoreCase = true) },
+                                detail = listOfNotNull(
+                                    option.language?.takeIf { !it.equals(option.label, ignoreCase = true) },
+                                    option.subtitleRole.badge.takeIf(String::isNotBlank),
+                                ).joinToString(" · ").takeIf(String::isNotBlank),
                                 selected = option.selected,
                                 onClick = { onSelectTrack(option) },
                             )

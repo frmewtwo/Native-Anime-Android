@@ -92,6 +92,7 @@ std::string serializeTrackListNode(const mpv_node& root) {
         std::string codec;
         bool selected = false;
         bool isDefault = false;
+        bool forced = false;
         bool external = false;
 
         for (int j = 0; j < item.u.list->num; ++j) {
@@ -112,6 +113,8 @@ std::string serializeTrackListNode(const mpv_node& root) {
                 selected = val.u.flag != 0;
             } else if (std::strcmp(key, "default") == 0 && val.format == MPV_FORMAT_FLAG) {
                 isDefault = val.u.flag != 0;
+            } else if (std::strcmp(key, "forced") == 0 && val.format == MPV_FORMAT_FLAG) {
+                forced = val.u.flag != 0;
             } else if (std::strcmp(key, "external") == 0 && val.format == MPV_FORMAT_FLAG) {
                 external = val.u.flag != 0;
             }
@@ -129,6 +132,7 @@ std::string serializeTrackListNode(const mpv_node& root) {
             << "\"codec\":"; appendJsonEscaped(out, codec.c_str()); out << ','
             << "\"selected\":" << (selected ? "true" : "false") << ','
             << "\"default\":" << (isDefault ? "true" : "false") << ','
+            << "\"forced\":" << (forced ? "true" : "false") << ','
             << "\"external\":" << (external ? "true" : "false")
             << '}';
     }
@@ -339,7 +343,8 @@ Java_dev_nativeanime_alpha_MpvEngineBridge_nativeHasPlaybackSymbols(JNIEnv* /*en
 }
 
 extern "C" JNIEXPORT jlong JNICALL
-Java_dev_nativeanime_alpha_MpvNative_nativeCreate(JNIEnv* env, jclass /*clazz*/, jobject callbackTarget) {
+Java_dev_nativeanime_alpha_MpvNative_nativeCreate(JNIEnv* env, jclass /*clazz*/, jobject callbackTarget,
+                                                   jstring configDir) {
     if (callbackTarget == nullptr) return 0;
 
     if (g_jvm == nullptr) {
@@ -373,10 +378,18 @@ Java_dev_nativeanime_alpha_MpvNative_nativeCreate(JNIEnv* env, jclass /*clazz*/,
         return 0;
     }
 
+    if (configDir != nullptr) {
+        const char* path = env->GetStringUTFChars(configDir, nullptr);
+        if (path != nullptr) {
+            mpv_set_option_string(ctx, "sub-fonts-dir", path);
+            env->ReleaseStringUTFChars(configDir, path);
+        }
+    }
     mpv_set_option_string(ctx, "vo", "null");
     mpv_set_option_string(ctx, "gpu-context", "android");
     mpv_set_option_string(ctx, "opengl-es", "yes");
-    mpv_set_option_string(ctx, "hwdec", "mediacodec,mediacodec-copy");
+    mpv_set_option_string(ctx, "hwdec", "mediacodec");
+    mpv_set_option_string(ctx, "video-sync", "audio");
     mpv_set_option_string(ctx, "ao", "audiotrack,opensles");
     mpv_set_option_string(ctx, "keep-open", "yes");
     mpv_set_option_string(ctx, "ytdl", "no");
@@ -384,6 +397,9 @@ Java_dev_nativeanime_alpha_MpvNative_nativeCreate(JNIEnv* env, jclass /*clazz*/,
     mpv_set_option_string(ctx, "config", "no");
     mpv_set_option_string(ctx, "load-scripts", "no");
     mpv_set_option_string(ctx, "sub-auto", "no");
+    mpv_set_option_string(ctx, "sub-use-margins", "yes");
+    mpv_set_option_string(ctx, "vd-lavc-film-grain", "cpu");
+    mpv_set_option_string(ctx, "demuxer-lavf-o", "protocol_whitelist=[file,crypto,data,http,https,tcp,tls]");
     mpv_set_option_string(ctx, "tls-verify", "yes");
     mpv_set_option_string(ctx, "demuxer-max-bytes", "33554432");
     mpv_set_option_string(ctx, "demuxer-max-back-bytes", "16777216");
@@ -395,6 +411,8 @@ Java_dev_nativeanime_alpha_MpvNative_nativeCreate(JNIEnv* env, jclass /*clazz*/,
         return 0;
     }
 
+    const char* fastProfile[] = {"apply-profile", "fast", nullptr};
+    mpv_command(ctx, fastProfile);
     mpv_request_log_messages(ctx, "error");
     mpv_observe_property(ctx, 1, "pause", MPV_FORMAT_FLAG);
     mpv_observe_property(ctx, 2, "paused-for-cache", MPV_FORMAT_FLAG);
@@ -410,6 +428,7 @@ Java_dev_nativeanime_alpha_MpvNative_nativeCreate(JNIEnv* env, jclass /*clazz*/,
     mpv_observe_property(ctx, 12, "aid", MPV_FORMAT_STRING);
     mpv_observe_property(ctx, 13, "sid", MPV_FORMAT_STRING);
     mpv_observe_property(ctx, 14, "sub-text", MPV_FORMAT_STRING);
+    mpv_observe_property(ctx, 15, "container-fps", MPV_FORMAT_DOUBLE);
 
     auto* instance = new StillMpvInstance();
     instance->ctx = ctx;
@@ -438,7 +457,7 @@ Java_dev_nativeanime_alpha_MpvNative_nativeAttachSurface(JNIEnv* env, jclass /*c
     int64_t wid = static_cast<int64_t>(reinterpret_cast<intptr_t>(newRef));
     mpv_set_property(instance->ctx, "wid", MPV_FORMAT_INT64, &wid);
     mpv_set_property_string(instance->ctx, "force-window", "yes");
-    mpv_set_property_string(instance->ctx, "vo", "gpu");
+    mpv_set_property_string(instance->ctx, "vo", "gpu-next");
 
     if (oldRef != nullptr) {
         env->DeleteGlobalRef(oldRef);

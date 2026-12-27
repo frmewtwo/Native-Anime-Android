@@ -466,6 +466,7 @@ internal object StillExtensionController {
     suspend fun clearCache(context: Context) = withContext(Dispatchers.IO) {
         ensureInitialized(context)
         runCatching { clearExtensionCache() }
+        runCatching { StillDatabase.get(context).clearEpisodeCatalog() }
         ProviderCatalog.invalidateAvailability()
         _statusMessage.value = "Extension cache cleared"
         refreshState(context)
@@ -509,14 +510,14 @@ internal object StillExtensionController {
             preferredQuality = preferredQuality,
             serverId = null,
         )
-        if (onUpdate != null) {
+        if (onUpdate != null || requiredEpisodeId != null || forceRefresh) {
             discoverExtensionSourcesProgressively(
                 ProgressiveDiscoveryRequest(
                     requestKey, preferredProviderId, query, episodeNumber, preferences, priority,
                     requiredEpisodeId, forceRefresh,
                 ),
                 object : ExtensionDiscoveryListener {
-                    override fun onProviderResult(update: DiscoveryUpdate) = onUpdate(update)
+                    override fun onProviderResult(update: DiscoveryUpdate) { onUpdate?.invoke(update) }
                 },
             )
         } else {

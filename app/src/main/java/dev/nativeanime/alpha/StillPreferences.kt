@@ -143,7 +143,7 @@ internal class StillPreferencesStore internal constructor(
         updatePlaybackPreferences { it.copy(preferredSubtitle = languageCode.trim()) }
 
     fun setSubtitleSize(size: SubtitleSizePreset) =
-        updatePlaybackPreferences { it.copy(subtitleStyle = it.subtitleStyle.copy(size = size)) }
+        updatePlaybackPreferences { it.copy(subtitleStyle = it.subtitleStyle.copy(size = size, fontScale = size.mpvSubScale.toFloat())) }
 
     fun setSubtitleColor(color: SubtitleColorPreset) =
         updatePlaybackPreferences { it.copy(subtitleStyle = it.subtitleStyle.copy(color = color)) }
@@ -152,7 +152,7 @@ internal class StillPreferencesStore internal constructor(
         updatePlaybackPreferences { it.copy(subtitleStyle = it.subtitleStyle.copy(edge = edge)) }
 
     fun setSubtitleStyle(style: SubtitleStyleConfig) =
-        updatePlaybackPreferences { it.copy(subtitleStyle = style) }
+        updatePlaybackPreferences { it.copy(subtitleStyle = style.sanitized()) }
 
     fun updatePlaybackPreferences(transform: (StillPlaybackPreferences) -> StillPlaybackPreferences) {
         val next = normalizePlaybackPreferences(transform(playbackPreferencesFlow.value))
@@ -294,6 +294,10 @@ internal class StillPreferencesStore internal constructor(
         val subSizeKey = playbackPrefs.getString(KEY_SUBTITLE_SIZE, defaults.subtitleStyle.size.key)
         val subColorKey = playbackPrefs.getString(KEY_SUBTITLE_COLOR, defaults.subtitleStyle.color.key)
         val subEdgeKey = playbackPrefs.getString(KEY_SUBTITLE_EDGE, defaults.subtitleStyle.edge.key)
+        val subSize = SubtitleSizePreset.entries.firstOrNull { it.key.equals(subSizeKey, true) }
+            ?: defaults.subtitleStyle.size
+        val subEdge = SubtitleEdgePreset.entries.firstOrNull { it.key == subEdgeKey }
+            ?: defaults.subtitleStyle.edge
 
         return normalizePlaybackPreferences(
             StillPlaybackPreferences(
@@ -313,16 +317,17 @@ internal class StillPreferencesStore internal constructor(
                 preferredAudio = audio,
                 preferredSubtitle = subtitle,
                 subtitleStyle = SubtitleStyleConfig(
-                    size = SubtitleSizePreset.entries.firstOrNull {
-                        it.key.equals(subSizeKey, ignoreCase = true)
-                    } ?: defaults.subtitleStyle.size,
-                    color = SubtitleColorPreset.entries.firstOrNull {
-                        it.key.equals(subColorKey, ignoreCase = true)
-                    } ?: defaults.subtitleStyle.color,
-                    edge = SubtitleEdgePreset.entries.firstOrNull {
-                        it.key.equals(subEdgeKey, ignoreCase = true)
-                    } ?: defaults.subtitleStyle.edge,
-                ),
+                    size = subSize,
+                    color = SubtitleColorPreset.entries.firstOrNull { it.key == subColorKey }
+                        ?: defaults.subtitleStyle.color,
+                    edge = if (subEdge == SubtitleEdgePreset.BackgroundBox) SubtitleEdgePreset.None else subEdge,
+                    fontScale = playbackPrefs.getFloat(KEY_SUBTITLE_SCALE, subSize.mpvSubScale.toFloat()),
+                    boxOpacity = playbackPrefs.getFloat(KEY_SUBTITLE_BOX, if (subEdge == SubtitleEdgePreset.BackgroundBox) 0.6f else 0f),
+                    bottomMargin = playbackPrefs.getFloat(KEY_SUBTITLE_MARGIN, defaults.subtitleStyle.bottomMargin),
+                    autoPairForcedSigns = playbackPrefs.getBoolean(KEY_SUBTITLE_PAIR, defaults.subtitleStyle.autoPairForcedSigns),
+                    overrideAssStyles = playbackPrefs.getBoolean(KEY_SUBTITLE_ASS, defaults.subtitleStyle.overrideAssStyles),
+                    delayMs = playbackPrefs.getInt(KEY_SUBTITLE_DELAY, defaults.subtitleStyle.delayMs),
+                ).sanitized(),
             ),
         )
     }
@@ -345,6 +350,12 @@ internal class StillPreferencesStore internal constructor(
             .putString(KEY_SUBTITLE_SIZE, prefs.subtitleStyle.size.key)
             .putString(KEY_SUBTITLE_COLOR, prefs.subtitleStyle.color.key)
             .putString(KEY_SUBTITLE_EDGE, prefs.subtitleStyle.edge.key)
+            .putFloat(KEY_SUBTITLE_SCALE, prefs.subtitleStyle.fontScale)
+            .putFloat(KEY_SUBTITLE_BOX, prefs.subtitleStyle.boxOpacity)
+            .putFloat(KEY_SUBTITLE_MARGIN, prefs.subtitleStyle.bottomMargin)
+            .putBoolean(KEY_SUBTITLE_PAIR, prefs.subtitleStyle.autoPairForcedSigns)
+            .putBoolean(KEY_SUBTITLE_ASS, prefs.subtitleStyle.overrideAssStyles)
+            .putInt(KEY_SUBTITLE_DELAY, prefs.subtitleStyle.delayMs)
             .apply()
         playbackPreferencesFlow.value = prefs
     }
@@ -390,6 +401,12 @@ internal class StillPreferencesStore internal constructor(
         private const val KEY_SUBTITLE_SIZE = "subtitle_size"
         private const val KEY_SUBTITLE_COLOR = "subtitle_color"
         private const val KEY_SUBTITLE_EDGE = "subtitle_edge"
+        private const val KEY_SUBTITLE_SCALE = "subtitle_scale"
+        private const val KEY_SUBTITLE_BOX = "subtitle_box_opacity"
+        private const val KEY_SUBTITLE_MARGIN = "subtitle_bottom_margin"
+        private const val KEY_SUBTITLE_PAIR = "subtitle_auto_pair"
+        private const val KEY_SUBTITLE_ASS = "subtitle_override_ass"
+        private const val KEY_SUBTITLE_DELAY = "subtitle_delay_ms"
 
         private val VALID_QUALITIES = setOf("auto", "1080p", "720p", "480p")
         private val VALID_SEEK_INTERVALS = setOf(5, 10, 15, 30)

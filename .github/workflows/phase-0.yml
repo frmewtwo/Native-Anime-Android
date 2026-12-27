@@ -163,7 +163,7 @@ jobs:
           categories = {
               'JNI passed': r'PASS: Minified APK launched and Kotlin received protocol 1',
               'Media3 passed': r'PASS: Media3 displayed moving video',
-              'libmpv passed': r'PASS: Native LGPL libmpv displayed moving video',
+              'libmpv passed': r'PASS: (?:Native LGPL libmpv|Spyou-MPV) displayed moving video',
               'JNI status wait failed': r'FAIL: (?:timed out waiting for|emulator disconnected while waiting for):? Native bindings ready',
               'Media3 status wait failed': r'FAIL: (?:timed out waiting for|emulator disconnected while waiting for):? text="Media3',
               'libmpv status wait failed': r'FAIL: (?:timed out waiting for|emulator disconnected while waiting for):? text="libmpv',
@@ -225,15 +225,13 @@ jobs:
         run: |
           cargo install cargo-ndk --version 4.1.2 --locked --debug
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends ffmpeg ninja-build nasm gperf autopoint autoconf automake libtool pkg-config cmake python3-pip
-          sudo python3 -m pip install --break-system-packages --upgrade 'meson>=1.6.0' glad2 jinja2 docutils
-          meson --version
-      - name: Cache libmpv ARM64 prefix
+          sudo apt-get install -y --no-install-recommends ffmpeg ninja-build pkg-config cmake
+      - name: Cache libmpv ARM64 inputs
         if: github.event_name != 'workflow_dispatch' || inputs.host_checks_only == false
         id: restore_mpv_arm64
         uses: actions/cache/restore@v4
         with:
-          path: native/mpv/prefix/arm64-v8a
+          path: native/mpv/build/spyou-0.2.2/arm64-v8a/*.aar
           key: libmpv-arm64-${{ hashFiles('scripts/build-mpv.sh') }}
       - name: Generate bindings and ARM64 libraries
         id: build_native_arm64
@@ -242,17 +240,17 @@ jobs:
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
           export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
           scripts/build-native.sh arm64-v8a
-      - name: Save verified libmpv ARM64 prefix
+      - name: Save verified libmpv ARM64 inputs
         if: steps.build_native_arm64.outcome == 'success' && steps.restore_mpv_arm64.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
-          path: native/mpv/prefix/arm64-v8a
+          path: native/mpv/build/spyou-0.2.2/arm64-v8a/*.aar
           key: ${{ steps.restore_mpv_arm64.outputs.cache-primary-key }}
       - name: Run unit tests, assemble and verify minified ARM64 APK
         if: github.event_name != 'workflow_dispatch' || inputs.host_checks_only == false
         run: |
           scripts/make-playback-fixtures.sh
-          ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleSmoke :app:lintSmoke
+          ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleDebugAndroidTest :app:assembleSmoke :app:lintSmoke
           scripts/verify-apk.sh app/build/outputs/apk/smoke/app-smoke.apk
           cd app/build/outputs/apk/smoke
           mv app-smoke.apk still-phase-3-arm64.apk
@@ -295,14 +293,12 @@ jobs:
         run: |
           cargo install cargo-ndk --version 4.1.2 --locked --debug
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends ffmpeg ninja-build nasm gperf autopoint autoconf automake libtool pkg-config cmake python3-pip
-          sudo python3 -m pip install --break-system-packages --upgrade 'meson>=1.6.0' glad2 jinja2 docutils
-          meson --version
-      - name: Cache libmpv x86_64 prefix
+          sudo apt-get install -y --no-install-recommends ffmpeg ninja-build pkg-config cmake
+      - name: Cache libmpv x86_64 inputs
         id: restore_mpv_x86
         uses: actions/cache/restore@v4
         with:
-          path: native/mpv/prefix/x86_64
+          path: native/mpv/build/spyou-0.2.2/x86_64/*.aar
           key: libmpv-x86_64-${{ hashFiles('scripts/build-mpv.sh') }}
       - name: Generate bindings and x86_64 libraries
         id: build_native_x86
@@ -310,11 +306,11 @@ jobs:
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
           export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
           scripts/build-native.sh x86_64
-      - name: Save verified libmpv x86_64 prefix
+      - name: Save verified libmpv x86_64 inputs
         if: steps.build_native_x86.outcome == 'success' && steps.restore_mpv_x86.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
-          path: native/mpv/prefix/x86_64
+          path: native/mpv/build/spyou-0.2.2/x86_64/*.aar
           key: ${{ steps.restore_mpv_x86.outputs.cache-primary-key }}
       - name: Assemble minified emulator APK
         run: |

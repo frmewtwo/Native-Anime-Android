@@ -150,7 +150,7 @@ class ExtensionPolicyTest {
         val slowStarted = kotlinx.coroutines.CompletableDeferred<Unit>()
         val slowCancelled = kotlinx.coroutines.CompletableDeferred<Unit>()
         val gateway = object : ProviderCatalog.ExtensionGateway {
-            override suspend fun listEnabledProviders() = listOf("slow" to "Slow", "fast" to "Fast")
+            override suspend fun listEnabledProviders() = listOf("slow" to "Slow", "second-slow" to "Second Slow", "fast" to "Fast")
 
             override suspend fun loadEpisodes(
                 providerId: String,
@@ -164,6 +164,7 @@ class ExtensionPolicyTest {
                         slowCancelled.complete(Unit)
                     }
                 }
+                if (providerId == "second-slow") kotlinx.coroutines.awaitCancellation()
                 slowStarted.await()
                 return Result.success(listOf(uniffi.native_anime_core.ExtensionEpisode(
                     id = "episode-1",
@@ -183,6 +184,18 @@ class ExtensionPolicyTest {
 
         assertEquals("fast", result.activeProviderId)
         assertTrue(slowCancelled.isCompleted)
+    }
+
+    @Test
+    fun refreshPreservesCachedEpisodesOnTransientFailure() {
+        val cached = ProviderAnimeAvailability(
+            PlaybackAvailabilityStatus.Available, "Cached",
+            episodes = listOf(ProviderEpisodeItem("episode-1", 1, "Pilot")),
+        )
+        val failed = ProviderAnimeAvailability(PlaybackAvailabilityStatus.RetryableError, "Try again")
+        val empty = ProviderAnimeAvailability(PlaybackAvailabilityStatus.Unavailable, "Disabled")
+        assertEquals(cached, ProviderCatalog.preserveStaleEpisodes(cached, failed))
+        assertEquals(empty, ProviderCatalog.preserveStaleEpisodes(cached, empty))
     }
 
     @Test

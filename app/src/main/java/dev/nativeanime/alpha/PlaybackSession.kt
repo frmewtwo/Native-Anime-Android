@@ -3,6 +3,7 @@ package dev.nativeanime.alpha
 import android.content.Context
 import android.os.Build
 import android.os.Bundle
+import android.os.Looper
 import android.util.Log
 import androidx.annotation.OptIn
 import androidx.compose.runtime.getValue
@@ -20,6 +21,10 @@ import androidx.media3.common.text.CueGroup
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.ForwardingRenderer
+import androidx.media3.exoplayer.Renderer
+import androidx.media3.exoplayer.text.TextOutput
+import androidx.media3.exoplayer.text.TextRenderer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -57,6 +62,9 @@ internal class PlaybackSession(
     private val diagnosticBuffer = PlaybackDiagnosticBuffer()
     private var openJob: Job? = null
     private var discoveryJob: Job? = null
+    private var prefetchJob: Job? = null
+    private var prefetchedEpisodeKey: String? = null
+    @Volatile private var subtitleDelayUs = 0L
     private var loadGeneration = 0
     private var playbackPrefs = StillPlaybackPreferences()
     private var configured = false
@@ -90,6 +98,7 @@ internal class PlaybackSession(
     var media3Player by mutableStateOf<ExoPlayer?>(null)
         private set
     var videoView: PlayerView? = null
+    var subtitleShadowView: androidx.media3.ui.SubtitleView? = null
     var availableSources by mutableStateOf<List<ExtensionSourceOption>>(emptyList())
         private set
     var selectedSourceId by mutableStateOf<String?>(null)
@@ -136,6 +145,7 @@ internal class PlaybackSession(
                     media3Transport.positionMs.longValue = engine.currentPosition.coerceAtLeast(0L)
                     media3Transport.bufferedPositionMs.longValue = engine.bufferedPosition.coerceAtLeast(0L)
                 }
+                maybePrefetchNextEpisode()
             }
         }
         scope.launch {
@@ -146,8 +156,46 @@ internal class PlaybackSession(
         }
     }
 
+    private fun maybePrefetchNextEpisode() {
+        if (!playbackPrefs.autoNext) return
+        val active = activeTransport
+        val duration = active.snapshot.durationMs
+        if (duration <= 0 || active.positionMs.longValue < duration * 0.85) return
+        val next = request.episodes.getOrNull(index + 1) ?: return
+        if (next.extensionProviderId == null || prefetchedEpisodeKey == next.key) return
+        prefetchedEpisodeKey = next.key
+        val prefs = playbackPrefs
+        prefetchJob = scope.launch {
+            try {
+                ProviderCatalog.resolveExtensionEpisode(
+                    context = context,
+                    request = request,
+                    episode = next,
+                    audioPreference = prefs.preferredAudio,
+                    preferredQuality = prefs.qualityPreference,
+                    preferredProviderId = providerPreference,
+                    priority = uniffi.native_anime_core.TaskPriority.LOW,
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // The foreground request retries normally when the next episode is opened.
+            }
+        }
+    }
+
     fun configure(prefs: StillPlaybackPreferences) {
         playbackPrefs = prefs
+        val delayUs = prefs.subtitleStyle.delayMs * 1000L
+        if (subtitleDelayUs != delayUs) {
+            subtitleDelayUs = delayUs
+            // Reset text renderer lookahead when the timing changes during playback.
+            media3Player?.let { it.seekTo(it.currentPosition) }
+        }
+        if (!prefs.autoNext) {
+            prefetchJob?.cancel()
+            prefetchedEpisodeKey = null
+        }
         if (configured) return
         configured = true
         fitMode = restored?.getString("fit")?.let { name -> PlayerFitMode.entries.find { it.name == name } }
@@ -338,6 +386,9 @@ internal class PlaybackSession(
         openJob = null
         discoveryJob?.cancel()
         discoveryJob = null
+        prefetchJob?.cancel()
+        prefetchJob = null
+        prefetchedEpisodeKey = null
         findingSources = false
         val engine = media3Player
         media3Player = null
@@ -603,8 +654,9 @@ internal class PlaybackSession(
                             ExternalPlaybackSubtitle(resolveMpvReadableUri(context, it), "en", "English", true)
                         })
                     }
-                    val caBundlePath = withContext(Dispatchers.IO) {
-                        MpvCaBundleExporter.export(context.cacheDir)?.absolutePath
+                    val (caBundlePath, mpvConfigDir) = withContext(Dispatchers.IO) {
+                        MpvCaBundleExporter.export(context.cacheDir)?.absolutePath to
+                            MpvSubtitleFontExporter.export(context)
                     }
                     if (generation != loadGeneration) return@launch
                     mpvTransport.loadMedia(
@@ -620,6 +672,7 @@ internal class PlaybackSession(
                         subtitleStyle = playbackPrefs.subtitleStyle,
                         fitMode = fitMode,
                         caBundlePath = caBundlePath,
+                        configDir = mpvConfigDir,
                     )
                     return@launch
                 }
@@ -629,8 +682,21 @@ internal class PlaybackSession(
                 media3Transport.positionMs.longValue = resumePositionMs
                 media3Transport.bufferedPositionMs.longValue = resumePositionMs
 
-                val renderers = DefaultRenderersFactory(context.applicationContext)
-                    .setEnableDecoderFallback(true)
+                val renderers = object : DefaultRenderersFactory(context.applicationContext) {
+                    override fun buildTextRenderers(
+                        context: Context,
+                        output: TextOutput,
+                        outputLooper: Looper,
+                        extensionRendererMode: Int,
+                        out: ArrayList<Renderer>,
+                    ) {
+                        out += object : ForwardingRenderer(TextRenderer(output, outputLooper)) {
+                            override fun render(positionUs: Long, elapsedRealtimeUs: Long) {
+                                super.render(positionUs - subtitleDelayUs, elapsedRealtimeUs)
+                            }
+                        }
+                    }
+                }.setEnableDecoderFallback(true)
                 if (Build.HARDWARE == "ranchu" && Build.SUPPORTED_ABIS.firstOrNull() == "x86_64") {
                     renderers.setMediaCodecSelector { mime, secure, tunneling ->
                         val decoders = MediaCodecSelector.DEFAULT.getDecoderInfos(mime, secure, tunneling)
@@ -765,6 +831,7 @@ internal class PlaybackSession(
 
                     override fun onCues(cueGroup: CueGroup) {
                         if (media3Player !== engine) return
+                        subtitleShadowView?.setCues(cueGroup.cues)
                         val count = cueGroup.cues.size
                         if (count > 0) {
                             val firstCue = !media3Transport.snapshot.captionReceived
@@ -823,7 +890,10 @@ internal class PlaybackSession(
                     }
 
                     override fun onTracksChanged(currentTracks: Tracks) {
-                        if (media3Player === engine) media3Transport.updateTracks(currentTracks)
+                        if (media3Player === engine) {
+                            media3Transport.updateTracks(currentTracks)
+                            media3Transport.applyPreferredSubtitleRole()
+                        }
                     }
 
                     override fun onPlayerError(failure: PlaybackException) {

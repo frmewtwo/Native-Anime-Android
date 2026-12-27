@@ -36,6 +36,7 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk.abiFilters += nativeAbi
     }
+    packaging.jniLibs.useLegacyPackaging = false
     buildFeatures.compose = true
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -67,6 +68,7 @@ android {
     sourceSets.maybeCreate("smoke").assets.directories +=
         layout.buildDirectory.dir("generated/playbackAssets").get().asFile.path
     sourceSets.named("main") {
+        assets.directories += layout.buildDirectory.dir("generated/native/assets").get().asFile.path
         jniLibs.directories += layout.buildDirectory.dir("generated/native/jniLibs").get().asFile.path
         kotlin.directories += layout.buildDirectory.dir("generated/native/kotlin").get().asFile.path
     }

@@ -187,7 +187,7 @@ internal object StillProgressPolicy {
             .take(maxRows)
     }
 
-    const val SCHEMA_VERSION = 2
+    const val SCHEMA_VERSION = 3
 
     val WATCHLIST_TABLE_SQL = """
         CREATE TABLE IF NOT EXISTS watchlist (
@@ -203,12 +203,21 @@ internal object StillProgressPolicy {
     const val WATCHLIST_INDEX_SQL =
         "CREATE INDEX IF NOT EXISTS idx_watchlist_added ON watchlist (added_at_ms DESC, anime_id DESC)"
 
+    const val EPISODE_CACHE_SQL = """
+        CREATE TABLE IF NOT EXISTS episode_catalog_cache (
+            cache_key TEXT PRIMARY KEY NOT NULL,
+            saved_at_ms INTEGER NOT NULL,
+            payload TEXT NOT NULL
+        )
+    """
+
     fun upgradeStatementsFor(oldVersion: Int, newVersion: Int): List<String> {
         val statements = ArrayList<String>()
         if (oldVersion < 2 && newVersion >= 2) {
             statements += WATCHLIST_TABLE_SQL
             statements += WATCHLIST_INDEX_SQL
         }
+        if (oldVersion < 3 && newVersion >= 3) statements += EPISODE_CACHE_SQL
         return statements
     }
 }
@@ -267,6 +276,7 @@ internal class StillDatabase private constructor(context: Context) :
         )
         db.execSQL(StillProgressPolicy.WATCHLIST_TABLE_SQL)
         db.execSQL(StillProgressPolicy.WATCHLIST_INDEX_SQL)
+        db.execSQL(StillProgressPolicy.EPISODE_CACHE_SQL)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -274,6 +284,40 @@ internal class StillDatabase private constructor(context: Context) :
         for (statement in StillProgressPolicy.upgradeStatementsFor(oldVersion, newVersion)) {
             db.execSQL(statement)
         }
+    }
+
+    fun readEpisodeCatalog(key: String, earliestSavedAtMs: Long): String? =
+        readableDatabase.query(
+            "episode_catalog_cache", arrayOf("payload"),
+            "cache_key = ? AND saved_at_ms >= ?", arrayOf(key, earliestSavedAtMs.toString()),
+            null, null, null,
+        ).use { if (it.moveToFirst()) it.getString(0) else null }
+
+    fun writeEpisodeCatalog(key: String, savedAtMs: Long, payload: String) {
+        synchronized(dbWriteLock) {
+            val db = writableDatabase
+            db.beginTransactionNonExclusive()
+            try {
+                db.insertWithOnConflict(
+                    "episode_catalog_cache", null, ContentValues().apply {
+                        put("cache_key", key)
+                        put("saved_at_ms", savedAtMs)
+                        put("payload", payload)
+                    }, SQLiteDatabase.CONFLICT_REPLACE,
+                )
+                db.execSQL(
+                    "DELETE FROM episode_catalog_cache WHERE cache_key IN " +
+                        "(SELECT cache_key FROM episode_catalog_cache ORDER BY saved_at_ms DESC, cache_key LIMIT -1 OFFSET 128)",
+                )
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
+        }
+    }
+
+    fun clearEpisodeCatalog() {
+        synchronized(dbWriteLock) { writableDatabase.delete("episode_catalog_cache", null, null) }
     }
 
     fun migrateLegacyPreferences(context: Context) {

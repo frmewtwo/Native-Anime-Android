@@ -148,8 +148,9 @@ internal enum class SubtitleEdgePreset(
     val key: String,
     val label: String,
 ) {
-    DropShadow("drop_shadow", "Drop shadow"),
+    DropShadow("drop_shadow", "Shadow"),
     Outline("outline", "Outline"),
+    Both("both", "Both"),
     BackgroundBox("background_box", "Background box"),
     None("none", "None"),
 }
@@ -159,7 +160,29 @@ internal data class SubtitleStyleConfig(
     val size: SubtitleSizePreset = SubtitleSizePreset.Medium,
     val color: SubtitleColorPreset = SubtitleColorPreset.White,
     val edge: SubtitleEdgePreset = SubtitleEdgePreset.DropShadow,
-)
+    val fontScale: Float = size.mpvSubScale.toFloat(),
+    val boxOpacity: Float = if (edge == SubtitleEdgePreset.BackgroundBox) 0.6f else 0f,
+    val bottomMargin: Float = 0.06f,
+    val autoPairForcedSigns: Boolean = false,
+    val overrideAssStyles: Boolean = true,
+    val delayMs: Int = 0,
+) {
+    val backgroundArgb: Int get() = (boxOpacity * 255f).toInt().coerceIn(0, 255) shl 24
+
+    fun sanitized() = copy(
+        fontScale = fontScale.takeIf(Float::isFinite)?.coerceIn(0.7f, 1.6f) ?: 1f,
+        boxOpacity = boxOpacity.takeIf(Float::isFinite)?.coerceIn(0f, 1f) ?: 0f,
+        bottomMargin = bottomMargin.takeIf(Float::isFinite)?.coerceIn(0f, 0.25f) ?: 0.06f,
+        delayMs = delayMs.coerceIn(-5_000, 5_000),
+    )
+}
+
+internal enum class SubtitleStudioPreset(val label: String, val style: SubtitleStyleConfig) {
+    Clean("STILL Clean", SubtitleStyleConfig(edge = SubtitleEdgePreset.Outline)),
+    Fansub("Fansub", SubtitleStyleConfig(color = SubtitleColorPreset.Yellow, edge = SubtitleEdgePreset.Both, overrideAssStyles = false)),
+    Cinema("Cinema", SubtitleStyleConfig(color = SubtitleColorPreset.Cream, bottomMargin = 0.1f)),
+    HighContrast("High Contrast", SubtitleStyleConfig(edge = SubtitleEdgePreset.None, fontScale = 1.25f, boxOpacity = 0.85f)),
+}
 
 @Immutable
 internal data class StillPlaybackPreferences(

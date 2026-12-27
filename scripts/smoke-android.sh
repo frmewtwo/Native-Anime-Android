@@ -414,7 +414,7 @@ verify_video_motion libmpv
 ensure_controls 'Synthetic episode 2'
 capture player-libmpv
 verify_seek
-report_pass 'Native LGPL libmpv displayed moving video and received WebVTT cues from the same synthetic episode, and sought accurately on 16 KiB Android.'
+report_pass 'Spyou-MPV displayed moving video and received WebVTT cues from the same synthetic episode, and sought accurately on 16 KiB Android.'
 
 for transport in hls dash; do
     adb shell am force-stop "$package"

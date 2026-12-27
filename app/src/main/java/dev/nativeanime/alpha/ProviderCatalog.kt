@@ -16,6 +16,8 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONArray
+import org.json.JSONObject
 import uniffi.native_anime_core.AnikotoEpisodeInfo
 import uniffi.native_anime_core.AnikotoSeriesEpisodes
 import uniffi.native_anime_core.AnikotoSeriesMatch
@@ -37,6 +39,8 @@ internal class ExtensionPlaybackException(
 ) : Exception(message)
 
 internal object ProviderCatalog {
+    private const val EPISODE_LOOKUP_TIMEOUT_MS = 8_000L
+    private const val EPISODE_CACHE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1_000L
     private val httpHeaderName = Regex("[!#$%&'*+.^_`|~0-9A-Za-z-]+")
     private val transportHeaders = setOf(
         "host", "connection", "content-length", "transfer-encoding", "proxy-authorization", "range",
@@ -143,6 +147,73 @@ internal object ProviderCatalog {
         availabilityRequests.clear()
     }
 
+    internal fun preserveStaleEpisodes(
+        current: ProviderAnimeAvailability,
+        refreshed: ProviderAnimeAvailability,
+    ): ProviderAnimeAvailability =
+        if (refreshed.status == PlaybackAvailabilityStatus.RetryableError && current.episodes.isNotEmpty()) current
+        else refreshed
+
+    private fun persistentAvailabilityKey(
+        animeId: UInt,
+        preferredProviderId: String?,
+        providers: List<Pair<String, String>>,
+    ): String = JSONArray().put(animeId.toLong()).put(preferredProviderId.orEmpty())
+        .put(JSONArray(providers.map { it.first }.sorted())).toString()
+
+    suspend fun cachedEpisodeCatalog(context: Context, animeId: UInt): ProviderAnimeAvailability? =
+        withContext(Dispatchers.IO) {
+            val providers = StillExtensionController.getEnabledExtensionSummaries(context)
+            if (providers.isEmpty()) return@withContext null
+            val key = persistentAvailabilityKey(animeId, null, providers)
+            runCatching {
+                StillDatabase.get(context).readEpisodeCatalog(key, System.currentTimeMillis() - EPISODE_CACHE_MAX_AGE_MS)
+                    ?.let { decodeEpisodeCatalog(it, providers) }
+            }.getOrNull()
+        }
+
+    internal fun encodeEpisodeCatalog(result: ProviderAnimeAvailability): String = JSONObject()
+        .put("provider", result.activeProviderId)
+        .put("single", result.isMovieOrSingle)
+        .put("episodes", JSONArray(result.episodes.map {
+            JSONObject().put("key", it.key).put("id", it.extensionEpisodeId).put("number", it.number)
+                .put("title", it.title).put("thumbnail", it.thumbnailUrl).put("duration", it.durationMs)
+                .put("release", it.releaseLabel).put("sub", it.hasSub).put("dub", it.hasDub)
+        })).toString()
+
+    internal fun decodeEpisodeCatalog(
+        payload: String,
+        providers: List<Pair<String, String>>,
+    ): ProviderAnimeAvailability? {
+        val item = JSONObject(payload)
+        val providerId = item.getString("provider")
+        val providerName = providers.firstOrNull { it.first == providerId }?.second ?: return null
+        val array = item.getJSONArray("episodes")
+        val episodes = List(array.length()) { index ->
+            val row = array.getJSONObject(index)
+            ProviderEpisodeItem(
+                key = row.getString("key"),
+                number = row.getInt("number"),
+                title = row.getString("title"),
+                thumbnailUrl = row.optString("thumbnail").takeIf(String::isNotBlank),
+                durationMs = row.optLong("duration").takeIf { it > 0L },
+                releaseLabel = row.optString("release").takeIf(String::isNotBlank),
+                hasSub = row.optBoolean("sub"),
+                hasDub = row.optBoolean("dub"),
+                isPlayableNatively = true,
+                extensionProviderId = providerId,
+                extensionProviderName = providerName,
+                extensionEpisodeId = row.getString("id"),
+            )
+        }
+        return ProviderAnimeAvailability(
+            PlaybackAvailabilityStatus.Available, "${episodes.size} episode(s) ready via $providerName",
+            episodes = episodes, isMovieOrSingle = item.getBoolean("single"),
+            activeProviderId = providerId, activeProviderName = providerName,
+            hasEnabledExtensions = true, availableProviders = providers.map { it.second },
+        )
+    }
+
     suspend fun loadAnimeAvailability(
         context: Context,
         anime: Details,
@@ -159,7 +230,17 @@ internal object ProviderCatalog {
             val generation = availabilityGeneration
             val current = availabilityRequests.getOrPut(key) {
                 AvailabilityRequest(availabilityScope.async(start = CoroutineStart.LAZY) {
-                    val result = loadAnimeAvailability(anime, UniFfiExtensionGateway(context.applicationContext), preferredProviderId)
+                    val gateway = UniFfiExtensionGateway(context.applicationContext)
+                    val providers = gateway.listEnabledProviders()
+                    val result = loadAnimeAvailability(anime, gateway, preferredProviderId, providers)
+                    if (result.episodes.isNotEmpty()) {
+                        val cacheKey = persistentAvailabilityKey(anime.id, preferredProviderId, providers)
+                        runCatching {
+                            StillDatabase.get(context).writeEpisodeCatalog(
+                                cacheKey, System.currentTimeMillis(), encodeEpisodeCatalog(result),
+                            )
+                        }
+                    }
                     synchronized(availabilityLock) {
                         if (generation == availabilityGeneration && result.status != PlaybackAvailabilityStatus.RetryableError) {
                             val now = SystemClock.elapsedRealtime()
@@ -195,6 +276,7 @@ internal object ProviderCatalog {
         anime: Details,
         extensionGateway: ExtensionGateway,
         preferredProviderId: String? = null,
+        providers: List<Pair<String, String>>? = null,
     ): ProviderAnimeAvailability {
         val singleFormat = isMovieOrSingleFormat(anime, match = null)
         val statusUpper = anime.status?.trim()?.uppercase().orEmpty()
@@ -212,7 +294,7 @@ internal object ProviderCatalog {
             )
         }
 
-        val enabledProviders = extensionGateway.listEnabledProviders()
+        val enabledProviders = providers ?: extensionGateway.listEnabledProviders()
         if (enabledProviders.isEmpty()) {
             return ProviderAnimeAvailability(
                 status = PlaybackAvailabilityStatus.Unavailable,
@@ -234,47 +316,47 @@ internal object ProviderCatalog {
         var retryableError: String? = null
         var matchedProviderWithoutEpisodes: String? = null
 
-        for (batch in orderedProviders.chunked(2)) {
-            val available = coroutineScope {
-                val completed = Channel<Pair<Pair<String, String>, Result<List<ExtensionEpisode>>>>(batch.size)
-                val lookups = batch.map { provider ->
-                    launch(start = CoroutineStart.UNDISPATCHED) {
-                        val result = try {
+        val available = coroutineScope {
+            val completed = Channel<Pair<Pair<String, String>, Result<List<ExtensionEpisode>>>>(orderedProviders.size)
+            val lookups = orderedProviders.map { provider ->
+                async {
+                    val result = try {
+                        withTimeoutOrNull(EPISODE_LOOKUP_TIMEOUT_MS) {
                             extensionGateway.loadEpisodes(provider.first, anime)
-                        } catch (cancelled: CancellationException) {
-                            throw cancelled
-                        } catch (error: Exception) {
-                            Result.failure(error)
-                        }
-                        completed.send(provider to result)
+                        } ?: Result.failure(ExtensionException.Timeout("Episode lookup timed out"))
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        Result.failure(error)
                     }
-                }
-                try {
-                    repeat(batch.size) {
-                        val (provider, result) = completed.receive()
-                        val (providerId, providerName) = provider
-                        val rawEpisodes = result.getOrNull().orEmpty()
-                        if (rawEpisodes.isNotEmpty()) {
-                            val mapped = mapExtensionEpisodes(anime, providerId, providerName, rawEpisodes, providerNames)
-                            if (mapped.episodes.isNotEmpty()) return@coroutineScope mapped
-                        }
-                        if (result.isSuccess) {
-                            matchedProviderWithoutEpisodes = providerName
-                        } else {
-                            val error = result.exceptionOrNull()
-                            if (isRetryableExtensionError(error)) {
-                                retryableError = ExtensionSourcePolicy.formatExtensionError(error ?: Exception("Network error"))
-                            }
-                        }
-                    }
-                    null
-                } finally {
-                    lookups.forEach { it.cancel() }
-                    completed.cancel()
+                    completed.send(provider to result)
                 }
             }
-            if (available != null) return available
+            try {
+                repeat(orderedProviders.size) {
+                    val (provider, result) = completed.receive()
+                    val (providerId, providerName) = provider
+                    val rawEpisodes = result.getOrNull().orEmpty()
+                    if (rawEpisodes.isNotEmpty()) {
+                        val mapped = mapExtensionEpisodes(anime, providerId, providerName, rawEpisodes, providerNames)
+                        if (mapped.episodes.isNotEmpty()) return@coroutineScope mapped
+                    }
+                    if (result.isSuccess) {
+                        matchedProviderWithoutEpisodes = providerName
+                    } else {
+                        val error = result.exceptionOrNull()
+                        if (isRetryableExtensionError(error)) {
+                            retryableError = ExtensionSourcePolicy.formatExtensionError(error ?: Exception("Network error"))
+                        }
+                    }
+                }
+                null
+            } finally {
+                lookups.forEach { it.cancel() }
+                completed.cancel()
+            }
         }
+        if (available != null) return available
 
         if (retryableError != null) {
             return ProviderAnimeAvailability(
@@ -564,10 +646,11 @@ internal object ProviderCatalog {
         preferredProviderId: String? = null,
         onSources: ((ProviderDiscoveryOutcome, List<ExtensionSourceOption>) -> Unit)? = null,
         forceRefresh: Boolean = false,
+        priority: TaskPriority = TaskPriority.CRITICAL,
     ): PlayableEpisode {
         val result = StillExtensionController.discoverSourcesForEpisode(
             context = context,
-            requestKey = "play:${episode.key}",
+            requestKey = if (priority == TaskPriority.LOW) "prefetch:${episode.key}" else "play:${episode.key}",
             anilistId = episode.animeId?.takeIf { it > 0L }?.toUInt(),
             title = request.animeTitle,
             titleHints = request.titleHints,
@@ -584,7 +667,7 @@ internal object ProviderCatalog {
             },
             requiredEpisodeId = episode.requiredExtensionEpisodeId,
             forceRefresh = forceRefresh,
-            priority = TaskPriority.CRITICAL,
+            priority = priority,
             onUpdate = onSources?.let { deliver ->
                 { update ->
                     val sources = update.sources.mapNotNull(ExtensionSourcePolicy::mapPlaybackSource)

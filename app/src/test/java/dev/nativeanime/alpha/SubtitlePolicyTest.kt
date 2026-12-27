@@ -10,6 +10,21 @@ import org.junit.Test
 class SubtitlePolicyTest {
 
     @Test
+    fun explicitForcedRoleAndSecondarySignsUseTrackMetadata() {
+        val dialogue = PlayerTrackOption("Text:1", PlayerTrackKind.Text, "Dialogue", "en", true)
+        val forced = dialogue.copy(id = "Text:2", selected = false,
+            subtitleRole = SubtitlePolicy.classifyRole("English", forced = true))
+        val japanese = forced.copy(id = "Text:3", language = "ja")
+        val signs = forced.copy(id = "Text:4", subtitleRole = SubtitleTrackRole.SignsAndSongs)
+        val tracks = listOf(dialogue, japanese, forced, signs)
+        assertEquals(forced, SubtitlePolicy.explicitRoleTrack(tracks, "en:forced"))
+        assertEquals(signs, SubtitlePolicy.secondaryTrack(dialogue, tracks))
+        assertNull(SubtitlePolicy.secondaryTrack(forced, tracks))
+        assertNull(SubtitlePolicy.explicitRoleTrack(tracks, "off"))
+    }
+
+
+    @Test
     fun resolvesDeclaredFormatsAndOverridesMisleadingSuffix() {
         val vtt = SubtitlePolicy.resolveMimeType(declaredFormat = "text/vtt", uriPath = "/sub/track.txt")
         assertEquals(MimeTypes.TEXT_VTT, vtt.mimeType)

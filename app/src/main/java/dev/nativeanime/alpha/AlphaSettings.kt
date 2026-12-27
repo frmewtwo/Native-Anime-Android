@@ -59,7 +59,6 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.onFocusEvent
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
@@ -228,9 +227,9 @@ internal object StillSettingsIndex {
         SettingsSearchEntry(
             prefKey = "tracks.subtitle_size",
             category = SettingsPage.Tracks,
-            title = "Subtitle size",
-            subtitle = "Small, Medium, or Large text",
-            keywords = "caption font size text scale small medium large",
+            title = "Subtitle Studio",
+            subtitle = "Presets, size, margin, and timing",
+            keywords = "caption font size scale delay timing pair forced signs ass margin opacity",
         ),
         SettingsSearchEntry(
             prefKey = "tracks.subtitle_color",
@@ -243,7 +242,7 @@ internal object StillSettingsIndex {
             prefKey = "tracks.subtitle_edge",
             category = SettingsPage.Tracks,
             title = "Subtitle edge style",
-            subtitle = "Drop shadow, Outline, Background box, or None",
+            subtitle = "Outline, Shadow, Both, or None",
             keywords = "caption border outline shadow box background",
         ),
         // Appearance
@@ -1189,52 +1188,7 @@ private fun AudioSubtitlesSheetContent(
 ) {
     val palette = LocalStillPalette.current
 
-    // Live subtitle preview
-    Box(
-        Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
-            .background(
-                Brush.linearGradient(
-                    listOf(Color(0xFF0C1216), Color(0xFF192429)),
-                ),
-            )
-            .border(1.dp, palette.border, RoundedCornerShape(16.dp))
-            .padding(horizontal = 16.dp, vertical = 18.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        val style = prefs.subtitleStyle
-        val previewFontSize = when (style.size) {
-            SubtitleSizePreset.Small -> 13.sp
-            SubtitleSizePreset.Medium -> 16.sp
-            SubtitleSizePreset.Large -> 19.sp
-        }
-        val previewColor = Color(style.color.argb)
-        val previewBoxBg = if (style.edge == SubtitleEdgePreset.BackgroundBox) Color(0xB3000000) else Color.Transparent
-        val previewShadow = when (style.edge) {
-            SubtitleEdgePreset.DropShadow -> Shadow(Color(0xCC000000), blurRadius = 6f)
-            SubtitleEdgePreset.Outline -> Shadow(Color(0xFF000000), blurRadius = 3f)
-            else -> null
-        }
-        Box(
-            Modifier
-                .clip(RoundedCornerShape(6.dp))
-                .background(previewBoxBg)
-                .padding(horizontal = 8.dp, vertical = 4.dp),
-        ) {
-            BasicText(
-                text = "Even still frames carry momentum.",
-                style = TextStyle(
-                    color = previewColor,
-                    fontSize = previewFontSize,
-                    fontWeight = FontWeight.Medium,
-                    shadow = previewShadow,
-                ),
-            )
-        }
-    }
-
-    SettingRowBlock("tracks.audio", highlightedKey, index = 0, count = 5) {
+    SettingRowBlock("tracks.audio", highlightedKey, index = 0, count = 3) {
         SettingsText("Preferred audio", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
         val audioOptions = listOf("" to "Auto", "ja" to "Japanese", "en" to "English")
         StillSegmentedGroup(
@@ -1245,7 +1199,7 @@ private fun AudioSubtitlesSheetContent(
         )
     }
 
-    SettingRowBlock("tracks.subtitle", highlightedKey, index = 1, count = 5) {
+    SettingRowBlock("tracks.subtitle", highlightedKey, index = 1, count = 3) {
         SettingsText("Preferred subtitles", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
         val subtitleOptions = listOf("" to "Auto", "en" to "English", "ja" to "Japanese", "off" to "Off")
         StillSegmentedGroup(
@@ -1256,69 +1210,12 @@ private fun AudioSubtitlesSheetContent(
         )
     }
 
-    SettingRowBlock("tracks.subtitle_size", highlightedKey, index = 2, count = 5) {
-        SettingsText("Subtitle size", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
-        StillSegmentedGroup(
-            options = SubtitleSizePreset.entries,
-            selected = prefs.subtitleStyle.size,
-            labelOf = { it.label },
-            onSelect = { store.setSubtitleSize(it) },
-        )
-    }
-
-    SettingRowBlock("tracks.subtitle_color", highlightedKey, index = 3, count = 5) {
-        SettingsText("Subtitle color", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            SubtitleColorPreset.entries.forEach { preset ->
-                val selected = prefs.subtitleStyle.color == preset
-                Row(
-                    Modifier
-                        .heightIn(min = 40.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(if (selected) palette.accent else palette.surfaceHighest)
-                        .border(1.dp, if (selected) palette.accent else palette.border, RoundedCornerShape(12.dp))
-                        .clickable(role = Role.RadioButton) { store.setSubtitleColor(preset) }
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(7.dp),
-                ) {
-                    Box(
-                        Modifier
-                            .size(14.dp)
-                            .clip(CircleShape)
-                            .background(Color(preset.argb))
-                            .border(1.dp, palette.borderStrong, CircleShape),
-                    )
-                    BasicText(
-                        preset.label,
-                        style = TextStyle(
-                            color = if (selected) palette.onAccent else palette.ink,
-                            fontSize = 12.5.sp,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                        ),
-                    )
-                }
-            }
-        }
-    }
-
-    SettingRowBlock("tracks.subtitle_edge", highlightedKey, index = 4, count = 5) {
-        SettingsText("Subtitle edge style", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            SubtitleEdgePreset.entries.forEach { preset ->
-                StillChip(
-                    label = preset.label,
-                    selected = prefs.subtitleStyle.edge == preset,
-                    onClick = { store.setSubtitleEdge(preset) },
-                )
-            }
-        }
+    SettingRowBlock(
+        "tracks.subtitle_size",
+        if (highlightedKey in listOf("tracks.subtitle_color", "tracks.subtitle_edge")) "tracks.subtitle_size" else highlightedKey,
+        index = 2, count = 3,
+    ) {
+        SubtitleStudioControls(prefs.subtitleStyle, store::setSubtitleStyle)
     }
 }
 

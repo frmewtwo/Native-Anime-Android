@@ -129,14 +129,14 @@ internal object SubtitlePolicy {
         }
     }
 
-    fun classifyRole(label: String?, language: String? = null): SubtitleTrackRole {
+    fun classifyRole(label: String?, language: String? = null, forced: Boolean = false): SubtitleTrackRole {
         val combined = listOfNotNull(label, language).joinToString(" ").lowercase(Locale.US)
         return when {
             combined.contains("signs") ||
                 combined.contains("songs") ||
                 combined.contains("sign/song") ||
                 combined.contains("signs & songs") -> SubtitleTrackRole.SignsAndSongs
-            combined.contains("forced") -> SubtitleTrackRole.Forced
+            forced || combined.contains("forced") -> SubtitleTrackRole.Forced
             combined.contains("sdh") ||
                 combined.contains("[cc]") ||
                 Regex("""\bcc\b""").containsMatchIn(combined) ||
@@ -146,10 +146,14 @@ internal object SubtitlePolicy {
         }
     }
 
-    fun encodePreference(language: String?, label: String? = null, disabled: Boolean = false): String? {
+    fun encodePreference(
+        language: String?,
+        label: String? = null,
+        disabled: Boolean = false,
+        role: SubtitleTrackRole = classifyRole(label, language),
+    ): String? {
         if (disabled) return "off"
         val normalized = normalizeLanguage(language) ?: normalizeLanguage(label) ?: return null
-        val role = classifyRole(label, language)
         return "$normalized:${role.key}"
     }
 
@@ -166,6 +170,24 @@ internal object SubtitlePolicy {
         val lang = normalizeLanguage(langPart)
         val role = rolePart?.let { key -> SubtitleTrackRole.entries.firstOrNull { it.key == key } }
         return ParsedSubtitlePreference(language = lang, role = role, disabled = false)
+    }
+
+    fun secondaryTrack(primary: PlayerTrackOption?, tracks: List<PlayerTrackOption>): PlayerTrackOption? {
+        if (primary?.subtitleRole !in listOf(SubtitleTrackRole.Standard, SubtitleTrackRole.Sdh)) return null
+        return tracks.filter {
+            it.kind == PlayerTrackKind.Text && it.id != primary?.id &&
+                languagesMatch(it.language, primary?.language) &&
+                it.subtitleRole in listOf(SubtitleTrackRole.Forced, SubtitleTrackRole.SignsAndSongs)
+        }.minByOrNull { if (it.subtitleRole == SubtitleTrackRole.SignsAndSongs) 0 else 1 }
+    }
+
+    fun explicitRoleTrack(tracks: List<PlayerTrackOption>, preference: String?): PlayerTrackOption? {
+        val pref = decodePreference(preference)
+        if (pref.role == null || pref.language == null) return null
+        return tracks.filter {
+            it.kind == PlayerTrackKind.Text && it.subtitleRole == pref.role &&
+                languagesMatch(it.language, pref.language)
+        }.maxByOrNull { if (it.isDefault) 1 else 0 }
     }
 
     fun languagesMatch(a: String?, b: String?): Boolean {

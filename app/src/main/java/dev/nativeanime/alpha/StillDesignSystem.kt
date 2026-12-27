@@ -39,14 +39,15 @@ import androidx.compose.material3.MaterialExpressiveTheme
 import androidx.compose.material3.MotionScheme
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderState
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
-import androidx.compose.material3.SliderState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.collectAsState
@@ -1038,7 +1039,9 @@ internal fun StillExpressiveSlider(
 ) {
     val palette = LocalStillPalette.current
     val sliderState = remember(valueRange) { SliderState(value = value, trackRange = valueRange) }
-    sliderState.value = value
+    SideEffect {
+        if (sliderState.value != value) sliderState.value = value
+    }
     Slider(
         state = sliderState,
         onValueChange = onValueChange,

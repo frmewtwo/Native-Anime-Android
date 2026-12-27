@@ -90,7 +90,7 @@ internal fun AlphaSheet(
                 val targetY = sheetHeightPx.coerceAtLeast(fallbackHeightPx)
                 offsetY.animateTo(
                     targetValue = targetY,
-                    animationSpec = StillMotion.spatialDefault,
+                    animationSpec = StillMotion.effectsFast,
                 )
             }
             currentOnDismiss()

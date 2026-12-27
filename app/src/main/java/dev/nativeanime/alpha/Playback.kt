@@ -409,6 +409,12 @@ internal class Media3PlayerTransport(
                             label = label,
                             language = format.language,
                             selected = selected,
+                            subtitleRole = if (kind == PlayerTrackKind.Text) {
+                                SubtitlePolicy.classifyRole(
+                                    label, format.language, format.selectionFlags and C.SELECTION_FLAG_FORCED != 0,
+                                )
+                            } else SubtitleTrackRole.Standard,
+                            isDefault = format.selectionFlags and C.SELECTION_FLAG_DEFAULT != 0,
                         )
                     }
                 }
@@ -508,7 +514,7 @@ internal class Media3PlayerTransport(
         when (option.kind) {
             PlayerTrackKind.Audio -> preferAudio = handle.language
             PlayerTrackKind.Text -> {
-                preferText = SubtitlePolicy.encodePreference(handle.language, option.label)
+                preferText = SubtitlePolicy.encodePreference(handle.language, option.label, role = option.subtitleRole)
                 textDisabled = false
             }
         }
@@ -526,6 +532,19 @@ internal class Media3PlayerTransport(
                 else existing
             },
         )
+    }
+
+    fun applyPreferredSubtitleRole() {
+        val active = engine ?: return
+        if (textDisabled || active.trackSelectionParameters.overrides.values.any {
+                it.type == C.TRACK_TYPE_TEXT
+            }
+        ) return
+        val option = SubtitlePolicy.explicitRoleTrack(snapshot.textTracks, preferText) ?: return
+        val handle = trackHandles[option.id] ?: return
+        active.trackSelectionParameters = active.trackSelectionParameters.buildUpon()
+            .setOverrideForType(TrackSelectionOverride(handle.trackGroup, handle.trackIndex))
+            .build()
     }
 
     override fun disableTextTracks() {
@@ -696,27 +715,19 @@ private fun PlayerFitMode.toResizeMode(): Int = when (this) {
 }
 
 @OptIn(UnstableApi::class)
-private fun SubtitleStyleConfig.toCaptionStyleCompat(): CaptionStyleCompat {
-    val edgeType = when (edge) {
-        SubtitleEdgePreset.DropShadow -> CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW
-        SubtitleEdgePreset.Outline -> CaptionStyleCompat.EDGE_TYPE_OUTLINE
-        SubtitleEdgePreset.BackgroundBox, SubtitleEdgePreset.None -> CaptionStyleCompat.EDGE_TYPE_NONE
+private fun SubtitleStyleConfig.toCaptionStyleCompat(shadowLayer: Boolean = false): CaptionStyleCompat {
+    val edgeType = when {
+        shadowLayer || edge == SubtitleEdgePreset.DropShadow -> CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW
+        edge == SubtitleEdgePreset.Outline || edge == SubtitleEdgePreset.Both -> CaptionStyleCompat.EDGE_TYPE_OUTLINE
+        else -> CaptionStyleCompat.EDGE_TYPE_NONE
     }
-    val bgColor = if (edge == SubtitleEdgePreset.BackgroundBox) {
-        0x99000000.toInt()
-    } else {
-        android.graphics.Color.TRANSPARENT
-    }
-    val edgeColor = when (edge) {
-        SubtitleEdgePreset.DropShadow, SubtitleEdgePreset.Outline -> android.graphics.Color.BLACK
-        else -> android.graphics.Color.TRANSPARENT
-    }
+    val bgColor = if (edge == SubtitleEdgePreset.Both && !shadowLayer) android.graphics.Color.TRANSPARENT else backgroundArgb
     return CaptionStyleCompat(
         color.argb,
         bgColor,
         android.graphics.Color.TRANSPARENT,
         edgeType,
-        edgeColor,
+        android.graphics.Color.BLACK,
         null,
     )
 }
@@ -957,7 +968,16 @@ internal fun PlaybackScreen(session: PlaybackSession, titleLogo: String? = null,
     val captionStyle = remember(playbackPrefs.subtitleStyle) {
         playbackPrefs.subtitleStyle.toCaptionStyleCompat()
     }
-    val fractionalTextSize = playbackPrefs.subtitleStyle.size.fractionalSize
+    val style = playbackPrefs.subtitleStyle
+    val fractionalTextSize = SubtitleSizePreset.Medium.fractionalSize * style.fontScale
+    val bottomPadding = style.bottomMargin + if (controlsVisible && !locked) 0.1f else 0f
+    fun configureSubtitleView(view: androidx.media3.ui.SubtitleView, shadow: Boolean = false) {
+        view.setApplyEmbeddedStyles(!style.overrideAssStyles)
+        view.setApplyEmbeddedFontSizes(!style.overrideAssStyles)
+        view.setFractionalTextSize(fractionalTextSize)
+        view.setStyle(if (shadow) style.toCaptionStyleCompat(shadowLayer = true) else captionStyle)
+        view.setBottomPaddingFraction(bottomPadding)
+    }
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         if (activeEngineKind == PlayerEngineKind.LibMpv) {
@@ -977,13 +997,16 @@ internal fun PlaybackScreen(session: PlaybackSession, titleLogo: String? = null,
                         videoView = this
                         this.player = media3Player
                         this.resizeMode = resizeMode
-                        subtitleView?.apply {
-                            visibility = android.view.View.VISIBLE
-                            setApplyEmbeddedStyles(false)
-                            setApplyEmbeddedFontSizes(false)
-                            setFractionalTextSize(fractionalTextSize)
-                            setStyle(captionStyle)
-                            setBottomPaddingFraction(if (controlsVisible && !locked) 0.16f else 0.06f)
+                        subtitleView?.let { subtitles ->
+                            val parent = subtitles.parent as? android.view.ViewGroup
+                            subtitleShadowView = parent?.let {
+                                androidx.media3.ui.SubtitleView(viewContext).also { shadow ->
+                                    shadow.visibility = android.view.View.GONE
+                                    parent.addView(shadow, parent.indexOfChild(subtitles),
+                                        android.widget.FrameLayout.LayoutParams(-1, -1))
+                                }
+                            }
+                            configureSubtitleView(subtitles)
                         }
                     }
                 },
@@ -991,18 +1014,22 @@ internal fun PlaybackScreen(session: PlaybackSession, titleLogo: String? = null,
                 update = {
                     if (it.player !== media3Player) it.player = media3Player
                     if (it.resizeMode != resizeMode) it.resizeMode = resizeMode
-                    it.subtitleView?.apply {
-                        visibility = android.view.View.VISIBLE
-                        setApplyEmbeddedStyles(false)
-                        setApplyEmbeddedFontSizes(false)
-                        setFractionalTextSize(fractionalTextSize)
-                        setStyle(captionStyle)
-                        setBottomPaddingFraction(if (controlsVisible && !locked) 0.16f else 0.06f)
+                    it.subtitleView?.let { subtitles -> configureSubtitleView(subtitles) }
+                    subtitleShadowView?.let { shadow ->
+                        val drawShadow = style.edge == SubtitleEdgePreset.Both
+                        shadow.visibility = if (drawShadow) android.view.View.VISIBLE else android.view.View.GONE
+                        if (drawShadow) {
+                            configureSubtitleView(shadow, shadow = true)
+                            shadow.setCues(it.player?.currentCues?.cues)
+                        }
                     }
                 },
                 onRelease = {
                     it.player = null
-                    if (videoView === it) videoView = null
+                    if (videoView === it) {
+                        videoView = null
+                        subtitleShadowView = null
+                    }
                 },
             )
         }

@@ -1,0 +1,19 @@
+STILL is distributed under the GNU General Public License, version 3.
+
+STILL source, including the JNI adapter and build and verification scripts:
+https://github.com/frmewtwo/Native-Anime-Android/tree/agy/alpha-final-stable
+Match the build's commit ID in the APK download filename to the corresponding Git revision.
+
+The Android playback libraries come from mpv-android-lib-android 0.2.2,
+the Android backend selected by Spyou-MPV. STILL uses its own JNI adapter.
+
+Backend source and build scripts:
+https://github.com/abdallahmehiz/mpv-android/tree/ad0cee3dc001960086d089d9c5b2ccc9902b8339
+Spyou-MPV integration reference:
+https://github.com/Spyou/Spyou-MPV/tree/bf508c8d1408026993dcf06d2e5cf67441e419ba
+
+The upstream build scripts specify the mpv, FFmpeg and dependency source versions.
+mpv is used in its GPL configuration. The bundled FFmpeg identifies itself as
+GPL version 3 or later. Android's libc++ is licensed under Apache-2.0 WITH LLVM-exception.
+Droid Sans Fallback subtitle font, copyright Google Corporation 2006,
+is included from the upstream Android package under the Apache License, Version 2.0.

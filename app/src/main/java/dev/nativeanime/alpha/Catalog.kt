@@ -1953,12 +1953,22 @@ private fun DetailsScreen(
         artwork?.let { rememberArtwork(anime, it) }
     }
 
+    LaunchedEffect(id) {
+        if (availability.episodes.isEmpty()) {
+            ProviderCatalog.cachedEpisodeCatalog(context, id)?.let { cached ->
+                if (availability.status == PlaybackAvailabilityStatus.Loading ||
+                    availability.status == PlaybackAvailabilityStatus.RetryableError
+                ) {
+                    availability = cached
+                }
+            }
+        }
+    }
+
     LaunchedEffect(details, providerRetry) {
         val anime = details ?: return@LaunchedEffect
         val refreshed = ProviderCatalog.loadAnimeAvailability(context, anime, refresh = providerRetry > 0)
-        if (refreshed.status != PlaybackAvailabilityStatus.RetryableError || availability.episodes.isEmpty()) {
-            availability = refreshed
-        }
+        availability = ProviderCatalog.preserveStaleEpisodes(availability, refreshed)
     }
 
     val anime = details

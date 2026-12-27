@@ -4,22 +4,21 @@ project(still_mpv_jni LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-if(NOT DEFINED MPV_PREFIX_DIR)
-    message(FATAL_ERROR "MPV_PREFIX_DIR must be set to the built libmpv prefix directory")
+if(NOT DEFINED MPV_ARTIFACT_DIR)
+    message(FATAL_ERROR "MPV_ARTIFACT_DIR must be set to the extracted Spyou-MPV backend directory")
 endif()
 
 add_library(mpv_still SHARED still_mpv_jni.cpp)
 
-target_include_directories(mpv_still PRIVATE "${MPV_PREFIX_DIR}/include")
+target_include_directories(mpv_still PRIVATE "${MPV_ARTIFACT_DIR}/include")
 
 find_library(LOG_LIB log)
 
 target_link_libraries(
     mpv_still
     PRIVATE
-    "${MPV_PREFIX_DIR}/lib/libmpv.so"
-    "${MPV_PREFIX_DIR}/lib/libavcodec.so"
-    "${MPV_PREFIX_DIR}/lib/libswscale.so"
+    "${MPV_ARTIFACT_DIR}/lib/libmpv.so"
+    "${MPV_ARTIFACT_DIR}/lib/libavcodec.so"
     ${LOG_LIB}
     atomic
 )

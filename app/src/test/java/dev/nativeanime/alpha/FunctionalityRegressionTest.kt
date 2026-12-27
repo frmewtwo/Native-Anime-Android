@@ -294,6 +294,23 @@ class FunctionalityRegressionTest {
     }
 
     @Test
+    fun subtitleStudioRestoresAllControlsAndLegacyBox() {
+        val appearance = InMemorySharedPreferences()
+        val playback = InMemorySharedPreferences().apply {
+            edit().putString("subtitle_edge", "background_box").commit()
+        }
+        val store = StillPreferencesStore.createForTesting(appearance, playback)
+        assertEquals(0.6f, store.playbackPreferences.value.subtitleStyle.boxOpacity, 0.001f)
+        val style = SubtitleStudioPreset.Fansub.style.copy(
+            fontScale = 1.3f, boxOpacity = 0.35f, bottomMargin = 0.17f,
+            autoPairForcedSigns = true, delayMs = -150,
+        )
+        store.setSubtitleStyle(style)
+        val reopened = StillPreferencesStore.createForTesting(appearance, playback)
+        assertEquals(style, reopened.playbackPreferences.value.subtitleStyle)
+    }
+
+    @Test
     fun stillPreferencesStorePersistsMigratesAndResetsCleanly() {
         val legacyAppearance = InMemorySharedPreferences().apply {
             edit().putBoolean("blur", false).putBoolean("motion", false).commit()
@@ -375,14 +392,17 @@ class FunctionalityRegressionTest {
 
     @Test
     fun stillDatabaseV1ToV2MigrationWatchlistAndHistoryPoliciesEnforced() {
-        assertEquals(2, StillProgressPolicy.SCHEMA_VERSION)
+        assertEquals(3, StillProgressPolicy.SCHEMA_VERSION)
         val upgradeSql = StillProgressPolicy.upgradeStatementsFor(oldVersion = 1, newVersion = 2)
         assertEquals(2, upgradeSql.size)
         assertTrue(upgradeSql[0].contains("CREATE TABLE IF NOT EXISTS watchlist"))
         assertTrue(upgradeSql[0].contains("anime_id INTEGER PRIMARY KEY NOT NULL"))
         assertTrue(upgradeSql[1].contains("CREATE INDEX IF NOT EXISTS idx_watchlist_added"))
         assertFalse(upgradeSql.any { it.contains("DROP TABLE", ignoreCase = true) })
-        assertTrue(StillProgressPolicy.upgradeStatementsFor(oldVersion = 2, newVersion = 2).isEmpty())
+        val episodeCacheSql = StillProgressPolicy.upgradeStatementsFor(oldVersion = 2, newVersion = 3)
+        assertEquals(listOf(StillProgressPolicy.EPISODE_CACHE_SQL), episodeCacheSql)
+        assertEquals(upgradeSql + episodeCacheSql, StillProgressPolicy.upgradeStatementsFor(oldVersion = 1, newVersion = 3))
+        assertTrue(StillProgressPolicy.upgradeStatementsFor(oldVersion = 3, newVersion = 3).isEmpty())
 
         val rows = listOf(
             EpisodeProgress("fixture-1", 10L, "Synthetic", 40_000L, 60_000L, false, 99_000L),
