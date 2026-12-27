@@ -266,4 +266,50 @@ class PlaybackHotfixTest {
         assertFalse(report.contains("supersecret"))
         assertFalse(report.contains("secret123"))
     }
+
+    @Test
+    fun mpvEventIdsMatchLibmpvClientHeader() {
+        assertEquals(0, MpvPlayerTransport.MPV_EVENT_NONE)
+        assertEquals(1, MpvPlayerTransport.MPV_EVENT_SHUTDOWN)
+        assertEquals(2, MpvPlayerTransport.MPV_EVENT_LOG_MESSAGE)
+        assertEquals(6, MpvPlayerTransport.MPV_EVENT_START_FILE)
+        assertEquals(7, MpvPlayerTransport.MPV_EVENT_END_FILE)
+        assertEquals(8, MpvPlayerTransport.MPV_EVENT_FILE_LOADED)
+        assertEquals(17, MpvPlayerTransport.MPV_EVENT_VIDEO_RECONFIG)
+        assertEquals(18, MpvPlayerTransport.MPV_EVENT_AUDIO_RECONFIG)
+        assertEquals(20, MpvPlayerTransport.MPV_EVENT_SEEK)
+        assertEquals(21, MpvPlayerTransport.MPV_EVENT_PLAYBACK_RESTART)
+        assertEquals(22, MpvPlayerTransport.MPV_EVENT_PROPERTY_CHANGE)
+    }
+
+    @Test
+    fun preservesSubtitleTrackFormatInExtensionSourceMapping() {
+        val sub = uniffi.native_anime_core.SubtitleTrack(
+            url = "https://cdn.example/subs/en-cc",
+            language = "en",
+            label = "English [CC]",
+            isDefault = false,
+            format = "text/vtt",
+        )
+        val source = PlaybackSource(
+            providerId = "provider.test",
+            providerName = "Test",
+            url = "https://cdn.example/video/master.m3u8",
+            transport = StreamTransport.HLS,
+            audio = AudioVariant.SUB,
+            serverId = "s1",
+            serverName = "Main",
+            quality = "1080p",
+            headers = emptyList(),
+            subtitles = listOf(sub),
+            expiresAtMs = null,
+            refreshToken = null,
+            canRefresh = false,
+        )
+        val mapped = ExtensionSourcePolicy.mapPlaybackSource(source)!!
+        assertEquals(1, mapped.subtitles.size)
+        assertEquals("text/vtt", mapped.subtitles[0].format)
+        assertEquals("en", mapped.subtitles[0].language)
+        assertEquals("English [CC]", mapped.subtitles[0].label)
+    }
 }

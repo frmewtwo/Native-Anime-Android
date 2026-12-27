@@ -247,12 +247,18 @@ internal class MpvPlayerTransport(
 
     companion object {
         private const val TAG = "StillMpvTransport"
-        private const val MPV_EVENT_START_FILE = 6
-        private const val MPV_EVENT_END_FILE = 7
-        private const val MPV_EVENT_FILE_LOADED = 8
-        private const val MPV_EVENT_LOG_MESSAGE = 18
-        private const val MPV_EVENT_SEEK = 20
-        private const val MPV_EVENT_PLAYBACK_RESTART = 21
+        internal const val MPV_EVENT_NONE = 0
+        internal const val MPV_EVENT_SHUTDOWN = 1
+        internal const val MPV_EVENT_LOG_MESSAGE = 2
+        internal const val MPV_EVENT_START_FILE = 6
+        internal const val MPV_EVENT_END_FILE = 7
+        internal const val MPV_EVENT_FILE_LOADED = 8
+        internal const val MPV_EVENT_VIDEO_RECONFIG = 17
+        internal const val MPV_EVENT_AUDIO_RECONFIG = 18
+        internal const val MPV_EVENT_SEEK = 20
+        internal const val MPV_EVENT_PLAYBACK_RESTART = 21
+        internal const val MPV_EVENT_PROPERTY_CHANGE = 22
+        private const val MAX_RECENT_LOG_LINES = 6
     }
 
     override var snapshot by mutableStateOf(
@@ -298,6 +304,7 @@ internal class MpvPlayerTransport(
     private var eofReached: Boolean = false
     private var fileLoaded: Boolean = false
     private var lastLoadError: PlayerErrorKind? = null
+    private val recentErrorLogs = ArrayDeque<String>(MAX_RECENT_LOG_LINES)
     private var completedNotified: Boolean = false
     private var activeSurfaceOwner: Any? = null
     private var activeSurface: Surface? = null
@@ -750,6 +757,7 @@ internal class MpvPlayerTransport(
                 MPV_EVENT_START_FILE -> {
                     fileLoaded = false
                     lastLoadError = null
+                    recentErrorLogs.clear()
                     playbackRestarted = false
                     snapshot = snapshot.copy(
                         state = PlayerPlaybackState.Buffering,
@@ -797,6 +805,11 @@ internal class MpvPlayerTransport(
                     }
                 }
                 MPV_EVENT_LOG_MESSAGE -> {
+                    val sanitized = PlaybackDiagnosticBuffer.redactText(errorMessage).trim()
+                    if (sanitized.isNotEmpty()) {
+                        if (recentErrorLogs.size >= MAX_RECENT_LOG_LINES) recentErrorLogs.removeFirst()
+                        recentErrorLogs.addLast(sanitized.take(240))
+                    }
                     val kind = MpvErrorPolicy.classify(errorMessage)
                     if (kind != PlayerErrorKind.Unknown && (lastLoadError == null ||
                             kind == PlayerErrorKind.Unauthorized || kind == PlayerErrorKind.Expired)
@@ -831,7 +844,7 @@ internal class MpvPlayerTransport(
 
     private fun handleMpvFailure(code: Int, detail: String) {
         val kind = lastLoadError ?: MpvErrorPolicy.classify(detail)
-        Log.w(TAG, "libmpv end-file code=$code kind=$kind")
+        Log.w(TAG, "libmpv end-file code=$code kind=$kind logs=${recentErrorLogs.size}")
         if (kind == PlayerErrorKind.DecoderInit && !hwdecFallbackAttempted && activeHwdecMode != "no") {
             triggerSoftwareDecodeFallback()
             return
@@ -845,6 +858,16 @@ internal class MpvPlayerTransport(
             else -> "Could not open this video."
         }
         val report = PlaybackDiagnosticBuffer().apply {
+            recentErrorLogs.forEach { logLine ->
+                record(
+                    PlaybackDiagnosticEvent(
+                        timestampMs = System.currentTimeMillis(),
+                        stage = "mpv-log",
+                        resourceType = "media",
+                        detail = logLine,
+                    ),
+                )
+            }
             record(
                 PlaybackDiagnosticEvent(
                     timestampMs = System.currentTimeMillis(),

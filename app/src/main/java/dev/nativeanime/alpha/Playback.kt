@@ -1108,6 +1108,7 @@ internal fun PlaybackScreen(session: PlaybackSession, titleLogo: String? = null,
                 bumpInteraction()
                 sourceSheetOpen = true
             },
+            onBuildDiagnostics = { buildDiagnosticsReport() },
         )
 
         if (sourceSheetOpen) {

@@ -167,6 +167,7 @@ internal object ExtensionSourcePolicy {
                 language = track.language,
                 label = track.label,
                 isDefault = track.isDefault,
+                format = track.format,
             )
         }
         val audioLabel = when (source.audio) {

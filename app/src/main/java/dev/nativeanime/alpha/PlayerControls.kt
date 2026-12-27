@@ -169,6 +169,7 @@ internal fun PlayerControlsOverlay(
     sourceSheetOpen: Boolean,
     onModalChanged: (Boolean) -> Unit,
     onOpenSources: () -> Unit,
+    onBuildDiagnostics: (() -> String)? = null,
 ) {
     val context = LocalContext.current
     val subtitleStyle = LocalStillPlaybackPreferences.current.subtitleStyle
@@ -947,6 +948,15 @@ internal fun PlayerControlsOverlay(
                         onSelectEpisode(currentIndex - 1)
                     }
                 } else null,
+                onCopyDiagnostics = if (onBuildDiagnostics != null) {
+                    {
+                        val report = onBuildDiagnostics()
+                        val clipboard = context.getSystemService(android.content.ClipboardManager::class.java)
+                        clipboard?.setPrimaryClip(android.content.ClipData.newPlainText("STILL playback diagnostics", report))
+                        activeSheet = null
+                        onFeedback("Diagnostics copied")
+                    }
+                } else null,
                 onDismiss = { activeSheet = null },
             )
         }
@@ -1636,6 +1646,7 @@ internal fun PlayerOptionsSheet(
     onOpenSubtitleStyle: () -> Unit,
     onLock: () -> Unit,
     onPrevious: (() -> Unit)? = null,
+    onCopyDiagnostics: (() -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
     val palette = LocalStillPalette.current
@@ -1707,6 +1718,9 @@ internal fun PlayerOptionsSheet(
             SheetActionSummaryRow(AlphaIcon.Lock, "Lock screen", "", onLock)
             if (onPrevious != null) {
                 SheetActionSummaryRow(AlphaIcon.Previous, "Previous episode", "", onPrevious)
+            }
+            if (onCopyDiagnostics != null) {
+                SheetActionSummaryRow(AlphaIcon.Info, "Copy playback diagnostics", "", onCopyDiagnostics)
             }
         }
     }
