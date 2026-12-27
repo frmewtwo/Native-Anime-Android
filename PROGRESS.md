@@ -292,6 +292,52 @@ Completed the targeted functional and visual fixes identified during physical te
 
 
 
+## Complete Application Rework & Cloud Handover (`agy/cloud-handover`) — 2026-12-27
+
+Executed the multi-agent rework across Playback/Native Engines (`libmpv` + Media3 + AniKoto), Complete UI & Expressive Motion, and Settings/Theming/Persistence/Performance (`docs/UPSTREAM_RESEARCH.md` records inspected upstream revisions). Stopped at user request (`772ab2c` + handover report commit) after verifying local Rust/JVM/Lint/ARM64 APK builds and inspecting CI `52070311771` / `52073814428` artifacts.
+
+### Key Implemented Changes
+
+- **Primary Playback Provider & Availability (`native/src/anikoto.rs`, `ProviderCatalog.kt`):**
+  - Integrated `https://anikotoapi.site/` (`/recent-anime`, `/series/{id}`) behind the Rust/UniFFI boundary with bounded rate-limit/429 cooldowns and memory/disk caching (`Still` matches `ani_id` first, then title/year/format).
+  - Decoupled Watch/Episode availability from AniList's nullable `episodes` count across Home, Details, and Continue Watching (`Available`, `Loading`, `RetryableError`, `NotYetAired`, `Unavailable`, `EmbedOnlyBlocked`), handling movies/OVAs/specials/airing series without fabricating streams.
+  - Preserved strict boundary: `anikotoapi.site` currently exposes catalog/episode metadata and HTML `embed_url`s (`megaplay.buzz`), not direct native streams; Rust supports direct `.m3u8`/`.mp4` resolution where an authorized native contract provides them and surfaces `EmbedOnlyBlocked` honestly otherwise.
+- **Native LGPL `libmpv` + Media3 Dual-Engine Playback (`scripts/build-mpv.sh`, `native/mpv/`, `MpvFallback.kt`, `Playback.kt`, `PlayerTransport.kt`):**
+  - Built reproducible LGPLv3-compatible ARM64 (`arm64-v8a`) and `x86_64` `libmpv.so` (`v0.42.0`), FFmpeg `n7.1.6` (`--enable-version3 --disable-gpl --disable-nonfree`), `libplacebo`, `libass`, `dav1d`, `mbedtls`, `curl`, `lua`, `freetype2`, `harfbuzz`, `fribidi`, `libunibreak`, `fontconfig`, `libxml2`, and C++ JNI bridge `libmpv_still.so` (`native/mpv/still_mpv_jni.cpp`, `native/mpv/LICENSES_NATIVE.md`).
+  - Implemented `MpvPlayerTransport` + `MpvVideoSurface` sharing `PlayerTransport` with `Media3PlayerTransport`: Auto/Media3/libmpv selection, single-fallback guard, position-preserving engine switch, surface attach/detach lifecycle (`vo="null"` -> `wid` + `force-window="yes"` + `vo="gpu"`), hardware-to-software decode fallback, subtitle styling, aspect ratio/fit modes, speed, audio focus, noisy/headphone pause, and asset-to-cache extraction for smoke fixtures.
+- **Complete UI, Icons, Hero, Details, Episode Browser & Player (`StillIcons.kt`, `Catalog.kt`, `EpisodeBrowser.kt`, `PlayerControls.kt`, `AlphaChrome.kt`, `AlphaSheet.kt`, `AlphaBackdrop.kt`, `MainActivity.kt`):**
+  - Replaced custom `AlphaGlyph` paths with unified official Material Symbols Rounded (`StillIcon` / `AlphaIcon`, including proper gear Settings icon) while preserving `StillBrandIcon` and `still.`.
+  - Fixed Home Hero (`HomeHeroShowcase`): single-active-artwork crossfade + subtle scale, top scrim, stationary `still.` logo, vertical scroll priority, and Watch/Details buttons + indicators placed cleanly below the artwork.
+  - Redesigned `DetailsScreen` (landscape header + poster/title metadata bar, Watch/Watchlist/Trailer action dock, segmented Overview/Episodes/Related navigation, compact relation-badged cards) and shared `EpisodeBrowser` (16:9 optional thumbnails, number+title fallback, sub/dub badges, range selector, sort toggle, Jump to Current, long-press actions sheet).
+  - Fixed `SearchScreen` whitespace/debounce handling and Haze 2.3.0 backdrop blur under the header and horizontal capsule navigation (`AlphaNavigation`).
+  - Added AndroidX `core-splashscreen:1.2.0`, `SharedTransitionLayout` Poster-to-Details shared bounds, `PredictiveBackHandler`, spring `AlphaSheet` drag-to-dismiss, animated wavy `PlayerTimeline`, shape-morphing Play/Pause, double-tap seek pills, and vertical brightness/volume HUDs.
+- **Global Theme System, Redesigned Settings & Persistence (`StillDesignSystem.kt`, `StillPreferences.kt`, `AlphaSettings.kt`, `StillDatabase.kt`, `StillApplication.kt`):**
+  - Added global reactive `StillTheme` supporting 4 modes (`StillDark`, `Amoled`, `Light`, `System`), 4 accent sources (`StillMint`, `MaterialYou`, 6 presets, custom hex), blur toggle/intensity, ambient glow, expressive motion, haptic toggle, and reset-to-defaults.
+  - Redesigned `AlphaSettings.kt` into 7 compact categories with `StillSettingsIndex` deep search, TMDB IME keyboard visibility (`BringIntoViewRequester`, `imePadding()`), live AniKoto health, Coil + Rust disk cache inspection/clearing without deleting progress, and About/Licenses.
+  - Upgraded `StillDatabase` (`v1 -> v2`) with local `watchlist` table + history/watched CRUD and kept synthetic `fixture-%` / `.smoke` badges hidden from owner UI.
+
+### Verified Checks (Up to Handover)
+
+- **Rust (`native/`):** `cargo fmt --all --check`, `cargo clippy --locked --all-targets --all-features -- -D warnings`, and `cargo test --locked` — **PASS (`23/23` unit tests)**.
+- **JVM Unit Tests (`:app:testDebugUnitTest`):** **PASS (`23/23`: `FunctionalityRegressionTest` 10, `PlaybackAndProviderTest` 5, `StillLogicTest` 8)**.
+- **Android Lint (`:app:lintSmoke`):** **PASS (`0` errors)** (`316a4de` local build; also passed in CI `Minified ARM64 APK` on `fe0d37a`).
+- **ARM64 R8 Smoke APK & 16 KiB ELF/DT_NEEDED Verification (`scripts/verify-apk.sh`):**
+  - Local build (`316a4de`, `app/build/outputs/apk/smoke/app-smoke.apk`, `40 MiB`): **PASS** — valid APK signature, `zipalign -c -P 16`, 16 KiB ELF alignment + resolved `NEEDED` deps across all 13 `.so` libraries (`libandroidx.graphics.path.so`, `libavcodec.so`, `libavdevice.so`, `libavfilter.so`, `libavformat.so`, `libavutil.so`, `libc++_shared.so`, `libjnidispatch.so`, `libmpv.so`, `libmpv_still.so`, `libnative_anime_core.so`, `libswresample.so`, `libswscale.so`). SHA-256: `0a003d3503ba6fbc51c75b93d59942714384d48064b95ecc5bc8968941f0d811`.
+  - CI `Minified ARM64 APK` (`fe0d37a`, run `52073814428` artifact `phase-3-arm64/still-phase-3-arm64.apk`, `40 MiB`): **PASS** (`17m14s`). SHA-256: `f9c1715787f827b94ca535f5afcc1f6ef34b557aca116a286536639a1d7396aa`.
+- **CI Emulator Evidence (`52070311771` & `52073814428`):**
+  - `52070311771` booted Android API 36 `google_apis_ps16k` on 16 KiB page size, passed `nativeSmoke` Protocol 1, loaded live AniList Home + artwork, and captured `home.png` and `home-hero-swiped.png` before `screenrecord` / `lowmemorykiller` aborted the script at `2048 MB` RAM.
+  - `52073814428` (`4096 MB`, `pixel_6`) hit a post-boot `System UI isn't responding` dialog blocking UIAutomator; `772ab2c` added `-cores 4` + automatic `aerr_wait` Wait dismissal in `scripts/smoke-android.sh` and started CI run `52077174988` (left running remotely on GitHub Actions when stopped per user request).
+
+### Honest Acceptance Gate Status & Remaining Items
+
+- **Gate A (Playback):**
+  - Media3 playback code, lifecycle, retries, and focus handling implemented and unit-tested; native LGPL `libmpv` + `libmpv_still.so` compiled and packaged cleanly for ARM64 & `x86_64`.
+  - **Pending / Blocked:** Live AniKoto direct stream playback remains **externally blocked** (`anikotoapi.site` serves embed-only URLs without a documented native stream contract). End-to-end emulator playback verification for Media3 + `libmpv` on `772ab2c` is pending CI run `52077174988` completion and physical POCO X6 Pro testing.
+- **Gate B (Visual Quality) & Gate C (Motion) & Gate D (Theming):**
+  - Home hero (`home.png`, `home-hero-swiped.png`) visually verified on emulator; Details, Episode Browser, Search, Settings, TMDB keyboard IME, Theme switching, Player Controls, and motion recordings await inspection of CI run `52077174988` artifacts (or physical device testing).
+- **Gate E (Reliability):**
+  - Rust (`23/23`), JVM (`23/23`), Android Lint (`0` errors), and 16 KiB ARM64 APK verification all passed cleanly; SQLite `v1 -> v2` migration + instrumented emulator UI suite remain to be confirmed after CI `52077174988`.
+
 ## Native playback completion on codex/native-playback
 
 The player now resolves the selected AniKoto provider episode through Rust and UniFFI at startup, on episode changes, and on manual retry. It passes the resolved transport type, origin-scoped request headers and supported external subtitles to the engine. Explicit Japanese and English preferences require the corresponding provider variant. Episode browsing and session requests carry source availability and stable episode references. Resume and Continue Watching use the exact saved key and show an unavailable state if it no longer resolves. Native source URLs remain in the active engine load only. AniKoto requests use Media3 until the MPV path can enforce the authorized remote transport contract. MPV remains available for local QA playback.
@@ -311,3 +357,9 @@ Local validation passed 25 Rust tests, Rust formatting and Clippy, and 26 Androi
 Smoke lint completed with zero errors, 34 warnings and two hints. The UniFFI bindings used by the Kotlin run match the bindings generated from the APK source. [Final verification run](https://github.com/frmewtwo/Native-Anime-Android/actions/runs/52075610777) uses source commit `e9c86863b404633048f49a5d260f8c3a52e668df`.
 
 Review the [native license inventory](native/mpv/LICENSES_NATIVE.md) before distribution. FFmpeg is built with `--enable-version3`, which selects LGPL-3.0-or-later for the configured build.
+
+## Combined AGY and Codex development baseline — 2026-12-27
+
+Merged Codex `821b523` and AGY `2376a57` with both histories retained. Keep the approved UI and all Codex provider, artwork and playback changes. Adopt AGY's navigation spacing, hero scrim, four-core emulator profile and lightweight screenshot-burst evidence, with recovery limited to a visible System UI ANR dialog rather than suppressing application ANRs. Codex's engine-specific frame-motion, cue, seek, and episode checks and diagnostic workflow remain intact. Screenshot-burst videos are low-rate visual evidence, not frame-pacing measurements.
+
+Prior ARM64 jobs passed in runs [52075610777](https://github.com/frmewtwo/Native-Anime-Android/actions/runs/52075610777) (Codex) and [52077174988](https://github.com/frmewtwo/Native-Anime-Android/actions/runs/52077174988) (AGY); both emulator jobs failed. Those results apply to their source revisions, not this combined tree. Fresh merged-commit CI and physical verification are pending. Live AniKoto playback remains unverified and blocked on supported authorized native media access. Keep the original branches as recovery points.

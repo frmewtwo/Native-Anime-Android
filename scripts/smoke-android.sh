@@ -30,6 +30,8 @@ test "$(adb shell getconf PAGE_SIZE | tr -d '\r')" = 16384
 adb install -r "$apk"
 adb shell pm clear "$package"
 adb shell am force-stop "$package"
+adb shell input keyevent KEYCODE_HOME 2>/dev/null || true
+sleep 2
 adb shell am start -W -n "$package/dev.nativeanime.alpha.MainActivity" --ez nativeSmoke true
 
 set_scales() {
@@ -39,16 +41,31 @@ set_scales() {
     adb shell settings put global animator_duration_scale "$scale" 2>/dev/null || true
 }
 
+dismiss_system_anr() {
+    # Recover only from a visible System UI ANR, never from an app ANR.
+    xml=$(adb shell cat "$window" 2>/dev/null) || return 1
+    if printf '%s\n' "$xml" | grep -Fq 'android:id/aerr_wait' &&
+       printf '%s\n' "$xml" | grep -Fq "System UI isn"; then
+        printf '%s\n' 'NOTICE: System UI ANR dialog; trying Wait.' >&2
+        tap_text Wait || return 1
+        sleep 1
+        return 0
+    fi
+    return 1
+}
+
 wait_for_text() {
     expected=$1
-    for attempt in 1 2 3 4 5 6 7 8 9 10; do
+    for attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do
         if ! adb get-state >/dev/null 2>&1; then
             printf '%s\n' "FAIL: emulator disconnected while waiting for: $expected" >&2
             return 1
         fi
-        if timeout 20 adb shell uiautomator dump "$window" >/dev/null 2>&1 &&
-           adb shell cat "$window" 2>/dev/null | grep -Fq "$expected"; then
-            return 0
+        if timeout 20 adb shell uiautomator dump "$window" >/dev/null 2>&1; then
+            if adb shell cat "$window" 2>/dev/null | grep -Fq "$expected"; then
+                return 0
+            fi
+            dismiss_system_anr && continue
         fi
         sleep 2
     done
@@ -68,9 +85,6 @@ report_pass() {
         printf -- '- %s\n' "$1" >> "$GITHUB_STEP_SUMMARY"
     fi
 }
-
-wait_for_text 'Native bindings ready · Protocol 1'
-report_pass 'Minified APK launched and Kotlin received protocol 1 from Rust on 16 KiB Android.'
 
 screen_dims() {
     adb exec-out screencap -p | python3 -c '
@@ -99,17 +113,35 @@ else:
     adb shell input tap "$1" "$2"
 }
 
+wait_for_text 'Native bindings ready · Protocol 1'
+report_pass 'Minified APK launched and Kotlin received protocol 1 from Rust on 16 KiB Android.'
+
 capture() {
     if [ -n "$evidence" ]; then adb exec-out screencap -p > "$evidence/$1.png"; fi
 }
 
+# Low-rate screenshot bursts avoid stressing the emulator video encoder.
 start_recording() {
     name=$1
-    secs=${2:-6}
-    if [ -n "$evidence" ]; then
+    secs=${2:-4}
+    if [ -n "$evidence" ] && command -v ffmpeg >/dev/null 2>&1; then
         set_scales 1.0
-        adb shell rm -f "/data/local/tmp/$name.mp4" 2>/dev/null || true
-        adb shell screenrecord --bit-rate 4000000 --time-limit "$secs" "/data/local/tmp/$name.mp4" >/dev/null 2>&1 &
+        rm -rf "$scratch/.frames-$name"
+        mkdir -p "$scratch/.frames-$name"
+        sh -c '
+            dir="$1"; count="$2"; i=1
+            while [ "$i" -le "$count" ]; do
+                idx=$(printf "%03d" "$i")
+                if adb exec-out screencap -p > "$dir/.tmp_$idx.png" 2>/dev/null && [ -s "$dir/.tmp_$idx.png" ]; then
+                    mv "$dir/.tmp_$idx.png" "$dir/frame_$idx.png"
+                else
+                    rm -f "$dir/.tmp_$idx.png"
+                    break
+                fi
+                i=$((i + 1))
+                sleep 0.25
+            done
+        ' _ "$scratch/.frames-$name" $((secs * 2)) >/dev/null 2>&1 &
         record_pid=$!
     fi
 }
@@ -119,9 +151,15 @@ stop_recording() {
     if [ -n "$record_pid" ]; then
         wait "$record_pid" 2>/dev/null || true
         record_pid=
-        adb pull "/data/local/tmp/$name.mp4" "$evidence/$name.mp4" >/dev/null 2>&1 || true
-        adb shell rm -f "/data/local/tmp/$name.mp4" 2>/dev/null || true
         set_scales 0.0
+        if [ -d "$scratch/.frames-$name" ] && command -v ffmpeg >/dev/null 2>&1; then
+            ffmpeg -nostdin -hide_banner -loglevel error -y \
+                -framerate 3 -i "$scratch/.frames-$name/frame_%03d.png" \
+                -vf 'scale=trunc(iw/2)*2:trunc(ih/2)*2' \
+                -c:v libx264 -pix_fmt yuv420p -movflags +faststart \
+                "$evidence/$name.mp4" 2>/dev/null || true
+        fi
+        rm -rf "$scratch/.frames-$name"
     fi
 }
 
