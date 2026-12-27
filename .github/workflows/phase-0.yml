@@ -72,7 +72,9 @@ jobs:
         run: |
           cargo install cargo-ndk --version 4.1.2 --locked --debug
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends ffmpeg meson ninja-build nasm gperf autopoint libtool pkg-config cmake python3-docutils
+          sudo apt-get install -y --no-install-recommends ffmpeg ninja-build nasm gperf autopoint autoconf automake libtool pkg-config cmake python3-pip
+          sudo python3 -m pip install --break-system-packages --upgrade 'meson>=1.6.0' glad2 jinja2 docutils
+          meson --version
       - name: Cache libmpv ARM64 prefix
         if: github.event_name != 'workflow_dispatch' || inputs.host_checks_only == false
         uses: actions/cache@v4
@@ -124,7 +126,9 @@ jobs:
         run: |
           cargo install cargo-ndk --version 4.1.2 --locked --debug
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends ffmpeg meson ninja-build nasm gperf autopoint libtool pkg-config cmake python3-docutils
+          sudo apt-get install -y --no-install-recommends ffmpeg ninja-build nasm gperf autopoint autoconf automake libtool pkg-config cmake python3-pip
+          sudo python3 -m pip install --break-system-packages --upgrade 'meson>=1.6.0' glad2 jinja2 docutils
+          meson --version
       - name: Cache libmpv x86_64 prefix
         uses: actions/cache@v4
         with:
