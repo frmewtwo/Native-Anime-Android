@@ -255,10 +255,10 @@ class FunctionalityRegressionTest {
 
     @Test
     fun playbackErrorClassificationAndPermanentHttpRetryPolicyAreHonest() {
-        for (code in listOf(401, 403, 404, 410)) {
+        for (code in listOf(401, 403, 404, 410, 429)) {
             assertTrue("Expected $code to be permanent", PlaybackErrorPolicy.isPermanentHttpStatus(code))
         }
-        for (code in listOf(408, 429, 500, 502, 503, 504)) {
+        for (code in listOf(408, 500, 502, 503, 504)) {
             assertFalse("Expected $code to allow bounded retry", PlaybackErrorPolicy.isPermanentHttpStatus(code))
         }
 

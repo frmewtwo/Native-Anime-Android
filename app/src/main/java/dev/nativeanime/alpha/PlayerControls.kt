@@ -1132,7 +1132,10 @@ private fun errorHeading(kind: PlayerErrorKind): String = when (kind) {
     PlayerErrorKind.Unauthorized -> "Authorization failed"
     PlayerErrorKind.Expired -> "Stream expired"
     PlayerErrorKind.EmbedOnly -> "Native stream required"
-    PlayerErrorKind.UnsupportedFormat -> "Unsupported format"
+    PlayerErrorKind.NoSource -> "No compatible source"
+    PlayerErrorKind.ProviderUnavailable -> "Provider unavailable"
+    PlayerErrorKind.ProtectedMedia -> "Protected media"
+    PlayerErrorKind.UnsupportedFormat -> "Unsupported video format"
     PlayerErrorKind.DecoderInit -> "Decoder error"
     PlayerErrorKind.None, PlayerErrorKind.Unknown -> "Playback unavailable"
 }

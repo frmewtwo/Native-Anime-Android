@@ -346,12 +346,39 @@ verify_seek
 capture player-controls
 
 adb shell settings put system accelerometer_rotation 0
-adb shell settings put system user_rotation 1
-sleep 1
-ensure_controls 'text="Next"'
-capture player-landscape
 adb shell settings put system user_rotation 0
-sleep 1
+ensure_controls 'content-desc="Pause"'
+tap_text Pause
+ensure_controls 'content-desc="Play"'
+before_rotation=$(playback_position)
+test -n "$before_rotation"
+playback_pid=$(adb shell pidof "$package" | tr -d '\r')
+prepare_count() {
+    adb logcat -d --pid="$playback_pid" -s StillPlayback:I |
+        awk '/PrepareMedia3 elapsedMs=/ { count++ } END { print count + 0 }'
+}
+before_prepares=$(prepare_count)
+test "$before_prepares" -eq 1
+for rotation in 1 2; do
+    ensure_controls 'content-desc="Fullscreen"'
+    tap_text Fullscreen
+    ensure_controls 'content-desc="Exit fullscreen"'
+    wait_for_text 'text="Synthetic episode 1"'
+    if [ "$rotation" -eq 1 ]; then capture player-landscape; fi
+    tap_text 'Exit fullscreen'
+    ensure_controls 'content-desc="Fullscreen"'
+    ensure_controls 'content-desc="Play"'
+    test "$(playback_position)" = "$before_rotation"
+done
+test "$(prepare_count)" -eq "$before_prepares"
+report_pass 'Playback stayed paused at the same position through two fullscreen round trips using the same engine.'
+adb shell input keyevent KEYCODE_HOME
+adb shell am start -W --activity-single-top -n "$package/dev.nativeanime.alpha.MainActivity" --ez playbackSmoke true
+ensure_controls 'content-desc="Play"'
+test "$(playback_position)" = "$before_rotation"
+test "$(prepare_count)" -eq "$before_prepares"
+report_pass 'A background and foreground round trip retained the paused episode and engine.'
+tap_text Play
 
 ensure_controls 'text="Next"'
 tap_text Next
@@ -374,6 +401,15 @@ wait_for_text 'text="Synthetic episode 2"'
 capture player-libmpv
 verify_seek
 report_pass 'Native LGPL libmpv displayed moving video and received WebVTT cues from the same synthetic episode, and sought accurately on 16 KiB Android.'
+
+for transport in hls dash; do
+    adb shell am force-stop "$package"
+    adb shell am start -W -n "$package/dev.nativeanime.alpha.MainActivity" \
+        --ez playbackSmoke true --es playbackTransport "$transport"
+    wait_for_text 'text="Media3 ExoPlayer video ready"'
+    verify_video_motion "media3-$transport"
+    report_pass "Media3 displayed moving video from the synthetic $transport manifest and segments."
+done
 
 if [ "$run_catalog" = true ]; then
     catalog_smoke

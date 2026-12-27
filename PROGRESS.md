@@ -1,5 +1,27 @@
 # Implementation progress
 
+## Playback overhaul
+
+Branch `codex/playback-overhaul` starts at `2956e9a1c940bdeee38c0ac3e98e7408992f433b`, verified as the current remote `agy/extension-system` head. The remote `main` baseline is `59c8e239362baabff28d46f4f4ddd78b43374be6`.
+
+### Checkpoint 1 — Playback ownership and transport diagnostics
+
+- The catalog previously lost its in-memory playback request when fullscreen recreated the activity. The activity-scoped playback model now retains the session, engine, and source across activity recreation. The surface binds and unbinds separately. Backgrounding pauses playback and preserves intent. Closing the player restores the previous requested orientation.
+- Updating the selected source after initial discovery previously invalidated the engine effect. Engine transitions now run from explicit episode, source, retry, and engine commands. The state handle stores episode identity, playback preferences, provider preference, and resume position. Signed media URLs and request headers stay in memory.
+- Media3 reports nested HTTP status and redacted exception types. Rejected authorization and protected streams suppress automatic engine fallback. Libmpv uses redacted failure categories and native error codes. Sources that depend on origin-scoped headers use Media3 request handling.
+- Added synthetic HLS and DASH alongside the existing two MP4 fixtures. The emulator smoke script checks moving frames, captions, seek and episode switching, and tests the same paused position and engine through repeated fullscreen and background round trips.
+- Local Android compilation and all 35 Kotlin unit tests passed. FFmpeg decoded audio and video from the MP4, HLS and DASH fixtures before Android runtime testing.
+- Baseline Rust tests at `2956e9a` passed locally (40 unit and four integration). The existing baseline ARM64 APK artifact checksum verified, and its unchanged native libraries were reused for this checkpoint. [Baseline ARM64 run](https://github.com/frmewtwo/Native-Anime-Android/actions/runs/52100364585) · [Baseline emulator run](https://github.com/frmewtwo/Native-Anime-Android/actions/runs/52108974917)
+- Read current Zangetsu scheduler and playback resolver, Nuvio CMP player and Android runtime, CloudStream provider API and plugin manager, Aniyomi extension loader and manager, and Next Player controls and player model. The maintained Next Player repository is `anilbeesetti/nextplayer`. The official Android lifecycle, saved-state, Media3, Compose performance, Macrobenchmark, Perfetto FrameTimeline, Tokio, Reqwest, QuickJS-NG and rquickjs references informed the implementation and verification plan.
+
+### Remaining work
+
+1. Verify this checkpoint on 16 KiB Android with the smoke script. Inspect Media3 and libmpv runtime evidence, including fullscreen, app recreation, HLS, DASH, MP4, audio and subtitle tracks. Confirm scoped-header and expiry behavior against authorized provider fixtures. Record any provider-specific failures separately.
+2. Replace the serial QuickJS host with independent adaptive workers. Add bounded admission, provider affinity, cancellation, memory limits, eviction, and a deterministic slow/fast overlap regression. Stream validated provider results across UniFFI and start playback on the first suitable result. Preserve exact title, season, episode, strict Sub/Dub and explicit per-provider selection.
+3. Bound and cache episode availability lookups, pass title and season metadata to discovery, defer extension lifecycle work from the UI thread, and capture cold and warm startup plus first-frame timing against both baselines. Evaluate native-library and process isolation with measurements before changing process boundaries.
+4. Implement STILL Cinema controls, adaptive layouts, the progressive source sheet, and player options. Capture before and after portrait and landscape screenshots and exercise large text and gestures.
+5. Run full regression, lint and APK verification on the final head. Publish the signed ARM64 APK and SHA-256 with playback evidence. POCO X6 Pro 120 Hz timing and HyperOS behavior require physical-device verification.
+
 ## Phase 0 — Native Foundation
 
 The independent project has a Kotlin/Compose shell, a Rust library, UniFFI Kotlin binding generation, and a minified ARM64 smoke build workflow. The shell displays the result of a real native call. The instrumentation test checks that Kotlin coroutine cancellation drops the Rust future. This is a foundation check for the future provider path.

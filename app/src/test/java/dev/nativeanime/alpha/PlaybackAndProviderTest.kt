@@ -17,6 +17,26 @@ import uniffi.native_anime_core.Titles
 
 class PlaybackAndProviderTest {
 
+    @Test
+    fun mpvReportsHttpRejectionSeparatelyFromDecoding() {
+        assertEquals(PlayerErrorKind.Unauthorized, MpvErrorPolicy.classify("ffmpeg: HTTP error 403 Forbidden"))
+        assertEquals(PlayerErrorKind.Expired, MpvErrorPolicy.classify("ffmpeg: Server returned 410 Gone"))
+        assertEquals(PlayerErrorKind.Network, MpvErrorPolicy.classify("ffmpeg: HTTP/1.1 503 Service Unavailable"))
+        assertEquals(PlayerErrorKind.Unknown, MpvErrorPolicy.classify("loading failed"))
+        assertEquals(PlayerErrorKind.DecoderInit, MpvErrorPolicy.classify("mediacodec: decoder initialization failed"))
+    }
+
+    @Test
+    fun media3DistinguishesMalformedManifestAndDrm() {
+        assertEquals(PlayerErrorKind.UnsupportedFormat, PlaybackErrorPolicy.classifyErrorKind(
+            PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED,
+        ))
+        assertEquals(PlayerErrorKind.ProtectedMedia, PlaybackErrorPolicy.classifyErrorKind(
+            PlaybackException.ERROR_CODE_DRM_LICENSE_ACQUISITION_FAILED,
+        ))
+    }
+
+
     private fun sampleDetails(
         id: UInt = 191656u,
         format: String? = "TV",

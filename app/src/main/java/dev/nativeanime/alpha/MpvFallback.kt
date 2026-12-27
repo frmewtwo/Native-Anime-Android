@@ -292,11 +292,14 @@ internal class MpvPlayerTransport(
     private var textDisabled: Boolean = initialTextDisabled
     private var hwdecFallbackAttempted: Boolean = false
     private var activeHwdecMode: String = "mediacodec,mediacodec-copy"
+    private var requestedPlay = false
     private var paused: Boolean = true
     private var pausedForCache: Boolean = false
     private var eofReached: Boolean = false
     private var fileLoaded: Boolean = false
+    private var lastLoadError: PlayerErrorKind? = null
     private var completedNotified: Boolean = false
+    private var activeSurfaceOwner: Any? = null
     private var activeSurface: Surface? = null
     private var activeSurfaceWidth: Int = 0
     private var activeSurfaceHeight: Int = 0
@@ -326,8 +329,9 @@ internal class MpvPlayerTransport(
         return true
     }
 
-    fun attachSurface(surface: Surface, width: Int, height: Int) {
+    fun attachSurface(owner: Any, surface: Surface, width: Int, height: Int) {
         if (destroyed.get()) return
+        activeSurfaceOwner = owner
         activeSurface = surface
         if (width > 0) activeSurfaceWidth = width
         if (height > 0) activeSurfaceHeight = height
@@ -339,7 +343,8 @@ internal class MpvPlayerTransport(
         }
     }
 
-    fun updateSurfaceSize(width: Int, height: Int) {
+    fun updateSurfaceSize(owner: Any, width: Int, height: Int) {
+        if (activeSurfaceOwner !== owner) return
         if (width > 0) activeSurfaceWidth = width
         if (height > 0) activeSurfaceHeight = height
         val h = handle
@@ -347,7 +352,9 @@ internal class MpvPlayerTransport(
         MpvNative.nativeSetSurfaceSize(h, width, height)
     }
 
-    fun detachSurface() {
+    fun detachSurface(owner: Any) {
+        if (activeSurfaceOwner !== owner) return
+        activeSurfaceOwner = null
         activeSurface = null
         activeSurfaceWidth = 0
         activeSurfaceHeight = 0
@@ -383,6 +390,7 @@ internal class MpvPlayerTransport(
 
         this.currentUri = uri
         this.currentHeaders = headers
+        lastLoadError = null
         this.currentSubtitles = subtitles
         this.playbackRestarted = false
         this.videoWidth = 0L
@@ -417,6 +425,7 @@ internal class MpvPlayerTransport(
 
         MpvNative.nativeSetPropertyString(h, "hwdec", activeHwdecMode)
         MpvNative.nativeSetPropertyDouble(h, "speed", safeSpeed.toDouble())
+        requestedPlay = playWhenReady
         MpvNative.nativeSetPropertyFlag(h, "pause", !playWhenReady)
         MpvNative.nativeSetPropertyString(h, "start", if (safeStart > 0L) "+${safeStart / 1000.0}" else "none")
         MpvNative.nativeSetPropertyString(h, "alang", preferAudio.orEmpty())
@@ -498,23 +507,28 @@ internal class MpvPlayerTransport(
         }
     }
 
+    val hasMedia: Boolean get() = currentUri != null
+    val wantsToPlay: Boolean get() = requestedPlay
+
     override fun play() {
         val h = handle
         if (h == 0L || destroyed.get()) return
         if (eofReached) {
             MpvNative.nativeCommand(h, arrayOf("seek", "0", "absolute"))
         }
+        requestedPlay = true
         MpvNative.nativeSetPropertyFlag(h, "pause", false)
     }
 
     override fun pause() {
         val h = handle
         if (h == 0L || destroyed.get()) return
+        requestedPlay = false
         MpvNative.nativeSetPropertyFlag(h, "pause", true)
     }
 
     override fun togglePlayPause() {
-        if (snapshot.isPlaying) pause() else play()
+        if (wantsToPlay && !eofReached) pause() else play()
     }
 
     override fun seekTo(positionMs: Long) {
@@ -732,10 +746,11 @@ internal class MpvPlayerTransport(
             when (eventId) {
                 MPV_EVENT_START_FILE -> {
                     fileLoaded = false
+                    lastLoadError = null
                     playbackRestarted = false
                     snapshot = snapshot.copy(
                         state = PlayerPlaybackState.Buffering,
-                        loadingStage = "Connecting",
+                        loadingStage = "Preparing video",
                         errorMessage = null,
                         errorKind = PlayerErrorKind.None,
                     )
@@ -763,19 +778,18 @@ internal class MpvPlayerTransport(
                 }
                 MPV_EVENT_END_FILE -> {
                     if (errorCode != 0) {
-                        handleMpvFailure(errorMessage.ifBlank { "libmpv playback failed ($errorCode)." })
+                        handleMpvFailure(errorCode, errorMessage)
                     } else {
                         eofReached = true
                         recomputePlaybackState()
                     }
                 }
                 MPV_EVENT_LOG_MESSAGE -> {
-                    val lower = errorMessage.lowercase(Locale.US)
-                    if (!hwdecFallbackAttempted &&
-                        activeHwdecMode != "no" &&
-                        ("mediacodec" in lower || "hwdec" in lower || "hardware decoding" in lower)
+                    val kind = MpvErrorPolicy.classify(errorMessage)
+                    if (kind != PlayerErrorKind.Unknown && (lastLoadError == null ||
+                            kind == PlayerErrorKind.Unauthorized || kind == PlayerErrorKind.Expired)
                     ) {
-                        triggerSoftwareDecodeFallback()
+                        lastLoadError = kind
                     }
                 }
             }
@@ -786,7 +800,7 @@ internal class MpvPlayerTransport(
         snapshot = PlayerPlaybackSnapshot(
             engine = PlayerEngineKind.LibMpv,
             state = PlayerPlaybackState.Buffering,
-            loadingStage = "Resolving AniKoto source",
+            loadingStage = "Finding source",
         )
     }
 
@@ -798,25 +812,26 @@ internal class MpvPlayerTransport(
         )
     }
 
-    private fun handleMpvFailure(detail: String) {
-        val lower = detail.lowercase(Locale.US)
-        val isDecoderError = "codec" in lower || "decoder" in lower || "hwdec" in lower || "mediacodec" in lower
-        if (isDecoderError && !hwdecFallbackAttempted && activeHwdecMode != "no") {
+    private fun handleMpvFailure(code: Int, detail: String) {
+        val kind = lastLoadError ?: MpvErrorPolicy.classify(detail)
+        Log.w(TAG, "libmpv end-file code=$code kind=$kind")
+        if (kind == PlayerErrorKind.DecoderInit && !hwdecFallbackAttempted && activeHwdecMode != "no") {
             triggerSoftwareDecodeFallback()
             return
         }
-        val kind = when {
-            "401" in lower || "403" in lower || "unauthorized" in lower -> PlayerErrorKind.Unauthorized
-            "404" in lower || "410" in lower -> PlayerErrorKind.Expired
-            "network" in lower || "timeout" in lower || "connect" in lower || "tls" in lower -> PlayerErrorKind.Network
-            isDecoderError -> PlayerErrorKind.DecoderInit
-            else -> PlayerErrorKind.UnsupportedFormat
+        val message = when (kind) {
+            PlayerErrorKind.Unauthorized -> "Playback authorization failed."
+            PlayerErrorKind.Expired -> "This stream is no longer available."
+            PlayerErrorKind.Network -> "Connection interrupted. Retry playback."
+            PlayerErrorKind.DecoderInit -> "This video could not be decoded."
+            PlayerErrorKind.UnsupportedFormat -> "The video format is unsupported."
+            else -> "Could not open this video."
         }
         snapshot = snapshot.copy(
             state = PlayerPlaybackState.Idle,
             isPlaying = false,
             loadingStage = null,
-            errorMessage = detail,
+            errorMessage = message,
             errorKind = kind,
         )
     }
@@ -838,6 +853,7 @@ internal class MpvPlayerTransport(
     }
 
     private fun recomputePlaybackState() {
+        if (snapshot.errorMessage != null) return
         val nextState = when {
             eofReached -> PlayerPlaybackState.Ended
             !fileLoaded || pausedForCache -> PlayerPlaybackState.Buffering
@@ -845,7 +861,7 @@ internal class MpvPlayerTransport(
         }
         val playing = nextState == PlayerPlaybackState.Ready && !paused && !pausedForCache && !eofReached
         val stage = when {
-            nextState == PlayerPlaybackState.Buffering && !fileLoaded -> "Loading video"
+            nextState == PlayerPlaybackState.Buffering && !fileLoaded -> "Preparing video"
             nextState == PlayerPlaybackState.Buffering && pausedForCache -> "Buffering"
             else -> null
         }
@@ -889,6 +905,27 @@ internal class MpvPlayerTransport(
     }
 }
 
+internal object MpvErrorPolicy {
+    private val httpStatus = Regex("""(?i)\b(?:HTTP(?:/\d(?:\.\d)?)?(?: error)?|server returned)\s+([45]\d{2})\b""")
+
+    fun classify(detail: String): PlayerErrorKind {
+        val lower = detail.lowercase(Locale.US)
+        return when (httpStatus.find(detail)?.groupValues?.get(1)?.toIntOrNull() ?: 0) {
+            401, 403 -> PlayerErrorKind.Unauthorized
+            404, 410 -> PlayerErrorKind.Expired
+            in 400..599 -> PlayerErrorKind.Network
+            else -> when {
+                "unauthorized" in lower || "forbidden" in lower -> PlayerErrorKind.Unauthorized
+                "network" in lower || "timeout" in lower || "connection" in lower ||
+                    "tls" in lower -> PlayerErrorKind.Network
+                "decoder" in lower || "hwdec" in lower || "mediacodec" in lower -> PlayerErrorKind.DecoderInit
+                "unrecognized file format" in lower || "unsupported format" in lower -> PlayerErrorKind.UnsupportedFormat
+                else -> PlayerErrorKind.Unknown
+            }
+        }
+    }
+}
+
 @Composable
 internal fun MpvVideoSurface(
     transport: MpvPlayerTransport,
@@ -900,21 +937,21 @@ internal fun MpvVideoSurface(
             SurfaceView(viewContext).apply {
                 holder.addCallback(object : SurfaceHolder.Callback {
                     override fun surfaceCreated(holder: SurfaceHolder) {
-                        transport.attachSurface(holder.surface, width, height)
+                        transport.attachSurface(holder, holder.surface, width, height)
                     }
 
                     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-                        transport.updateSurfaceSize(width, height)
+                        transport.updateSurfaceSize(holder, width, height)
                     }
 
                     override fun surfaceDestroyed(holder: SurfaceHolder) {
-                        transport.detachSurface()
+                        transport.detachSurface(holder)
                     }
                 })
             }
         },
         onRelease = {
-            transport.detachSurface()
+            transport.detachSurface(it.holder)
         },
     )
 }

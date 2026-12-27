@@ -85,6 +85,7 @@ dependencies {
     implementation(libs.media3.ui)
     implementation(libs.activity.compose)
     implementation(libs.lifecycle.compose)
+    implementation(libs.lifecycle.viewmodel.savedstate)
     implementation(libs.coroutines.android)
     implementation(libs.coil.compose)
     implementation(libs.coil.network)

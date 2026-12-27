@@ -3,6 +3,7 @@ agp = "9.4.1"
 kotlin = "2.5.0"
 compose = "2026.12.00"
 activity = "1.13.1"
+lifecycle = "2.11.1"
 coroutines = "1.11.0"
 jna = "5.19.1"
 testRunner = "1.7.0"
@@ -12,7 +13,8 @@ haze = "2.3.0"
 splashscreen = "1.2.0"
 
 [libraries]
-lifecycle-compose = { module = "androidx.lifecycle:lifecycle-runtime-compose", version = "2.11.1" }
+lifecycle-compose = { module = "androidx.lifecycle:lifecycle-runtime-compose", version.ref = "lifecycle" }
+lifecycle-viewmodel-savedstate = { module = "androidx.lifecycle:lifecycle-viewmodel-savedstate", version.ref = "lifecycle" }
 compose-material = { module = "androidx.compose.material3:material3" }
 compose-animation = { module = "androidx.compose.animation:animation" }
 core-splashscreen = { module = "androidx.core:core-splashscreen", version.ref = "splashscreen" }

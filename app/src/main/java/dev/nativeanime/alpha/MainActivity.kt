@@ -9,6 +9,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.lifecycle.ViewModelProvider
 import androidx.compose.animation.AnimatedContentScope
 import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.animation.SharedTransitionLayout
@@ -30,7 +31,6 @@ import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.toArgb
@@ -49,6 +49,13 @@ internal val LocalSharedTransitionScope = compositionLocalOf<SharedTransitionSco
 internal val LocalNavAnimatedContentScope = compositionLocalOf<AnimatedContentScope?> { null }
 
 class MainActivity : ComponentActivity() {
+    private lateinit var playback: PlaybackSessionModel
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        playback.session?.persist()
+        super.onSaveInstanceState(outState)
+    }
+
     @OptIn(ExperimentalSharedTransitionApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         val splashScreen = installSplashScreen()
@@ -90,10 +97,13 @@ class MainActivity : ComponentActivity() {
         val smokeBuild = packageName.endsWith(".smoke")
         val nativeSmoke = smokeBuild && intent.getBooleanExtra("nativeSmoke", false)
 
+        playback = ViewModelProvider(this)[PlaybackSessionModel::class.java]
+        playback.restore(this)
+        if (savedInstanceState == null && smokeBuild && intent.getBooleanExtra("playbackSmoke", false)) {
+            playback.open(this, smokePlaybackRequest(intent.getStringExtra("playbackTransport")))
+        }
+
         setContent {
-            var playbackTest by rememberSaveable {
-                mutableStateOf(smokeBuild && intent.getBooleanExtra("playbackSmoke", false))
-            }
             StillTheme {
                 val palette = LocalStillPalette.current
                 val view = LocalView.current
@@ -119,15 +129,12 @@ class MainActivity : ComponentActivity() {
                     CompositionLocalProvider(LocalSharedTransitionScope provides this) {
                         when {
                             nativeSmoke -> FoundationStatus()
-                            playbackTest -> PlaybackScreen(
-                                request = PlaybackSessionRequest(
-                                    animeId = 0L,
-                                    animeTitle = "Smoke Test",
-                                    episodes = TEST_EPISODES,
-                                ),
-                                close = { playbackTest = false },
-                            )
-                            else -> CatalogApp()
+                            smokeBuild && playback.session?.request?.animeId == 0L -> {
+                                playback.session?.let { session ->
+                                    PlaybackScreen(session) { playback.close(this@MainActivity) }
+                                }
+                            }
+                            else -> CatalogApp(playback)
                         }
                     }
                 }

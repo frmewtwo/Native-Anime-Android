@@ -490,7 +490,7 @@ internal object ProviderCatalog {
             priority = TaskPriority.CRITICAL,
         ) ?: throw ExtensionPlaybackException(
             message = NO_EXTENSIONS_ENABLED_MESSAGE,
-            errorKind = PlayerErrorKind.UnsupportedFormat,
+            errorKind = PlayerErrorKind.NoSource,
         )
 
         val validSources = result.sources.mapNotNull(ExtensionSourcePolicy::mapPlaybackSource)
@@ -500,11 +500,14 @@ internal object ProviderCatalog {
                 "RateLimited", "NetworkTimeout" -> PlayerErrorKind.Network
                 "PermissionViolation", "Untrusted" -> PlayerErrorKind.Unauthorized
                 "ExpiredStream" -> PlayerErrorKind.Expired
-                "UnsupportedMedia", "AudioUnavailable" -> PlayerErrorKind.UnsupportedFormat
-                else -> PlayerErrorKind.UnsupportedFormat
+                "UnsupportedMedia" -> PlayerErrorKind.UnsupportedFormat
+                "AudioUnavailable", null -> PlayerErrorKind.NoSource
+                else -> PlayerErrorKind.ProviderUnavailable
             }
             val msg = when {
-                firstErr != null -> "${firstErr.providerName}: ${firstErr.errorMessage}"
+                firstErr != null && kind == PlayerErrorKind.Unauthorized -> "${firstErr.providerName} rejected access."
+                firstErr != null && kind == PlayerErrorKind.Network -> "Could not reach ${firstErr.providerName}. Try again shortly."
+                firstErr != null && kind == PlayerErrorKind.ProviderUnavailable -> "${firstErr.providerName} is unavailable."
                 result.outcomes.isEmpty() -> NO_EXTENSIONS_ENABLED_MESSAGE
                 else -> "No playable native source found for episode ${episode.number}."
             }

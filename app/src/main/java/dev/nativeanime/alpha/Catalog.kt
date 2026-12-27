@@ -180,7 +180,7 @@ private fun Modifier.stillSharedPosterBounds(key: Any): Modifier {
 }
 
 @Composable
-internal fun CatalogApp() {
+internal fun CatalogApp(playback: PlaybackSessionModel) {
     val context = LocalContext.current
     val palette = LocalStillPalette.current
     val themeConfig = LocalStillThemeConfig.current
@@ -204,7 +204,8 @@ internal fun CatalogApp() {
     var animeId by rememberSaveable { mutableStateOf<Long?>(null) }
     var watchFromHome by rememberSaveable { mutableStateOf(false) }
     var watchEpisodeFromHome by rememberSaveable { mutableStateOf<String?>(null) }
-    var activePlayback by remember { mutableStateOf<PlaybackSessionRequest?>(null) }
+    val activePlayback = playback.session
+    val activity = LocalContext.current as? android.app.Activity
 
     var query by rememberSaveable { mutableStateOf("") }
     val search = remember { CatalogSearch() }
@@ -378,7 +379,7 @@ internal fun CatalogApp() {
                                     animeId = it.toLong()
                                 },
                                 launchPlayback = { request ->
-                                    activePlayback = request
+                                    activity?.let { playback.open(it, request) }
                                 },
                                 rememberArtwork = { anime, artwork ->
                                     artwork.poster?.let { posters.cache(anime.id, it) }
@@ -496,13 +497,13 @@ internal fun CatalogApp() {
                 ExitTransition.None
             },
         ) {
-            val request = activePlayback
-            if (request != null) {
+            val session = activePlayback
+            if (session != null) {
                 PlaybackScreen(
-                    request = request,
-                    titleLogo = posters.cachedTitle(request.animeId)?.url,
+                    session = session,
+                    titleLogo = posters.cachedTitle(session.request.animeId)?.url,
                     close = {
-                        activePlayback = null
+                        activity?.let(playback::close)
                         watchFromHome = false
                         watchEpisodeFromHome = null
                     },

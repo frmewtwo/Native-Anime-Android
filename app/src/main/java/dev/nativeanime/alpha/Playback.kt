@@ -11,8 +11,6 @@ import android.media.AudioAttributes as AndroidAudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.net.Uri
-import android.os.Build
-import android.util.Log
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityManager
 import androidx.activity.compose.BackHandler
@@ -31,7 +29,6 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -46,39 +43,25 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
-import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.TrackGroup
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
-import androidx.media3.common.text.CueGroup
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import okhttp3.OkHttpClient
 import okhttp3.HttpUrl.Companion.toHttpUrl
-import uniffi.native_anime_core.CatalogException
 import androidx.media3.datasource.HttpDataSource
-import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.analytics.AnalyticsListener
-import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
-import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
-import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
-import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy.LoadErrorInfo
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
@@ -118,7 +101,7 @@ private val playbackHttpClient by lazy {
 }
 
 @OptIn(UnstableApi::class)
-private fun resolvedMediaDataSource(context: Context, episode: PlayableEpisode): DefaultDataSource.Factory {
+internal fun resolvedMediaDataSource(context: Context, episode: PlayableEpisode): DefaultDataSource.Factory {
     if (episode.providerEpisode == null && episode.extensionProviderId == null) {
         return DefaultDataSource.Factory(context)
     }
@@ -138,7 +121,7 @@ private fun resolvedMediaDataSource(context: Context, episode: PlayableEpisode):
     return DefaultDataSource.Factory(context, OkHttpDataSource.Factory(client))
 }
 
-private fun subtitleMimeType(uri: Uri): String? = when (uri.lastPathSegment?.substringAfterLast('.')?.lowercase()) {
+internal fun subtitleMimeType(uri: Uri): String? = when (uri.lastPathSegment?.substringAfterLast('.')?.lowercase()) {
     "vtt" -> MimeTypes.TEXT_VTT
     "srt" -> MimeTypes.APPLICATION_SUBRIP
     "ass", "ssa" -> MimeTypes.TEXT_SSA
@@ -156,9 +139,20 @@ internal val TEST_EPISODES = (1..2).map { index ->
     )
 }
 
-@OptIn(UnstableApi::class)
-private class PlaybackSurface {
-    var view: PlayerView? = null
+internal fun smokePlaybackRequest(transport: String?): PlaybackSessionRequest {
+    val fixture = when (transport) {
+        "hls" -> "hls/stream.m3u8" to MimeTypes.APPLICATION_M3U8
+        "dash" -> "dash/stream.mpd" to MimeTypes.APPLICATION_MPD
+        else -> null
+    }
+    val episodes = if (fixture == null) TEST_EPISODES else listOf(
+        TEST_EPISODES.first().copy(
+            key = "fixture-$transport-1",
+            uri = Uri.parse("asset:///playback/${fixture.first}"),
+            mimeType = fixture.second,
+        ),
+    )
+    return PlaybackSessionRequest(0L, "Smoke Test", episodes)
 }
 
 private class Media3TrackHandle(
@@ -175,7 +169,7 @@ private class Media3QualityHandle(
 )
 
 @OptIn(UnstableApi::class)
-private class Media3PlayerTransport(
+internal class Media3PlayerTransport(
     initialSpeed: Float,
     initialTextDisabled: Boolean,
 ) : PlayerTransport {
@@ -409,12 +403,7 @@ private class Media3PlayerTransport(
 
     override fun togglePlayPause() {
         val active = engine ?: return
-        if (active.isPlaying) {
-            active.pause()
-        } else {
-            if (active.playbackState == Player.STATE_ENDED) active.seekTo(0L)
-            active.play()
-        }
+        if (active.playWhenReady && active.playbackState != Player.STATE_ENDED) pause() else play()
     }
 
     override fun seekTo(positionMs: Long) {
@@ -528,8 +517,13 @@ private class Media3PlayerTransport(
 }
 
 internal object PlaybackErrorPolicy {
+    fun httpStatus(error: Throwable): Int? =
+        generateSequence(error) { it.cause }.take(8)
+            .filterIsInstance<HttpDataSource.InvalidResponseCodeException>()
+            .firstOrNull()?.responseCode
+
     fun isPermanentHttpStatus(responseCode: Int): Boolean =
-        responseCode == 401 || responseCode == 403 || responseCode == 404 || responseCode == 410
+        responseCode == 401 || responseCode == 403 || responseCode == 404 || responseCode == 410 || responseCode == 429
 
     fun classifyErrorKind(
         errorCode: Int,
@@ -543,10 +537,16 @@ internal object PlaybackErrorPolicy {
             errorCode == PlaybackException.ERROR_CODE_IO_UNSPECIFIED ||
             errorCode == PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE ||
             errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS -> PlayerErrorKind.Network
-        errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED -> PlayerErrorKind.DecoderInit
+        errorCode == PlaybackException.ERROR_CODE_DRM_SCHEME_UNSUPPORTED ||
+            errorCode in PlaybackException.ERROR_CODE_DRM_UNSPECIFIED..PlaybackException.ERROR_CODE_DRM_LICENSE_EXPIRED ->
+            PlayerErrorKind.ProtectedMedia
+        errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ||
+            errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED -> PlayerErrorKind.DecoderInit
         errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED ||
             errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES ||
             errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED ||
+            errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED ||
+            errorCode == PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED ||
             errorCode == PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED -> PlayerErrorKind.UnsupportedFormat
         else -> PlayerErrorKind.Unknown
     }
@@ -566,11 +566,14 @@ internal object PlaybackErrorPolicy {
             "Connection interrupted. Retry playback."
         errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ->
             "Stream request failed. Retry playback."
+        errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED ||
+            errorCode == PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED -> "The server returned invalid media data."
+        errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED ||
+            errorCode == PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED -> "The video format is unsupported."
         errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ||
+            errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED ||
             errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED ||
-            errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES ||
-            errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED ||
-            errorCode == PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED ->
+            errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES ->
             if (fallbackAvailable) "Decoder error. Compatibility player available."
             else "This video cannot be played on this device."
         errorCode == PlaybackException.ERROR_CODE_DRM_SCHEME_UNSUPPORTED ||
@@ -629,35 +632,21 @@ private fun SubtitleStyleConfig.toCaptionStyleCompat(): CaptionStyleCompat {
     )
 }
 
-private fun Int.toPlayerPlaybackState(): PlayerPlaybackState = when (this) {
+internal fun Int.toPlayerPlaybackState(): PlayerPlaybackState = when (this) {
     Player.STATE_BUFFERING -> PlayerPlaybackState.Buffering
     Player.STATE_READY -> PlayerPlaybackState.Ready
     Player.STATE_ENDED -> PlayerPlaybackState.Ended
     else -> PlayerPlaybackState.Idle
 }
 
-@Composable
-internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) {
-    val prefs = LocalStillPlaybackPreferences.current
-    val request = remember(episodes, prefs.enginePreference) {
-        PlaybackSessionRequest(
-            animeId = episodes.firstOrNull()?.animeId ?: 0L,
-            animeTitle = episodes.firstOrNull()?.title ?: "Playback",
-            episodes = episodes,
-            initialIndex = 0,
-            enginePreference = prefs.enginePreference,
-        )
-    }
-    PlaybackScreen(request = request, close = close)
-}
-
 @OptIn(UnstableApi::class)
 @Composable
-internal fun PlaybackScreen(request: PlaybackSessionRequest, titleLogo: String? = null, close: () -> Unit) {
+internal fun PlaybackScreen(session: PlaybackSession, titleLogo: String? = null, close: () -> Unit) = with(session) {
+    val request = session.request
     val episodes = request.episodes
     if (episodes.isEmpty()) {
         LaunchedEffect(Unit) { close() }
-        return
+        return@with
     }
 
     val context = LocalContext.current
@@ -687,123 +676,28 @@ internal fun PlaybackScreen(request: PlaybackSessionRequest, titleLogo: String? 
         }
     }
 
-    var index by rememberSaveable(request.animeId, request.initialIndex) {
-        mutableIntStateOf(request.initialIndex.coerceIn(0, episodes.lastIndex))
-    }
-    val safeIndex = index.coerceIn(0, episodes.lastIndex)
+    val safeIndex = index
     val episode = episodes[safeIndex]
-
-    val mpvAvailable = remember { MpvEngineBridge.isAvailable }
-    var activeEngineKindName by rememberSaveable(request.animeId, request.enginePreference) {
-        mutableStateOf(
-            PlaybackEngineSelector.resolveInitialEngine(request.enginePreference, mpvAvailable).name,
-        )
-    }
-    val activeEngineKind = runCatching { PlayerEngineKind.valueOf(activeEngineKindName) }
-        .getOrDefault(PlayerEngineKind.Media3)
-
-    var resolveAttempt by remember(episode.key) { mutableIntStateOf(0) }
-    var fallbackAttemptedForEpisode by remember(episode.key) { mutableStateOf(false) }
-    var pendingResumePositionMs by remember(episode.key) { mutableStateOf<Long?>(null) }
-    var availableSources by remember(episode.key) { mutableStateOf<List<ExtensionSourceOption>>(emptyList()) }
-    var selectedSourceId by remember(episode.key) { mutableStateOf<String?>(null) }
-    var failedSourceIds by remember(episode.key) { mutableStateOf<Set<String>>(emptySet()) }
-    var sourceSheetOpen by remember { mutableStateOf(false) }
-
-    var media3Player by remember { mutableStateOf<ExoPlayer?>(null) }
-    val surface = remember { PlaybackSurface() }
-    var playIntent by rememberSaveable { mutableStateOf(true) }
+    val resizeMode = fitMode.toResizeMode()
+    var sourceSheetOpen by rememberSaveable { mutableStateOf(false) }
     var controlsVisible by rememberSaveable { mutableStateOf(true) }
     var locked by rememberSaveable { mutableStateOf(false) }
-    var speed by rememberSaveable { mutableStateOf(1f) }
-    var fitModeName by rememberSaveable(playbackPrefs.defaultFitMode) {
-        mutableStateOf(playbackPrefs.defaultFitMode.name)
-    }
-    val fitMode = runCatching { PlayerFitMode.valueOf(fitModeName) }.getOrDefault(playbackPrefs.defaultFitMode)
-    val resizeMode = fitMode.toResizeMode()
-
-    var preferAudio by rememberSaveable {
-        mutableStateOf(
-            playbackPrefs.preferredAudio.takeIf(String::isNotBlank),
-        )
-    }
-    var preferText by rememberSaveable {
-        val raw = playbackPrefs.preferredSubtitle
-        mutableStateOf(raw.takeIf { it.isNotBlank() && it != "off" })
-    }
-    var textDisabled by rememberSaveable {
-        val raw = playbackPrefs.preferredSubtitle
-        mutableStateOf(raw == "off")
-    }
-
-    var feedbackMessage by remember { mutableStateOf<String?>(null) }
-    var feedbackNonce by remember { mutableIntStateOf(0) }
     var interactionNonce by remember { mutableIntStateOf(0) }
     var scrubbing by remember { mutableStateOf(false) }
-
-    val initialOrientation = rememberSaveable {
-        activity?.requestedOrientation ?: ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-    }
     val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
-
-    val playbackScope = rememberCoroutineScope()
-    val media3Transport = remember {
-        Media3PlayerTransport(
-            initialSpeed = sanitizePlaybackSpeed(speed),
-            initialTextDisabled = textDisabled,
-        )
-    }
-    val mpvTransport = remember {
-        MpvPlayerTransport(
-            initialSpeed = sanitizePlaybackSpeed(speed),
-            initialTextDisabled = textDisabled,
-        )
-    }
-    DisposableEffect(mpvTransport) {
-        onDispose { mpvTransport.destroy() }
-    }
-    val activeTransport: PlayerTransport =
-        if (activeEngineKind == PlayerEngineKind.LibMpv) mpvTransport else media3Transport
-
-    val showFeedback: (String) -> Unit = { message ->
-        feedbackMessage = message
-        feedbackNonce++
-    }
     val bumpInteraction: () -> Unit = { interactionNonce++ }
+    SideEffect { configure(playbackPrefs) }
 
-    SideEffect {
-        val retryResolution: (() -> Unit)? = if (episode.extensionProviderId != null || episode.providerEpisode != null) {
-            {
-                pendingResumePositionMs = activeTransport.positionMs.longValue.takeIf { it > 0L }
-                failedSourceIds = emptySet()
-                selectedSourceId = null
-                resolveAttempt++
+    DisposableEffect(lifecycle, session) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> setForeground(true)
+                Lifecycle.Event.ON_STOP -> setForeground(false)
+                else -> Unit
             }
-        } else {
-            null
         }
-        media3Transport.onResolveRetry = retryResolution
-        mpvTransport.onResolveRetry = retryResolution
-        media3Transport.onSpeedChanged = { speed = it }
-        media3Transport.onTrackPreferencesChanged = { audio, text, disabled ->
-            preferAudio = audio
-            preferText = text
-            textDisabled = disabled
-        }
-        mpvTransport.onSpeedChanged = { speed = it }
-        mpvTransport.onTrackPreferencesChanged = { audio, text, disabled ->
-            preferAudio = audio
-            preferText = text
-            textDisabled = disabled
-        }
-        mpvTransport.onEpisodeCompleted = { durMs ->
-            database.markCompletedAsync(
-                episode.key,
-                durationMs = durMs,
-                animeId = episode.animeId,
-                title = episode.title,
-            )
-        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
     }
 
     val episodeItems = remember(episodes, savedProgress, safeIndex) {
@@ -827,23 +721,6 @@ internal fun PlaybackScreen(request: PlaybackSessionRequest, titleLogo: String? 
         }
     }
 
-    val switchEngine: (PlayerEngineKind, Boolean) -> Unit = { target, isAutoFallback ->
-        if (target == PlayerEngineKind.LibMpv && !mpvAvailable) {
-            showFeedback("Native libmpv is not available on this build")
-        } else if (target != activeEngineKind) {
-            val currentPos = activeTransport.positionMs.longValue.coerceAtLeast(0L)
-            pendingResumePositionMs = currentPos
-            playIntent = activeTransport.snapshot.isPlaying || playIntent
-            if (isAutoFallback) {
-                fallbackAttemptedForEpisode = true
-                showFeedback("Switched to libmpv compatibility engine")
-            } else {
-                showFeedback("Switched to ${target.label}")
-            }
-            activeEngineKindName = target.name
-        }
-    }
-
     BackHandler {
         if (locked) {
             locked = false
@@ -862,14 +739,27 @@ internal fun PlaybackScreen(request: PlaybackSessionRequest, titleLogo: String? 
     }
 
     // Audio focus & headphone disconnect handling for libmpv (Media3 handles its own via setAudioAttributes + setHandleAudioBecomingNoisy).
-    DisposableEffect(context, activeEngineKind, audioManager) {
+    DisposableEffect(context, activeEngineKind, mpvTransport, audioManager) {
         if (activeEngineKind != PlayerEngineKind.LibMpv || audioManager == null) {
             return@DisposableEffect onDispose {}
         }
+        var resumeOnFocus = false
         val focusListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
             when (focusChange) {
-                AudioManager.AUDIOFOCUS_LOSS, AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> mpvTransport.pause()
-                AudioManager.AUDIOFOCUS_GAIN -> if (playIntent) mpvTransport.play()
+                AudioManager.AUDIOFOCUS_LOSS -> {
+                    resumeOnFocus = false
+                    mpvTransport.pause()
+                }
+                AudioManager.AUDIOFOCUS_LOSS_TRANSIENT, AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                    resumeOnFocus = mpvTransport.wantsToPlay
+                    mpvTransport.pause()
+                }
+                AudioManager.AUDIOFOCUS_GAIN -> {
+                    if (resumeOnFocus && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                        mpvTransport.play()
+                    }
+                    resumeOnFocus = false
+                }
             }
         }
         val focusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
@@ -881,11 +771,19 @@ internal fun PlaybackScreen(request: PlaybackSessionRequest, titleLogo: String? 
             )
             .setOnAudioFocusChangeListener(focusListener)
             .build()
-        audioManager.requestAudioFocus(focusRequest)
+        val focusObserver = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> audioManager.requestAudioFocus(focusRequest)
+                Lifecycle.Event.ON_STOP -> audioManager.abandonAudioFocusRequest(focusRequest)
+                else -> Unit
+            }
+        }
+        lifecycle.addObserver(focusObserver)
 
         val noisyReceiver = object : BroadcastReceiver() {
             override fun onReceive(ctx: Context?, intent: Intent?) {
                 if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
+                    resumeOnFocus = false
                     mpvTransport.pause()
                 }
             }
@@ -898,391 +796,9 @@ internal fun PlaybackScreen(request: PlaybackSessionRequest, titleLogo: String? 
         )
 
         onDispose {
+            lifecycle.removeObserver(focusObserver)
             runCatching { context.unregisterReceiver(noisyReceiver) }
             audioManager.abandonAudioFocusRequest(focusRequest)
-        }
-    }
-
-    // Throttle nonessential extension workers while video playback is active.
-    DisposableEffect(Unit) {
-        StillExtensionController.setActivePlaybackIfInitialized(true)
-        onDispose {
-            StillExtensionController.setActivePlaybackIfInitialized(false)
-        }
-    }
-
-    // Single active engine lifecycle tied to (lifecycle, episode, activeEngineKind, selectedSourceId, resolveAttempt).
-    DisposableEffect(lifecycle, episode, activeEngineKind, selectedSourceId, resolveAttempt) {
-        val safeInitialSpeed = sanitizePlaybackSpeed(speed)
-        if (activeEngineKind == PlayerEngineKind.Media3) {
-            media3Transport.resetForEpisode(
-                initialPositionMs = pendingResumePositionMs ?: 0L,
-                speed = safeInitialSpeed,
-                preferAudio = preferAudio,
-                preferText = preferText,
-                textDisabled = textDisabled,
-            )
-        }
-
-        var disposed = false
-        var started = false
-        var openJob: Job? = null
-
-        fun open() {
-            if (disposed || started || openJob != null) return
-            started = true
-            openJob = playbackScope.launch {
-                val resumePositionMs = pendingResumePositionMs ?: try {
-                    if (playbackPrefs.resumeMode == "start_over" ||
-                        (request.startAtBeginning && safeIndex == request.initialIndex)
-                    ) 0L
-                    else withContext(Dispatchers.IO) { database.getPositionMs(episode.key) }
-                } catch (error: CancellationException) {
-                    throw error
-                } catch (_: Exception) {
-                    0L
-                }
-                pendingResumePositionMs = null
-                if (disposed || !started) return@launch
-
-                val resolvedEpisode = when {
-                    episode.extensionProviderId != null -> {
-                        val preselected = availableSources.firstOrNull { it.id == selectedSourceId }
-                        if (preselected != null) {
-                            ProviderCatalog.applySourceOption(episode, preselected, availableSources)
-                        } else {
-                            if (activeEngineKind == PlayerEngineKind.LibMpv) mpvTransport.showResolving()
-                            else media3Transport.updateState(PlayerPlaybackState.Buffering, "Resolving playback source")
-                            try {
-                                val resolved = ProviderCatalog.resolveExtensionEpisode(
-                                    context = context,
-                                    animeTitle = request.animeTitle,
-                                    episode = episode,
-                                    audioPreference = playbackPrefs.preferredAudio,
-                                    preferredQuality = playbackPrefs.qualityPreference,
-                                    preferredProviderId = episode.extensionProviderId,
-                                )
-                                availableSources = resolved.availableSources
-                                val activeOpt = resolved.availableSources.firstOrNull { it.url == resolved.uri.toString() }
-                                if (activeOpt != null && selectedSourceId == null) {
-                                    selectedSourceId = activeOpt.id
-                                }
-                                resolved
-                            } catch (error: ExtensionPlaybackException) {
-                                if (activeEngineKind == PlayerEngineKind.LibMpv) mpvTransport.showSourceError(error.message, error.errorKind)
-                                else media3Transport.updateError(error.message, error.errorKind)
-                                openJob = null
-                                return@launch
-                            }
-                        }
-                    }
-                    episode.providerEpisode != null -> {
-                        if (activeEngineKind == PlayerEngineKind.LibMpv) mpvTransport.showResolving()
-                        else media3Transport.updateState(PlayerPlaybackState.Buffering, "Resolving playback source")
-                        try {
-                            ProviderCatalog.resolveEpisode(episode, playbackPrefs.preferredAudio)
-                        } catch (error: CatalogException) {
-                            val (message, kind) = when (error) {
-                                is CatalogException.Unavailable -> "No native source available for this episode and audio preference." to PlayerErrorKind.UnsupportedFormat
-                                is CatalogException.Unauthorized -> "Playback source rejected access." to PlayerErrorKind.Unauthorized
-                                is CatalogException.Offline -> "Could not reach playback source. Retry playback." to PlayerErrorKind.Network
-                                is CatalogException.RateLimited -> "Playback source rate limited this request. Retry shortly." to PlayerErrorKind.Network
-                                is CatalogException.InvalidResponse -> "Playback source returned invalid stream data." to PlayerErrorKind.UnsupportedFormat
-                            }
-                            if (activeEngineKind == PlayerEngineKind.LibMpv) mpvTransport.showSourceError(message, kind)
-                            else media3Transport.updateError(message, kind)
-                            openJob = null
-                            return@launch
-                        }
-                    }
-                    else -> episode
-                }
-                if (disposed || !started) return@launch
-
-                if (activeEngineKind == PlayerEngineKind.LibMpv) {
-                    if ((resolvedEpisode.providerEpisode != null || resolvedEpisode.extensionProviderId != null) &&
-                        !isValidStreamUri(resolvedEpisode.uri.toString())
-                    ) {
-                        mpvTransport.showSourceError(
-                            "Invalid native stream URL.",
-                            PlayerErrorKind.UnsupportedFormat,
-                        )
-                        openJob = null
-                        return@launch
-                    }
-                    val resolvedUri = withContext(Dispatchers.IO) { resolveMpvReadableUri(context, resolvedEpisode.uri) }
-                    val subtitles = withContext(Dispatchers.IO) {
-                        resolvedEpisode.externalSubtitles.map {
-                            it.copy(uri = resolveMpvReadableUri(context, it.uri))
-                        } + listOfNotNull(resolvedEpisode.subtitle?.let {
-                            ExternalPlaybackSubtitle(resolveMpvReadableUri(context, it), "en", "English", true)
-                        })
-                    }
-                    if (disposed || !started) return@launch
-                    mpvTransport.loadMedia(
-                        uri = resolvedUri,
-                        headers = resolvedEpisode.headers,
-                        subtitles = subtitles,
-                        startPositionMs = resumePositionMs,
-                        playWhenReady = playIntent,
-                        speed = sanitizePlaybackSpeed(speed),
-                        preferAudio = preferAudio,
-                        preferText = preferText,
-                        textDisabled = textDisabled,
-                        subtitleStyle = playbackPrefs.subtitleStyle,
-                        fitMode = fitMode,
-                    )
-                    openJob = null
-                    return@launch
-                }
-
-                // Media3 path
-                if (media3Player != null) {
-                    openJob = null
-                    return@launch
-                }
-                media3Transport.updateState(PlayerPlaybackState.Buffering, "Preparing video")
-                media3Transport.positionMs.longValue = resumePositionMs
-                media3Transport.bufferedPositionMs.longValue = resumePositionMs
-
-                val renderers = DefaultRenderersFactory(context.applicationContext)
-                    .setEnableDecoderFallback(true)
-                if (Build.HARDWARE == "ranchu" && Build.SUPPORTED_ABIS.firstOrNull() == "x86_64") {
-                    renderers.setMediaCodecSelector { mime, secure, tunneling ->
-                        val decoders = MediaCodecSelector.DEFAULT.getDecoderInfos(mime, secure, tunneling)
-                        decoders.filter { it.softwareOnly }.ifEmpty { decoders }
-                    }
-                }
-                val dataSourceFactory = resolvedMediaDataSource(context.applicationContext, resolvedEpisode)
-                val sourceFactory = DefaultMediaSourceFactory(dataSourceFactory)
-                    .setLoadErrorHandlingPolicy(object : DefaultLoadErrorHandlingPolicy(1) {
-                        override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorInfo): Long {
-                            val exception = loadErrorInfo.exception
-                            if (exception is HttpDataSource.InvalidResponseCodeException &&
-                                PlaybackErrorPolicy.isPermanentHttpStatus(exception.responseCode)
-                            ) {
-                                return C.TIME_UNSET
-                            }
-                            return if (loadErrorInfo.errorCount > 1) C.TIME_UNSET
-                            else super.getRetryDelayMsFor(loadErrorInfo)
-                        }
-                    })
-                val engine = ExoPlayer.Builder(context.applicationContext, renderers)
-                    .setMediaSourceFactory(sourceFactory)
-                    .build()
-                if (disposed || !started) {
-                    engine.release()
-                    return@launch
-                }
-                media3Player = engine
-                val activeSpeed = sanitizePlaybackSpeed(speed)
-                media3Transport.attach(engine, activeSpeed, preferAudio, preferText, textDisabled)
-                media3Transport.updateState(PlayerPlaybackState.Buffering, "Connecting")
-                val audioAttributes = AudioAttributes.Builder()
-                    .setUsage(C.USAGE_MEDIA)
-                    .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
-                    .build()
-                engine.setAudioAttributes(audioAttributes, true)
-                engine.setHandleAudioBecomingNoisy(true)
-                engine.setPlaybackSpeed(activeSpeed)
-
-                val trackParamsBuilder = engine.trackSelectionParameters.buildUpon()
-                    .setPreferredAudioLanguage(preferAudio)
-                    .setPreferredTextLanguage(preferText)
-                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, textDisabled)
-                val targetHeight = playbackPrefs.qualityPreference.removeSuffix("p").toIntOrNull()
-                if (targetHeight != null && targetHeight > 0) {
-                    trackParamsBuilder.setMaxVideoSize(Int.MAX_VALUE, targetHeight)
-                }
-                engine.trackSelectionParameters = trackParamsBuilder.build()
-
-                engine.addAnalyticsListener(object : AnalyticsListener {
-                    override fun onVideoDecoderInitialized(
-                        eventTime: AnalyticsListener.EventTime,
-                        decoderName: String,
-                        initializedTimestampMs: Long,
-                        initializationDurationMs: Long,
-                    ) {
-                        if (media3Player === engine) media3Transport.updateDecoder(decoderName)
-                    }
-                })
-                engine.addListener(object : Player.Listener {
-                    override fun onEvents(active: Player, events: Player.Events) {
-                        if (media3Player !== active) return
-                        if (events.containsAny(
-                                Player.EVENT_TIMELINE_CHANGED,
-                                Player.EVENT_AVAILABLE_COMMANDS_CHANGED,
-                                Player.EVENT_PLAYBACK_STATE_CHANGED,
-                            )
-                        ) {
-                            media3Transport.updateTimeline(
-                                durationMs = active.duration.coerceAtLeast(0L),
-                                seekable = active.isCurrentMediaItemSeekable,
-                            )
-                        }
-                        if (events.containsAny(
-                                Player.EVENT_POSITION_DISCONTINUITY,
-                                Player.EVENT_IS_PLAYING_CHANGED,
-                                Player.EVENT_PLAYBACK_STATE_CHANGED,
-                            )
-                        ) {
-                            media3Transport.positionMs.longValue = active.currentPosition.coerceAtLeast(0L)
-                            media3Transport.bufferedPositionMs.longValue = active.bufferedPosition.coerceAtLeast(0L)
-                        }
-                    }
-
-                    override fun onCues(cueGroup: CueGroup) {
-                        if (media3Player === engine && cueGroup.cues.isNotEmpty()) {
-                            media3Transport.updateCaptionReceived()
-                        }
-                    }
-
-                    override fun onPlaybackStateChanged(playbackState: Int) {
-                        if (media3Player !== engine) return
-                        media3Transport.updateState(playbackState.toPlayerPlaybackState())
-                        if (playbackState == Player.STATE_ENDED) {
-                            database.markCompletedAsync(
-                                episode.key,
-                                durationMs = engine.duration.coerceAtLeast(0L),
-                                animeId = episode.animeId,
-                                title = episode.title,
-                            )
-                        }
-                    }
-
-                    override fun onIsPlayingChanged(isPlaying: Boolean) {
-                        if (media3Player === engine) media3Transport.updatePlaying(isPlaying)
-                    }
-
-                    override fun onRenderedFirstFrame() {
-                        if (media3Player === engine) media3Transport.updateFirstFrame()
-                    }
-
-                    override fun onTracksChanged(currentTracks: Tracks) {
-                        if (media3Player === engine) media3Transport.updateTracks(currentTracks)
-                    }
-
-                    override fun onPlayerError(failure: PlaybackException) {
-                        if (media3Player !== engine) return
-                        val httpStatus = (failure.cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode
-                        Log.w("StillPlayback", "${failure.errorCodeName} status=${httpStatus ?: -1}")
-                        if (resolvedEpisode.extensionProviderId != null && availableSources.size > 1) {
-                            val currentId = selectedSourceId
-                                ?: availableSources.firstOrNull { it.url == resolvedEpisode.uri.toString() }?.id
-                            val updatedFailed = if (currentId != null) failedSourceIds + currentId else failedSourceIds
-                            val nextSource = availableSources.firstOrNull { it.id !in updatedFailed }
-                            if (nextSource != null) {
-                                failedSourceIds = updatedFailed
-                                pendingResumePositionMs = activeTransport.positionMs.longValue.takeIf { it > 0L }
-                                showFeedback("Switched source to ${nextSource.providerName}")
-                                selectedSourceId = nextSource.id
-                                return
-                            }
-                        }
-                        val fallbackEligible = resolvedEpisode.providerEpisode == null &&
-                            MpvFallbackPolicy.shouldOfferFallback(
-                                currentEngine = PlayerEngineKind.Media3,
-                                alreadyAttempted = fallbackAttemptedForEpisode,
-                                errorCode = failure.errorCode,
-                                uri = resolvedEpisode.uri,
-                            )
-                        if (fallbackEligible && request.enginePreference == PlayerEnginePreference.Auto) {
-                            switchEngine(PlayerEngineKind.LibMpv, true)
-                            return
-                        }
-                        media3Transport.updateError(
-                            message = PlaybackErrorPolicy.classifyErrorMessage(
-                                errorCode = failure.errorCode,
-                                httpStatus = httpStatus,
-                                fallbackAvailable = fallbackEligible,
-                            ),
-                            errorKind = PlaybackErrorPolicy.classifyErrorKind(failure.errorCode, httpStatus),
-                            fallbackAvailable = fallbackEligible,
-                            fallbackEligible = fallbackEligible,
-                        )
-                    }
-                })
-                val subtitles = resolvedEpisode.externalSubtitles + listOfNotNull(resolvedEpisode.subtitle?.let {
-                    ExternalPlaybackSubtitle(it, "en", "English", true)
-                })
-                val item = MediaItem.Builder()
-                    .setMediaId(episode.key)
-                    .setUri(resolvedEpisode.uri)
-                    .setMimeType(resolvedEpisode.mimeType)
-                    .setSubtitleConfigurations(subtitles.mapNotNull { track ->
-                        val mime = subtitleMimeType(track.uri) ?: return@mapNotNull null
-                        MediaItem.SubtitleConfiguration.Builder(track.uri)
-                            .setMimeType(mime)
-                            .setLanguage(track.language)
-                            .setLabel(track.label)
-                            .setSelectionFlags(if (track.isDefault) C.SELECTION_FLAG_DEFAULT else 0)
-                            .build()
-                    })
-                engine.setMediaItem(item.build(), resumePositionMs)
-                engine.playWhenReady = playIntent
-                engine.prepare()
-                openJob = null
-            }
-        }
-
-        fun release(isDisposing: Boolean = false) {
-            if (isDisposing) disposed = true
-            started = false
-            openJob?.cancel()
-            openJob = null
-
-            if (activeEngineKind == PlayerEngineKind.LibMpv) {
-                val pos = mpvTransport.positionMs.longValue.coerceAtLeast(0L)
-                val dur = mpvTransport.snapshot.durationMs.coerceAtLeast(0L)
-                if (mpvTransport.snapshot.state != PlayerPlaybackState.Ended && pos > 0L) {
-                    pendingResumePositionMs = pos
-                    database.saveProgressAsync(
-                        episode.key,
-                        positionMs = pos,
-                        durationMs = dur,
-                        animeId = episode.animeId,
-                        title = episode.title,
-                    )
-                }
-                playIntent = mpvTransport.snapshot.isPlaying || playIntent
-                mpvTransport.stopForSwitch()
-                return
-            }
-
-            val engine = media3Player ?: return
-            val pos = engine.currentPosition.coerceAtLeast(0L)
-            media3Transport.positionMs.longValue = pos
-            if (engine.playbackState != Player.STATE_ENDED && engine.isCurrentMediaItemSeekable) {
-                pendingResumePositionMs = pos
-                database.saveProgressAsync(
-                    episode.key,
-                    positionMs = pos,
-                    durationMs = engine.duration.coerceAtLeast(0L),
-                    animeId = episode.animeId,
-                    title = episode.title,
-                )
-            }
-            playIntent = engine.playWhenReady
-            media3Player = null
-            media3Transport.attach(null, sanitizePlaybackSpeed(speed), preferAudio, preferText, textDisabled)
-            surface.view?.let { if (it.player === engine) it.player = null }
-            engine.release()
-        }
-
-        val observer = LifecycleEventObserver { _, event ->
-            when (event) {
-                Lifecycle.Event.ON_START -> open()
-                Lifecycle.Event.ON_STOP -> release(isDisposing = false)
-                else -> Unit
-            }
-        }
-        lifecycle.addObserver(observer)
-        if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
-            open()
-        }
-        onDispose {
-            lifecycle.removeObserver(observer)
-            release(isDisposing = true)
         }
     }
 
@@ -1295,14 +811,6 @@ internal fun PlaybackScreen(request: PlaybackSessionRequest, titleLogo: String? 
         onDispose {
             controller?.show(WindowInsetsCompat.Type.systemBars())
             if (previous != null) controller.systemBarsBehavior = previous
-        }
-    }
-
-    DisposableEffect(activity, initialOrientation) {
-        onDispose {
-            if (activity != null && !activity.isChangingConfigurations) {
-                activity.requestedOrientation = initialOrientation
-            }
         }
     }
 
@@ -1352,46 +860,7 @@ internal fun PlaybackScreen(request: PlaybackSessionRequest, titleLogo: String? 
         if (playbackPrefs.autoNext && playbackState == PlayerPlaybackState.Ended &&
             nextEpisode?.number == episode.number + 1
         ) {
-            index = safeIndex + 1
-        }
-    }
-
-    // 4 Hz position & buffer poll for Media3 (libmpv pushes property updates via its dedicated event thread).
-    LaunchedEffect(media3Player, activeEngineKind, isPlaying) {
-        if (activeEngineKind != PlayerEngineKind.Media3) return@LaunchedEffect
-        val engine = media3Player ?: return@LaunchedEffect
-        if (!isPlaying) return@LaunchedEffect
-        var ticks = 0
-        while (isActive) {
-            delay(250)
-            media3Transport.positionMs.longValue = engine.currentPosition.coerceAtLeast(0L)
-            media3Transport.bufferedPositionMs.longValue = engine.bufferedPosition.coerceAtLeast(0L)
-            if (++ticks % 60 == 0 && media3Transport.snapshot.seekable) {
-                database.saveProgressAsync(
-                    episode.key,
-                    positionMs = media3Transport.positionMs.longValue,
-                    durationMs = media3Transport.snapshot.durationMs,
-                    animeId = episode.animeId,
-                    title = episode.title,
-                )
-            }
-        }
-    }
-
-    // Periodic progress persistence for libmpv while playing.
-    LaunchedEffect(activeEngineKind, isPlaying) {
-        if (activeEngineKind != PlayerEngineKind.LibMpv || !isPlaying) return@LaunchedEffect
-        while (isActive) {
-            delay(15_000L)
-            if (mpvTransport.snapshot.seekable) {
-                database.saveProgressAsync(
-                    episode.key,
-                    positionMs = mpvTransport.positionMs.longValue,
-                    durationMs = mpvTransport.snapshot.durationMs,
-                    animeId = episode.animeId,
-                    title = episode.title,
-                )
-            }
+            selectEpisode(safeIndex + 1)
         }
     }
 
@@ -1402,16 +871,20 @@ internal fun PlaybackScreen(request: PlaybackSessionRequest, titleLogo: String? 
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         if (activeEngineKind == PlayerEngineKind.LibMpv) {
-            MpvVideoSurface(
-                transport = mpvTransport,
-                modifier = Modifier.fillMaxSize(),
-            )
+            androidx.compose.runtime.key(mpvTransport) {
+                MpvVideoSurface(
+                    transport = mpvTransport,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
         } else {
             AndroidView(
                 factory = { viewContext ->
                     PlayerView(viewContext).apply {
                         setBackgroundColor(android.graphics.Color.BLACK)
                         useController = false
+                        videoView?.player = null
+                        videoView = this
                         this.player = media3Player
                         this.resizeMode = resizeMode
                         subtitleView?.apply {
@@ -1419,7 +892,6 @@ internal fun PlaybackScreen(request: PlaybackSessionRequest, titleLogo: String? 
                             setStyle(captionStyle)
                             setBottomPaddingFraction(if (controlsVisible && !locked) 0.16f else 0.06f)
                         }
-                        surface.view = this
                     }
                 },
                 modifier = Modifier.fillMaxSize(),
@@ -1432,7 +904,7 @@ internal fun PlaybackScreen(request: PlaybackSessionRequest, titleLogo: String? 
                 },
                 onRelease = {
                     it.player = null
-                    if (surface.view === it) surface.view = null
+                    if (videoView === it) videoView = null
                 },
             )
         }
@@ -1497,13 +969,11 @@ internal fun PlaybackScreen(request: PlaybackSessionRequest, titleLogo: String? 
                     0.5f
                 }
             },
-            onFeedback = showFeedback,
+            onFeedback = ::showFeedback,
             onBack = close,
             onSetFitMode = { mode ->
-                fitModeName = mode.name
-                if (activeEngineKind == PlayerEngineKind.LibMpv) {
-                    mpvTransport.setFitMode(mode)
-                }
+                fitMode = mode
+                persist()
             },
             onSwitchEngine = { target ->
                 bumpInteraction()
@@ -1520,18 +990,19 @@ internal fun PlaybackScreen(request: PlaybackSessionRequest, titleLogo: String? 
                 bumpInteraction()
                 if (activity != null) {
                     activity.requestedOrientation = if (isLandscape) {
-                        ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                        ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
                     } else {
                         ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                     }
+                    orientationOverride = activity.requestedOrientation
+                    persist()
                 } else {
                     showFeedback("Rotate device for landscape")
                 }
             },
             onSelectEpisode = { nextIndex ->
                 bumpInteraction()
-                pendingResumePositionMs = null
-                index = nextIndex.coerceIn(0, episodes.lastIndex)
+                selectEpisode(nextIndex)
             },
             onSwitchToFallbackEngine = {
                 bumpInteraction()
@@ -1551,19 +1022,11 @@ internal fun PlaybackScreen(request: PlaybackSessionRequest, titleLogo: String? 
                 blurEnabled = themeConfig.blurEnabled,
                 onSelect = { chosen ->
                     sourceSheetOpen = false
-                    if (chosen.id != selectedSourceId) {
-                        pendingResumePositionMs = activeTransport.positionMs.longValue.takeIf { it > 0L }
-                        playIntent = activeTransport.snapshot.isPlaying || playIntent
-                        showFeedback("Switched to ${chosen.providerName}")
-                        selectedSourceId = chosen.id
-                    }
+                    selectSource(chosen)
                 },
                 onRetry = {
                     sourceSheetOpen = false
-                    pendingResumePositionMs = activeTransport.positionMs.longValue.takeIf { it > 0L }
-                    failedSourceIds = emptySet()
-                    selectedSourceId = null
-                    resolveAttempt++
+                    retryResolution()
                 },
                 onDismiss = { sourceSheetOpen = false },
             )
@@ -1571,7 +1034,7 @@ internal fun PlaybackScreen(request: PlaybackSessionRequest, titleLogo: String? 
     }
 }
 
-private fun resolveMpvReadableUri(context: Context, uri: Uri): Uri {
+internal fun resolveMpvReadableUri(context: Context, uri: Uri): Uri {
     if (!uri.scheme.equals("asset", ignoreCase = true)) return uri
     val rawPath = uri.path?.trimStart('/')?.takeIf { it.isNotBlank() } ?: return uri
     val cacheRoot = File(context.cacheDir, "mpv_assets")
