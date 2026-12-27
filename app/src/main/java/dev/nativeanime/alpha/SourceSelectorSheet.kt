@@ -69,7 +69,7 @@ internal fun SourceSelectorSheet(
         }
 
         LazyColumn(
-            Modifier.fillMaxWidth().heightIn(max = 360.dp),
+            Modifier.fillMaxWidth().weight(1f, fill = false),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             items(sources, key = { "source:${it.id}" }) { source ->

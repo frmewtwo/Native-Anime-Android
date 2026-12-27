@@ -21,9 +21,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -36,8 +34,8 @@ import androidx.compose.ui.unit.dp
 /**
  * In-composition adaptive player overlay sheet (no separate Android Dialog window).
  * Prevents competing window focus, immersive system-bar loops, and horizontal jumping.
- * - Landscape: stable right-side panel (280-380dp wide), full height, independently scrolling.
- * - Portrait: compact bottom sheet (<= 72% screen height), rounded top corners, independently scrolling.
+ * - Landscape: stable right-side panel (280-380dp wide), full height; child owns scrolling.
+ * - Portrait: compact bottom sheet (<= 85% screen height), rounded top corners; child owns scrolling.
  */
 @Composable
 internal fun PlayerSheet(
@@ -80,14 +78,13 @@ internal fun PlayerSheet(
                         indication = null,
                         onClick = {},
                     )
-                    .verticalScroll(rememberScrollState())
                     .padding(horizontal = 20.dp, vertical = 18.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 content = content,
             )
         } else {
             val sheetShape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
-            val maxSheetHeight = (config.screenHeightDp * 0.72f).dp.coerceAtLeast(260.dp)
+            val maxSheetHeight = (config.screenHeightDp * 0.85f).dp.coerceAtLeast(260.dp)
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -101,7 +98,6 @@ internal fun PlayerSheet(
                         onClick = {},
                     )
                     .navigationBarsPadding()
-                    .verticalScroll(rememberScrollState())
                     .padding(horizontal = 20.dp, vertical = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {

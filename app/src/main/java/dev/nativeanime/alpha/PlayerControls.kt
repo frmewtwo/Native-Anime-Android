@@ -52,11 +52,16 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.runtime.Composable
@@ -1655,7 +1660,7 @@ internal fun PlayerOptionsSheet(
         Column(
             Modifier
                 .fillMaxWidth()
-                .heightIn(max = 380.dp)
+                .weight(1f, fill = false)
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
@@ -1737,7 +1742,7 @@ private fun PlayerSubtitleStyleSheet(
     PlayerSheet(onDismiss = onDismiss) {
         SheetHeader("Subtitle appearance", onDismiss)
         Column(
-            Modifier.fillMaxWidth().heightIn(max = 360.dp).verticalScroll(rememberScrollState()),
+            Modifier.fillMaxWidth().weight(1f, fill = false).verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             BasicText("Size", style = TextStyle(color = palette.muted, fontSize = 13.sp))
@@ -1816,7 +1821,7 @@ internal fun PlayerQualitySheet(
         Column(
             Modifier
                 .fillMaxWidth()
-                .heightIn(max = 320.dp)
+                .weight(1f, fill = false)
                 .verticalScroll(rememberScrollState()),
         ) {
             TrackOptionRow(
@@ -1864,6 +1869,7 @@ internal fun PlayerEngineSheet(
         Column(
             Modifier
                 .fillMaxWidth()
+                .weight(1f, fill = false)
                 .verticalScroll(rememberScrollState()),
         ) {
             TrackOptionRow(
@@ -1914,7 +1920,7 @@ internal fun PlayerTracksSheet(
         Column(
             Modifier
                 .fillMaxWidth()
-                .heightIn(max = 320.dp)
+                .weight(1f, fill = false)
                 .verticalScroll(rememberScrollState()),
         ) {
             when (activeKind) {
@@ -2036,6 +2042,8 @@ internal fun PlayerEpisodesSheet(
         mutableIntStateOf((currentIndex / EPISODE_RANGE_SIZE).coerceIn(0, (ranges.size - 1).coerceAtLeast(0)))
     }
     var descending by remember { mutableStateOf(false) }
+    val listState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
 
     val visibleIndices = remember(episodes.size, ranges, selectedRange, descending) {
         val base = if (ranges.isNotEmpty()) {
@@ -2057,8 +2065,22 @@ internal fun PlayerEpisodesSheet(
                 it.number.takeIf { num -> num > 0 } ?: (currentIndex + 1)
             },
             onJumpToCurrent = {
-                if (ranges.isNotEmpty()) {
-                    selectedRange = (currentIndex / EPISODE_RANGE_SIZE).coerceIn(0, ranges.lastIndex)
+                val targetRange = if (ranges.isNotEmpty()) {
+                    (currentIndex / EPISODE_RANGE_SIZE).coerceIn(0, ranges.lastIndex)
+                } else {
+                    0
+                }
+                selectedRange = targetRange
+                val rangeIndices = if (ranges.isNotEmpty()) {
+                    val safe = ranges[targetRange]
+                    ((safe.first - 1) until safe.last).toList()
+                } else {
+                    episodes.indices.toList()
+                }
+                val ordered = if (descending) rangeIndices.asReversed() else rangeIndices
+                val targetPos = ordered.indexOf(currentIndex)
+                if (targetPos >= 0) {
+                    scope.launch { listState.animateScrollToItem(targetPos) }
                 }
             },
         )
@@ -2070,15 +2092,15 @@ internal fun PlayerEpisodesSheet(
                 horizontalPadding = PaddingValues(horizontal = 0.dp),
             )
         }
-        Column(
-            Modifier
+        LazyColumn(
+            state = listState,
+            modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(max = 360.dp)
-                .verticalScroll(rememberScrollState()),
+                .weight(1f, fill = false),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            for (idx in visibleIndices) {
-                val item = episodes.getOrNull(idx) ?: continue
+            items(visibleIndices, key = { idx -> episodes.getOrNull(idx)?.key ?: "ep-$idx" }) { idx ->
+                val item = episodes.getOrNull(idx) ?: return@items
                 EpisodeBrowserRow(
                     item = if (item.number > 0) item else item.copy(number = idx + 1),
                     onClick = { onSelectEpisode(idx) },
