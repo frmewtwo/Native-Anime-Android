@@ -164,14 +164,19 @@ class FunctionalityRegressionTest {
             EpisodeProgress("al-100-ep-3", animeId = 100L, title = "Ep 3", positionMs = 0L, durationMs = 120_000L, completed = true, updatedAtMs = 6_000L),
             EpisodeProgress("al-200-ep-4", animeId = 200L, title = "Ep 4", positionMs = 90_000L, durationMs = 120_000L, completed = false, updatedAtMs = 7_000L),
             EpisodeProgress("al-300-ep-1", animeId = 300L, title = "Zero pos", positionMs = 0L, durationMs = 120_000L, completed = false, updatedAtMs = 7_500L),
+            // Unfinished tie on anime 400 -> deterministic tie-breaker picks ep-2 over ep-1.
+            EpisodeProgress("al-400-ep-1", animeId = 400L, title = "Ep 1", positionMs = 20_000L, durationMs = 120_000L, completed = false, updatedAtMs = 5_000L),
+            EpisodeProgress("al-400-ep-2", animeId = 400L, title = "Ep 2", positionMs = 30_000L, durationMs = 120_000L, completed = false, updatedAtMs = 5_000L),
         )
 
         val cw = StillProgressPolicy.selectContinueWatching(rows, limit = 12)
-        assertEquals(listOf("al-200-ep-4", "al-100-ep-2"), cw.map { it.episodeKey })
+        // Completing al-100-ep-3 at t=6000 must suppress older unfinished al-100-ep-2/ep-1.
+        assertEquals(listOf("al-200-ep-4", "al-400-ep-2"), cw.map { it.episodeKey })
 
         val anime100Map = StillProgressPolicy.filterProgressForAnime(rows + EpisodeProgress("fixture-2", 100L, "F2", 10_000L, 60_000L, false, 9999L), 100L)
         assertEquals(setOf("al-100-ep-1", "al-100-ep-2", "al-100-ep-3"), anime100Map.keys)
-        assertEquals("al-100-ep-2", StillProgressPolicy.selectLatestEpisodeForAnime(rows, 100L)?.episodeKey)
+        assertNull(StillProgressPolicy.selectLatestEpisodeForAnime(rows, 100L))
+        assertEquals("al-400-ep-2", StillProgressPolicy.selectLatestEpisodeForAnime(rows, 400L)?.episodeKey)
         assertNull(StillProgressPolicy.selectLatestEpisodeForAnime(rows, -1L))
         assertTrue(StillProgressPolicy.filterProgressForAnime(rows, 0L).isEmpty())
     }

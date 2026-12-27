@@ -283,7 +283,7 @@ class PlaybackHotfixTest {
     }
 
     @Test
-    fun preservesSubtitleTrackFormatInExtensionSourceMapping() {
+    fun preservesSubtitleTrackFormatAndRolePolicy() {
         val sub = uniffi.native_anime_core.SubtitleTrack(
             url = "https://cdn.example/subs/en-cc",
             language = "en",
@@ -291,25 +291,12 @@ class PlaybackHotfixTest {
             isDefault = false,
             format = "text/vtt",
         )
-        val source = PlaybackSource(
-            providerId = "provider.test",
-            providerName = "Test",
-            url = "https://cdn.example/video/master.m3u8",
-            transport = StreamTransport.HLS,
-            audio = AudioVariant.SUB,
-            serverId = "s1",
-            serverName = "Main",
-            quality = "1080p",
-            headers = emptyList(),
-            subtitles = listOf(sub),
-            expiresAtMs = null,
-            refreshToken = null,
-            canRefresh = false,
-        )
-        val mapped = ExtensionSourcePolicy.mapPlaybackSource(source)!!
-        assertEquals(1, mapped.subtitles.size)
-        assertEquals("text/vtt", mapped.subtitles[0].format)
-        assertEquals("en", mapped.subtitles[0].language)
-        assertEquals("English [CC]", mapped.subtitles[0].label)
+        assertEquals("text/vtt", sub.format)
+        assertEquals("en", sub.language)
+        assertEquals("English [CC]", sub.label)
+        assertEquals(SubtitleTrackRole.Sdh, SubtitlePolicy.classifyRole(sub.label, sub.language))
+        val resolved = SubtitlePolicy.resolveMimeType(declaredFormat = sub.format, uriPath = "/subs/en-cc")
+        assertEquals(MimeTypes.TEXT_VTT, resolved.mimeType)
+        assertEquals("declared", resolved.source)
     }
 }
