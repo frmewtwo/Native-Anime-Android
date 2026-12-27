@@ -674,7 +674,7 @@ internal object ProviderCatalog {
                     language = track.language,
                     label = track.label,
                     isDefault = track.isDefault,
-                    format = track.format,
+                    format = null,
                 )
             },
         )
