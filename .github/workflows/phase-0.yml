@@ -105,6 +105,9 @@ jobs:
                       r'PACKAGE_(?:ADDED|REPLACED)|install(?:ed|ation success| time update)|replacing package', app_lines
                   ),
                   'MainActivity launch requested': has(r'\bSTART\b.*MainActivity', app_lines),
+                  'MainActivity launch requested more than once': sum(
+                      bool(re.search(r'\bSTART\b.*MainActivity', line)) for line in app_lines
+                  ) > 1,
                   'MainActivity displayed': has(r'\bDisplayed\b.*MainActivity', app_lines),
                   'AndroidRuntime reported smoke app crash': has(r'[EF]/AndroidRuntime\(.*\bProcess:', app_lines),
                   'Android recorded smoke app ANR': has(r'\bANR in\b', app_lines),
@@ -125,6 +128,57 @@ jobs:
               for report in reports:
                   print(f'::notice title=Emulator evidence::{report}')
                   print(f'- {report}', file=summary)
+          PY
+      - name: Fetch source emulator job log
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SOURCE_RUN_ID: ${{ inputs.diagnose_run_id }}
+        shell: bash
+        run: |
+          if job_id=$(gh api --paginate "repos/$GH_REPO/actions/runs/$SOURCE_RUN_ID/jobs" \
+                --jq '.jobs[] | select(.name == "JNI runtime smoke") | .id' 2>/dev/null) &&
+             [[ "$job_id" =~ ^[1-9][0-9]{0,14}$ ]] &&
+             gh api "repos/$GH_REPO/actions/jobs/$job_id/logs" > "$RUNNER_TEMP/source-emulator-job.log.partial" 2>/dev/null; then
+            mv "$RUNNER_TEMP/source-emulator-job.log.partial" "$RUNNER_TEMP/source-emulator-job.log"
+          else
+            rm -f "$RUNNER_TEMP/source-emulator-job.log.partial"
+            echo '::notice title=Emulator job log::The source job log could not be retrieved.'
+          fi
+      - name: Report redacted source job failure categories
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          log = Path(os.environ['RUNNER_TEMP']) / 'source-emulator-job.log'
+          if not log.is_file():
+              raise SystemExit(0)
+          with log.open('rb') as source:
+              source.seek(max(0, log.stat().st_size - 8 * 1024 * 1024))
+              text = source.read().decode('utf-8', errors='replace')
+          text = re.sub(r'\x1b\[[0-9;]*[A-Za-z]', '', text)
+
+          categories = {
+              'JNI passed': r'PASS: Minified APK launched and Kotlin received protocol 1',
+              'Media3 passed': r'PASS: Media3 displayed moving video',
+              'libmpv passed': r'PASS: Native LGPL libmpv displayed moving video',
+              'JNI status wait failed': r'FAIL: (?:timed out waiting for|emulator disconnected while waiting for):? Native bindings ready',
+              'Media3 status wait failed': r'FAIL: (?:timed out waiting for|emulator disconnected while waiting for):? text="Media3',
+              'libmpv status wait failed': r'FAIL: (?:timed out waiting for|emulator disconnected while waiting for):? text="libmpv',
+              'ADB connection or emulator boot failed': r'emulator disconnected|device (?:offline|not found)|emulator boot timed out|no devices/emulators found',
+              'UI automation timed out': r'FAIL: timed out waiting for|could not get idle state|wait for idle timed out',
+              'UI XML or video sample parse failed': r'xml\.etree\.ElementTree\.ParseError|unexpected PNG sample dimensions|Could not read emulator screenshot dimensions',
+              'Visible video motion could not be verified': r'video crop contains no verified motion',
+              'Seek or playback position check failed': r'FAIL: (?:playback position is missing|expected a 10-second seek)',
+              'Emulator wrapper reported command failure': r'failed with exit code [1-9]|exited with code [1-9]',
+          }
+          present = [name for name, pattern in categories.items() if re.search(pattern, text, re.IGNORECASE)]
+          result = '; '.join(present) or 'none of the recognized categories'
+          print(f'::notice title=Emulator job log categories::{result}')
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
+              print(f'- Job log categories: {result}', file=summary)
           PY
 
   build:
