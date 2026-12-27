@@ -1443,6 +1443,7 @@ private fun Shelf(
                 }
             }
     }
+    val shelfKey = remember(name) { name.lowercase().replace(Regex("[^a-z0-9]+"), "-").trim('-') }
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         StillSectionHeader(name, Modifier.padding(horizontal = 20.dp))
         if (entries.isEmpty()) Label("No titles available", Modifier.padding(horizontal = 20.dp), muted = true)
@@ -1469,7 +1470,7 @@ private fun Shelf(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(164.dp)
-                            .stillSharedPosterBounds("home-poster-${anime.id}"),
+                            .stillSharedPosterBounds("home-poster-$shelfKey-${anime.id}"),
                         enhancement = posters.visible(anime),
                     )
                     Label(anime.title.display(), maxLines = 1, weight = FontWeight.SemiBold)

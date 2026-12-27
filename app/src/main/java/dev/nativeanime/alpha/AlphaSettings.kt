@@ -253,6 +253,13 @@ internal object StillSettingsIndex {
             keywords = "dark mode amoled light theme system appearance",
         ),
         SettingsSearchEntry(
+            prefKey = "appearance.surface_source",
+            category = SettingsPage.Appearance,
+            title = "Surface color source",
+            subtitle = "STILL Original or full Material You dynamic surfaces",
+            keywords = "surface background dynamic color material you wallpaper",
+        ),
+        SettingsSearchEntry(
             prefKey = "appearance.color_source",
             category = SettingsPage.Appearance,
             title = "Accent color source",
@@ -1760,7 +1767,7 @@ private fun SourcesSheetContent(
                 SettingsField(
                     value = tokenInput,
                     onChange = onTokenInputChange,
-                    hint = "Paste TMDB v4 read access token",
+                    hint = "Paste TMDB v3 API key or v4 read token",
                     secret = true,
                     imeAction = ImeAction.Done,
                     onImeAction = onSubmitToken,

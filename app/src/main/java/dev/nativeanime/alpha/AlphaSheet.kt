@@ -73,7 +73,7 @@ internal fun AlphaSheet(
     val density = LocalDensity.current
     val configuration = LocalConfiguration.current
     val scope = rememberCoroutineScope()
-    val corner = with(density) { 26.dp.toPx() }
+    val corner = with(density) { 24.dp.toPx() }
     val blurRadiusPx = with(density) { (18f * themeConfig.blurIntensity.coerceIn(0.4f, 1.4f)).dp.roundToPx() }
     val fallbackHeightPx = with(density) { 360.dp.toPx() }
     var sheetHeightPx by remember { mutableFloatStateOf(fallbackHeightPx) }
@@ -225,7 +225,7 @@ internal fun AlphaSheet(
         val windowBackground = remember(view) { GradientDrawable() }
         val dimAmount = if (palette.isDark) 0.50f else 0.34f
         val useBlur = effectiveBlur && blurAvailable && Build.VERSION.SDK_INT >= 31
-        val targetBgColor = (if (useBlur) palette.sheetBg else palette.sheetFallbackBg.copy(alpha = 1f)).toArgb()
+        val targetBgColor = if (useBlur) palette.sheetBg.toArgb() else android.graphics.Color.TRANSPARENT
         val targetBlurRadius = if (useBlur) blurRadiusPx else 0
 
         androidx.compose.runtime.LaunchedEffect(view, dialogWidthPx) {
@@ -267,7 +267,10 @@ internal fun AlphaSheet(
                     .widthIn(max = 580.dp)
                     .fillMaxWidth()
                     .clip(sheetShape)
-                    .background(if (useBlur) palette.sheetBg else palette.sheetFallbackBg.copy(alpha = 1f), sheetShape)
+                    .background(
+                        if (useBlur) androidx.compose.ui.graphics.Color.Transparent else palette.sheetFallbackBg.copy(alpha = 1f),
+                        sheetShape,
+                    )
                     .onSizeChanged { sheetHeightPx = it.height.toFloat() }
                     .nestedScroll(nestedScrollConnection)
                     .pointerInput(dismissThresholdPx, motion) {
