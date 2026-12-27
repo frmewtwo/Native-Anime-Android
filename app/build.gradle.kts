@@ -97,6 +97,9 @@ dependencies {
         }
     }
     testImplementation("junit:junit:4.13.2")
+    androidTestImplementation(platform(libs.compose.bom))
+    androidTestImplementation("androidx.compose.ui:ui-test-junit4")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
     androidTestImplementation(libs.test.runner)
     androidTestImplementation(libs.test.junit)
 }
