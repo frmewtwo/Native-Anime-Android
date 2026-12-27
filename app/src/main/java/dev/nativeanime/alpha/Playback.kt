@@ -664,9 +664,6 @@ internal fun PlaybackScreen(request: PlaybackSessionRequest, titleLogo: String? 
     val database = remember(context.applicationContext) {
         StillDatabase.get(context.applicationContext)
     }
-    val settings = remember(context.applicationContext) {
-        context.applicationContext.getSharedPreferences("playback_settings", Context.MODE_PRIVATE)
-    }
     val audioManager = remember(context) { context.getSystemService(AudioManager::class.java) }
     val accessibilityManager = remember(context) { context.getSystemService(AccessibilityManager::class.java) }
     val initialBrightness = remember(activity) {
@@ -712,22 +709,22 @@ internal fun PlaybackScreen(request: PlaybackSessionRequest, titleLogo: String? 
     var locked by rememberSaveable { mutableStateOf(false) }
     var speed by rememberSaveable { mutableStateOf(1f) }
     var fitModeName by rememberSaveable(playbackPrefs.defaultFitMode) {
-        mutableStateOf(settings.getString("fit", null) ?: playbackPrefs.defaultFitMode.name)
+        mutableStateOf(playbackPrefs.defaultFitMode.name)
     }
     val fitMode = runCatching { PlayerFitMode.valueOf(fitModeName) }.getOrDefault(playbackPrefs.defaultFitMode)
     val resizeMode = fitMode.toResizeMode()
 
     var preferAudio by rememberSaveable {
         mutableStateOf(
-            (settings.getString("audio", null) ?: playbackPrefs.preferredAudio).takeIf(String::isNotBlank),
+            playbackPrefs.preferredAudio.takeIf(String::isNotBlank),
         )
     }
     var preferText by rememberSaveable {
-        val raw = settings.getString("subtitles", null) ?: playbackPrefs.preferredSubtitle
+        val raw = playbackPrefs.preferredSubtitle
         mutableStateOf(raw.takeIf { it.isNotBlank() && it != "off" })
     }
     var textDisabled by rememberSaveable {
-        val raw = settings.getString("subtitles", null) ?: playbackPrefs.preferredSubtitle
+        val raw = playbackPrefs.preferredSubtitle
         mutableStateOf(raw == "off")
     }
 
@@ -918,7 +915,9 @@ internal fun PlaybackScreen(request: PlaybackSessionRequest, titleLogo: String? 
             started = true
             openJob = playbackScope.launch {
                 val resumePositionMs = pendingResumePositionMs ?: try {
-                    if (playbackPrefs.resumeMode == "start_over") 0L
+                    if (playbackPrefs.resumeMode == "start_over" ||
+                        (request.startAtBeginning && safeIndex == request.initialIndex)
+                    ) 0L
                     else withContext(Dispatchers.IO) { database.getPositionMs(episode.key) }
                 } catch (error: CancellationException) {
                     throw error
@@ -1436,7 +1435,6 @@ internal fun PlaybackScreen(request: PlaybackSessionRequest, titleLogo: String? 
             onBack = close,
             onSetFitMode = { mode ->
                 fitModeName = mode.name
-                settings.edit().putString("fit", mode.name).apply()
                 if (activeEngineKind == PlayerEngineKind.LibMpv) {
                     mpvTransport.setFitMode(mode)
                 }

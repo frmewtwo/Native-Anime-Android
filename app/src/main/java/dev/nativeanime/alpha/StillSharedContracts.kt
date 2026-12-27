@@ -216,6 +216,7 @@ internal data class PlaybackSessionRequest(
     val episodes: List<PlayableEpisode>,
     val initialIndex: Int = 0,
     val enginePreference: PlayerEnginePreference = PlayerEnginePreference.Auto,
+    val startAtBeginning: Boolean = false,
 )
 
 @Immutable

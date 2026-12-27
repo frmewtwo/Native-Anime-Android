@@ -1941,7 +1941,7 @@ private fun DetailsScreen(
     }
     var unavailableEpisode by remember(id) { mutableStateOf(false) }
 
-    fun launchEpisodePlayback(episodeKey: String?) {
+    fun launchEpisodePlayback(episodeKey: String?, startAtBeginning: Boolean = false) {
         val targetIndex = ProviderCatalog.episodeIndex(playableEpisodes.map { it.key }, episodeKey)
         if (targetIndex == null) {
             unavailableEpisode = episodeKey != null
@@ -1956,23 +1956,9 @@ private fun DetailsScreen(
                 episodes = playableEpisodes,
                 initialIndex = targetIndex,
                 enginePreference = playbackPrefs.enginePreference,
+                startAtBeginning = startAtBeginning,
             ),
         )
-    }
-
-    var autoOpened by rememberSaveable(id.toLong(), startWatching, initialEpisodeKey) { mutableStateOf(false) }
-    LaunchedEffect(
-        startWatching,
-        initialEpisodeKey,
-        availability.status,
-        playableEpisodes,
-        resumeLoaded,
-        latestResume?.episodeKey,
-    ) {
-        if (startWatching && !autoOpened && availability.status != PlaybackAvailabilityStatus.Loading && resumeLoaded) {
-            autoOpened = true
-            launchEpisodePlayback(initialEpisodeKey ?: latestResume?.episodeKey)
-        }
     }
 
     val browserItems = remember(availability.episodes, savedProgress, episodeImages, latestResume?.episodeKey, anime) {
@@ -2014,6 +2000,33 @@ private fun DetailsScreen(
     val list = rememberLazyListState()
     HintDuringScroll(list)
     var actionTargetEpisode by remember { mutableStateOf<BrowserEpisodeItem?>(null) }
+
+    fun requestEpisodePlayback(episodeKey: String?) {
+        val key = episodeKey ?: playableEpisodes.firstOrNull()?.key
+        val resume = browserItems.firstOrNull { it.key == key && !it.completed && it.positionMs > 0L }
+        if (playbackPrefs.resumeMode == "ask_or_resume" && resume != null &&
+            playableEpisodes.any { it.key == key }
+        ) {
+            actionTargetEpisode = resume
+        } else {
+            launchEpisodePlayback(episodeKey)
+        }
+    }
+
+    var autoOpened by rememberSaveable(id.toLong(), startWatching, initialEpisodeKey) { mutableStateOf(false) }
+    LaunchedEffect(
+        startWatching,
+        initialEpisodeKey,
+        availability.status,
+        playableEpisodes,
+        resumeLoaded,
+        latestResume?.episodeKey,
+    ) {
+        if (startWatching && !autoOpened && availability.status != PlaybackAvailabilityStatus.Loading && resumeLoaded) {
+            autoOpened = true
+            requestEpisodePlayback(initialEpisodeKey ?: latestResume?.episodeKey)
+        }
+    }
 
     val trailerUrl = remember(anime.trailer) { resolveTrailerUrl(anime.trailer) }
 
@@ -2059,7 +2072,7 @@ private fun DetailsScreen(
                     resumeEpisodeNumber = resumeEpisodeNumber,
                     inWatchlist = inWatchlist,
                     trailerUrl = trailerUrl,
-                    onWatch = { launchEpisodePlayback(latestResume?.episodeKey) },
+                    onWatch = { requestEpisodePlayback(latestResume?.episodeKey) },
                     onJumpToEpisodes = { selectedSegmentName = DetailsSegment.Episodes.name },
                     onRetryAvailability = { providerRetry++ },
                     onToggleWatchlist = {
@@ -2309,7 +2322,7 @@ private fun DetailsScreen(
                                             item = item,
                                             onClick = {
                                                 if (isPlayable) {
-                                                    launchEpisodePlayback(item.key)
+                                                    requestEpisodePlayback(item.key)
                                                 } else {
                                                     actionTargetEpisode = item
                                                 }
@@ -2358,21 +2371,7 @@ private fun DetailsScreen(
                 { launchEpisodePlayback(sheetTarget.key) }
             } else null,
             onPlayFromStart = if (playableMatch) {
-                {
-                    scope.launch {
-                        withContext(Dispatchers.IO) {
-                            StillDatabase.get(context).saveProgress(
-                                episodeKey = sheetTarget.key,
-                                positionMs = 0L,
-                                durationMs = sheetTarget.durationMs,
-                                animeId = anime.id.toLong(),
-                                title = anime.title.display(),
-                                completed = false,
-                            )
-                        }
-                        launchEpisodePlayback(sheetTarget.key)
-                    }
-                }
+                { launchEpisodePlayback(sheetTarget.key, startAtBeginning = true) }
             } else null,
             onToggleWatched = {
                 scope.launch(Dispatchers.IO) {
