@@ -221,20 +221,30 @@ internal fun AlphaSheet(
             }
         }
 
-        androidx.compose.runtime.SideEffect {
-            val window = (view.parent as? DialogWindowProvider)?.window ?: return@SideEffect
+        val windowBackground = remember(view) { GradientDrawable() }
+        val dimAmount = if (palette.isDark) 0.50f else 0.34f
+        val useBlur = effectiveBlur && blurAvailable && Build.VERSION.SDK_INT >= 31
+        val targetBgColor = (if (useBlur) palette.sheetBg else palette.sheetFallbackBg).toArgb()
+        val targetBlurRadius = if (useBlur) blurRadiusPx else 0
+
+        androidx.compose.runtime.LaunchedEffect(view, dialogWidthPx) {
+            val window = (view.parent as? DialogWindowProvider)?.window ?: return@LaunchedEffect
             window.setLayout(dialogWidthPx, WindowManager.LayoutParams.WRAP_CONTENT)
-            window.setDimAmount(if (palette.isDark) 0.50f else 0.34f)
-            val useBlur = effectiveBlur && blurAvailable && Build.VERSION.SDK_INT >= 31
-            val surface = GradientDrawable().apply {
-                cornerRadii = floatArrayOf(corner, corner, corner, corner, 0f, 0f, 0f, 0f)
-                setColor(
-                    if (useBlur) palette.sheetBg.toArgb() else palette.sheetFallbackBg.toArgb(),
-                )
-            }
-            window.setBackgroundDrawable(surface)
+        }
+        androidx.compose.runtime.LaunchedEffect(view, dimAmount) {
+            val window = (view.parent as? DialogWindowProvider)?.window ?: return@LaunchedEffect
+            window.setDimAmount(dimAmount)
+        }
+        androidx.compose.runtime.LaunchedEffect(view, corner, targetBgColor) {
+            val window = (view.parent as? DialogWindowProvider)?.window ?: return@LaunchedEffect
+            windowBackground.cornerRadii = floatArrayOf(corner, corner, corner, corner, 0f, 0f, 0f, 0f)
+            windowBackground.setColor(targetBgColor)
+            window.setBackgroundDrawable(windowBackground)
+        }
+        androidx.compose.runtime.LaunchedEffect(view, targetBlurRadius) {
             if (Build.VERSION.SDK_INT >= 31) {
-                window.setBackgroundBlurRadius(if (useBlur) blurRadiusPx else 0)
+                val window = (view.parent as? DialogWindowProvider)?.window ?: return@LaunchedEffect
+                window.setBackgroundBlurRadius(targetBlurRadius)
             }
         }
 

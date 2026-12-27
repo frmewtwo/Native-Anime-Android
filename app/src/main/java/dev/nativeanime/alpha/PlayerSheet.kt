@@ -1,6 +1,7 @@
 package dev.nativeanime.alpha
 
 import android.content.res.Configuration
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -31,13 +32,12 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 
 /**
- * Adaptive player overlay sheet that never uses live cross-window blur over video.
- * - Landscape: compact right-side panel (320-380dp wide), full height, independently scrolling.
- * - Portrait: compact bottom sheet (capped height), rounded top corners, independently scrolling.
+ * In-composition adaptive player overlay sheet (no separate Android Dialog window).
+ * Prevents competing window focus, immersive system-bar loops, and horizontal jumping.
+ * - Landscape: stable right-side panel (280-380dp wide), full height, independently scrolling.
+ * - Portrait: compact bottom sheet (<= 72% screen height), rounded top corners, independently scrolling.
  */
 @Composable
 internal fun PlayerSheet(
@@ -50,77 +50,71 @@ internal fun PlayerSheet(
         config.screenWidthDp > config.screenHeightDp
     val surfaceColor = Color(0xF5141B1E)
 
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(
-            usePlatformDefaultWidth = false,
-            decorFitsSystemWindows = false,
-        ),
+    BackHandler(onBack = onDismiss)
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0x66000000))
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onDismiss,
+            ),
+        contentAlignment = if (isLandscape) Alignment.CenterEnd else Alignment.BottomCenter,
     ) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(Color(0x66000000))
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                    onClick = onDismiss,
-                ),
-            contentAlignment = if (isLandscape) Alignment.CenterEnd else Alignment.BottomCenter,
-        ) {
-            if (isLandscape) {
-                val panelShape = RoundedCornerShape(topStart = 20.dp, bottomStart = 20.dp)
-                val maxPanelWidth = (config.screenWidthDp * 0.48f).dp.coerceIn(300.dp, 380.dp)
-                Column(
-                    modifier = Modifier
-                        .fillMaxHeight()
-                        .widthIn(min = 280.dp, max = maxPanelWidth)
-                        .safeDrawingPadding()
-                        .displayCutoutPadding()
-                        .clip(panelShape)
-                        .background(surfaceColor, panelShape)
-                        .border(1.dp, palette.borderStrong, panelShape)
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                            onClick = {},
-                        )
-                        .verticalScroll(rememberScrollState())
-                        .padding(horizontal = 20.dp, vertical = 18.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                    content = content,
-                )
-            } else {
-                val sheetShape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
-                val maxSheetHeight = (config.screenHeightDp * 0.72f).dp.coerceAtLeast(260.dp)
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = maxSheetHeight)
-                        .clip(sheetShape)
-                        .background(surfaceColor, sheetShape)
-                        .border(1.dp, palette.borderStrong, sheetShape)
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                            onClick = {},
-                        )
-                        .navigationBarsPadding()
-                        .verticalScroll(rememberScrollState())
-                        .padding(horizontal = 20.dp, vertical = 14.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.CenterHorizontally)
-                            .padding(bottom = 2.dp)
-                            .width(36.dp)
-                            .height(4.dp)
-                            .clip(RoundedCornerShape(2.dp))
-                            .background(palette.sheetHandle),
+        if (isLandscape) {
+            val panelShape = RoundedCornerShape(topStart = 20.dp, bottomStart = 20.dp)
+            val maxPanelWidth = (config.screenWidthDp * 0.48f).dp.coerceIn(300.dp, 380.dp)
+            Column(
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .widthIn(min = 280.dp, max = maxPanelWidth)
+                    .safeDrawingPadding()
+                    .displayCutoutPadding()
+                    .clip(panelShape)
+                    .background(surfaceColor, panelShape)
+                    .border(1.dp, palette.borderStrong, panelShape)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = {},
                     )
-                    content()
-                }
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp, vertical = 18.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                content = content,
+            )
+        } else {
+            val sheetShape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
+            val maxSheetHeight = (config.screenHeightDp * 0.72f).dp.coerceAtLeast(260.dp)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = maxSheetHeight)
+                    .clip(sheetShape)
+                    .background(surfaceColor, sheetShape)
+                    .border(1.dp, palette.borderStrong, sheetShape)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = {},
+                    )
+                    .navigationBarsPadding()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.CenterHorizontally)
+                        .padding(bottom = 2.dp)
+                        .width(36.dp)
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(palette.sheetHandle),
+                )
+                content()
             }
         }
     }

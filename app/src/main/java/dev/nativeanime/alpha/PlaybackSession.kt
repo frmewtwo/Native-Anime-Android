@@ -900,14 +900,9 @@ internal class PlaybackSession(
                 val subtitles = resolvedEpisode.externalSubtitles + listOfNotNull(resolvedEpisode.subtitle?.let {
                     ExternalPlaybackSubtitle(it, "en", "English", true)
                 })
-                val preferredSubIdx = SubtitlePolicy.selectPreferredIndex(
-                    tracks = subtitles,
-                    preferredLanguage = preferText,
-                    textDisabled = textDisabled,
-                )
-                val subtitleConfigs = ArrayList<MediaItem.SubtitleConfiguration>(subtitles.size)
+                val resolvedSubs = ArrayList<Pair<ExternalPlaybackSubtitle, SubtitleResolution>>(subtitles.size)
                 val recognizedFormats = LinkedHashSet<String>()
-                subtitles.forEachIndexed { idx, track ->
+                subtitles.forEach { track ->
                     var resolution = SubtitlePolicy.resolveMimeType(
                         declaredFormat = track.format,
                         uriPath = track.uri.lastPathSegment ?: track.uri.path,
@@ -929,13 +924,25 @@ internal class PlaybackSession(
                             ),
                         )
                         Log.w("StillPlayback", "Unknown subtitle format for lang=${track.language} declared=${track.format ?: "none"}")
-                        return@forEachIndexed
+                        return@forEach
                     }
                     recognizedFormats += "${SubtitlePolicy.formatLabel(mime)}(${resolution.source})"
+                    resolvedSubs += track to resolution
+                }
+                val supportedTracks = resolvedSubs.map { it.first }
+                val preferredSubIdx = SubtitlePolicy.selectPreferredIndex(
+                    tracks = supportedTracks,
+                    preferredLanguage = preferText,
+                    textDisabled = textDisabled,
+                )
+                val subtitleConfigs = ArrayList<MediaItem.SubtitleConfiguration>(resolvedSubs.size)
+                resolvedSubs.forEachIndexed { idx, (track, resolution) ->
+                    val mime = resolution.mimeType ?: return@forEachIndexed
                     val normalizedLang = SubtitlePolicy.normalizeLanguage(track.language) ?: track.language
                     val isSelected = preferredSubIdx == idx
                     val isForced = SubtitlePolicy.classifyRole(track.label, track.language) == SubtitleTrackRole.Forced
-                    val flags = (if (isSelected || track.isDefault) C.SELECTION_FLAG_DEFAULT else 0) or
+                    // Set SELECTION_FLAG_DEFAULT on at most one track so Media3 selects the intended track.
+                    val flags = (if (isSelected) C.SELECTION_FLAG_DEFAULT else 0) or
                         (if (isForced) C.SELECTION_FLAG_FORCED else 0)
                     subtitleConfigs += MediaItem.SubtitleConfiguration.Builder(track.uri)
                         .setMimeType(mime)
@@ -944,16 +951,14 @@ internal class PlaybackSession(
                         .setSelectionFlags(flags)
                         .build()
                 }
-                if (subtitles.isNotEmpty()) {
-                    diagnosticBuffer.record(
-                        PlaybackDiagnosticEvent(
-                            timestampMs = System.currentTimeMillis(),
-                            stage = "subtitles-discovered",
-                            resourceType = "subtitle",
-                            detail = "count=${subtitles.size} loaded=${subtitleConfigs.size} formats=${recognizedFormats.joinToString(",")} pref=${preferText ?: "auto"}",
-                        ),
-                    )
-                }
+                diagnosticBuffer.record(
+                    PlaybackDiagnosticEvent(
+                        timestampMs = System.currentTimeMillis(),
+                        stage = if (subtitles.isEmpty()) "subtitles-none" else "subtitles-discovered",
+                        resourceType = "subtitle",
+                        detail = "external=${subtitles.size} loaded=${subtitleConfigs.size} selectedIdx=${preferredSubIdx ?: -1} formats=${recognizedFormats.joinToString(",")} pref=${if (textDisabled) "off" else preferText ?: "auto"}",
+                    ),
+                )
                 val item = MediaItem.Builder()
                     .setMediaId(episode.key)
                     .setUri(resolvedEpisode.uri)
@@ -973,6 +978,40 @@ internal class PlaybackSession(
                 else media3Transport.updateError(message, PlayerErrorKind.Unknown)
             }
         }
+    }
+
+    private val subtitleProbeClient by lazy {
+        okhttp3.OkHttpClient.Builder()
+            .connectTimeout(4, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(4, java.util.concurrent.TimeUnit.SECONDS)
+            .followSslRedirects(false)
+            .build()
+    }
+
+    fun buildDiagnosticsReport(): String {
+        val snap = activeTransport.snapshot
+        val subView = videoView?.subtitleView
+        val subViewInfo = if (subView != null) {
+            "visible=${subView.visibility == android.view.View.VISIBLE} size=${subView.width}x${subView.height}"
+        } else {
+            "attached=false"
+        }
+        val textTracks = snap.textTracks
+        val selectedSub = textTracks.firstOrNull { it.selected }
+        return buildString {
+            appendLine(
+                diagnosticBuffer.formatReport(
+                    engine = activeEngineKind,
+                    errorKind = snap.errorKind,
+                    message = snap.errorMessage,
+                    providerId = cachedEpisode?.extensionProviderId,
+                    sourceExpiresAtMs = cachedEpisode?.expiresAtMs,
+                    canRefresh = cachedEpisode?.canRefresh,
+                ),
+            )
+            appendLine("textTracks=${textTracks.size} selectedSub=${selectedSub?.label ?: "none"}(${selectedSub?.language ?: "-"})")
+            appendLine("textDisabled=$textDisabled cueReceived=${snap.captionReceived} subtitleView=($subViewInfo)")
+        }.trimEnd()
     }
 
     private fun probeSubtitleFormat(urlString: String, episode: PlayableEpisode): SubtitleResolution {
@@ -1001,31 +1040,28 @@ internal class PlaybackSession(
             }
         }
         return runCatching {
-            okhttp3.OkHttpClient.Builder()
-                .connectTimeout(4, java.util.concurrent.TimeUnit.SECONDS)
-                .readTimeout(4, java.util.concurrent.TimeUnit.SECONDS)
-                .followSslRedirects(false)
-                .build()
-                .newCall(requestBuilder.build())
-                .execute()
-                .use { response ->
-                    if (!response.isSuccessful) {
-                        return@use SubtitleResolution(null, "http-${response.code}")
-                    }
-                    val contentType = response.header("Content-Type")
-                    val bytes = response.body?.byteStream()?.let { stream ->
-                        val buf = ByteArray(512)
-                        val read = stream.read(buf)
-                        if (read > 0) buf.copyOf(read) else ByteArray(0)
-                    } ?: ByteArray(0)
-                    val prefix = bytes.toString(Charsets.UTF_8)
-                    SubtitlePolicy.resolveMimeType(
-                        declaredFormat = null,
-                        uriPath = targetUrl.encodedPath,
-                        contentType = contentType,
-                        contentPrefix = prefix,
-                    )
+            subtitleProbeClient.newCall(requestBuilder.build()).execute().use { response ->
+                if (!response.isSuccessful) {
+                    return@use SubtitleResolution(null, "http-${response.code}")
                 }
+                val contentType = response.header("Content-Type")
+                val buf = ByteArray(512)
+                var total = 0
+                response.body?.byteStream()?.let { stream ->
+                    while (total < buf.size) {
+                        val read = stream.read(buf, total, buf.size - total)
+                        if (read <= 0) break
+                        total += read
+                    }
+                }
+                val prefix = if (total > 0) buf.copyOf(total).toString(Charsets.UTF_8) else ""
+                SubtitlePolicy.resolveMimeType(
+                    declaredFormat = null,
+                    uriPath = targetUrl.encodedPath,
+                    contentType = contentType,
+                    contentPrefix = prefix,
+                )
+            }
         }.getOrElse { SubtitleResolution(null, "probe-error") }
     }
 }
