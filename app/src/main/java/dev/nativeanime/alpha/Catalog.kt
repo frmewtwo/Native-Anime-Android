@@ -1203,7 +1203,7 @@ private fun ContinueWatchingShelf(
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             contentPadding = PaddingValues(horizontal = 20.dp),
         ) {
-            items(items, key = { it.episodeKey }, contentType = { "continue" }) { entry ->
+            items(items, key = { it.animeId?.let { id -> "cw-$id" } ?: it.episodeKey }, contentType = { "continue" }) { entry ->
                 val progress = if (entry.durationMs > 0L) {
                     (entry.positionMs.toFloat() / entry.durationMs.toFloat()).coerceIn(0f, 1f)
                 } else {
@@ -1217,26 +1217,99 @@ private fun ContinueWatchingShelf(
                     "Resume from ${formatPlayerTime(entry.positionMs)}"
                 }
                 val sub = if (episodeNum != null) "E$episodeNum · $timeLabel" else timeLabel
+                var artUrl by remember(entry.animeId) { mutableStateOf<String?>(null) }
+                LaunchedEffect(entry.animeId) {
+                    val animeId = entry.animeId ?: return@LaunchedEffect
+                    val details = catalogCall { loadAnime(animeId.toUInt()) }
+                    artUrl = details?.bannerImage?.takeIf { it.startsWith("https://") }
+                        ?: details?.coverImage?.best()
+                }
                 val interaction = remember { MutableInteractionSource() }
                 Column(
                     Modifier
-                        .width(236.dp)
-                        .stillSpringPress(interaction, pressedScale = 0.97f)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(palette.surfaceHigh)
-                        .border(1.dp, palette.border, RoundedCornerShape(14.dp))
+                        .width(244.dp)
                         .clickable(
                             enabled = entry.animeId != null,
                             interactionSource = interaction,
                             indication = null,
                             role = Role.Button,
-                        ) { onResume(entry) }
-                        .padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) { onResume(entry) },
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .height(137.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(palette.surfaceHigh)
+                            .border(1.dp, palette.border, RoundedCornerShape(14.dp)),
+                    ) {
+                        if (artUrl != null) {
+                            AsyncImage(
+                                model = artUrl,
+                                contentDescription = null,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.matchParentSize(),
+                            )
+                        }
+                        Box(
+                            Modifier
+                                .matchParentSize()
+                                .background(
+                                    Brush.verticalGradient(
+                                        0f to Color.Transparent,
+                                        0.55f to Color.Transparent,
+                                        1f to Color(0xCC090D0F),
+                                    ),
+                                ),
+                        )
+                        if (episodeNum != null) {
+                            Box(
+                                Modifier
+                                    .align(Alignment.TopStart)
+                                    .padding(8.dp)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(Color(0xB8090D0F))
+                                    .padding(horizontal = 7.dp, vertical = 3.dp),
+                            ) {
+                                BasicText(
+                                    text = "EP $episodeNum",
+                                    style = TextStyle(color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
+                                )
+                            }
+                        }
+                        Box(
+                            Modifier
+                                .align(Alignment.Center)
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(Color(0xB8090D0F))
+                                .border(1.dp, Color.White.copy(alpha = 0.25f), CircleShape),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            StillIcon(AlphaIcon.Play, Color.White, Modifier.size(18.dp))
+                        }
+                        if (progress > 0f) {
+                            Box(
+                                Modifier
+                                    .align(Alignment.BottomStart)
+                                    .fillMaxWidth()
+                                    .height(3.dp)
+                                    .background(Color.White.copy(alpha = 0.22f)),
+                            ) {
+                                Box(
+                                    Modifier
+                                        .fillMaxWidth(progress)
+                                        .height(3.dp)
+                                        .background(palette.accent),
+                                )
+                            }
+                        }
+                    }
                     Row(
+                        modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             val logo = entry.animeId?.let(posters::cachedTitle)
@@ -1244,7 +1317,7 @@ private fun ContinueWatchingShelf(
                             HeroTitle(
                                 title = logo?.title ?: episodeTitle,
                                 logo = logo?.url,
-                                logoModifier = Modifier.fillMaxWidth().height(30.dp),
+                                logoModifier = Modifier.fillMaxWidth().height(26.dp),
                                 surface = TitleArtworkSurface.Featured,
                             ) {
                                 Label(episodeTitle, size = 14, weight = FontWeight.SemiBold, maxLines = 1)
@@ -1262,32 +1335,6 @@ private fun ContinueWatchingShelf(
                             ) {
                                 StillIcon(AlphaIcon.Info, palette.muted, Modifier.size(16.dp))
                             }
-                        }
-                        Box(
-                            Modifier
-                                .size(32.dp)
-                                .clip(CircleShape)
-                                .background(palette.accentDim),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            StillIcon(AlphaIcon.Play, palette.accent, Modifier.size(15.dp))
-                        }
-                    }
-                    if (progress > 0f) {
-                        Box(
-                            Modifier
-                                .fillMaxWidth()
-                                .height(3.dp)
-                                .clip(RoundedCornerShape(2.dp))
-                                .background(palette.accentDim),
-                        ) {
-                            Box(
-                                Modifier
-                                    .fillMaxWidth(progress)
-                                    .height(3.dp)
-                                    .clip(RoundedCornerShape(2.dp))
-                                    .background(palette.accent),
-                            )
                         }
                     }
                 }

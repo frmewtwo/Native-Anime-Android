@@ -56,11 +56,16 @@ internal object StillProgressPolicy {
             isPlayableEpisodeKey(row.episodeKey)
     }
 
+    private fun hasViewingActivity(row: EpisodeProgress): Boolean =
+        isPlayableEpisodeKey(row.episodeKey) && (row.positionMs > 0L || row.completed)
+
     fun selectContinueWatching(rows: Iterable<EpisodeProgress>, limit: Int = 12): List<EpisodeProgress> {
         val capped = limit.coerceIn(1, 50)
+        // Pick the latest activity per anime across ALL rows (including completed),
+        // so completing a newer episode never resurrects an older unfinished one.
         val sorted = rows
             .asSequence()
-            .filter(::isEligibleForContinueWatching)
+            .filter { (it.animeId ?: 0L) > 0L && hasViewingActivity(it) }
             .sortedWith(
                 compareByDescending<EpisodeProgress> { it.updatedAtMs }
                     .thenByDescending { it.episodeKey },
@@ -69,7 +74,7 @@ internal object StillProgressPolicy {
         val result = ArrayList<EpisodeProgress>(capped)
         for (row in sorted) {
             val animeId = row.animeId ?: continue
-            if (seenAnimeIds.add(animeId)) {
+            if (seenAnimeIds.add(animeId) && isEligibleForContinueWatching(row)) {
                 result += row
                 if (result.size >= capped) break
             }
@@ -90,18 +95,14 @@ internal object StillProgressPolicy {
 
     fun selectLatestEpisodeForAnime(rows: Iterable<EpisodeProgress>, animeId: Long): EpisodeProgress? {
         if (animeId <= 0L) return null
-        return rows
+        val latest = rows
             .asSequence()
-            .filter {
-                it.animeId == animeId &&
-                    !it.completed &&
-                    it.positionMs > 0L &&
-                    isPlayableEpisodeKey(it.episodeKey)
-            }
+            .filter { it.animeId == animeId && hasViewingActivity(it) }
             .maxWithOrNull(
                 compareBy<EpisodeProgress> { it.updatedAtMs }
                     .thenBy { it.episodeKey },
             )
+        return latest?.takeIf(::isEligibleForContinueWatching)
     }
 
     fun parseLegacyProgress(
@@ -334,30 +335,51 @@ internal class StillDatabase private constructor(context: Context) :
         animeId: Long? = null,
         title: String = "",
         completed: Boolean = false,
+        allowReset: Boolean = false,
     ) {
         if (episodeKey.isBlank()) return
         val safeDuration = durationMs.coerceAtLeast(0L)
         val safePosition = computeResumePosition(positionMs, safeDuration, completed)
         val validAnimeId = animeId?.takeIf { it > 0L }
-        val values = ContentValues().apply {
-            put("episode_key", episodeKey)
-            if (validAnimeId != null) put("anime_id", validAnimeId) else putNull("anime_id")
-            put("title", title)
-            put("position_ms", safePosition)
-            put("duration_ms", safeDuration)
-            put("completed", if (completed) 1 else 0)
-            put("updated_at_ms", System.currentTimeMillis())
-        }
         runCatching {
+            var updated = false
             synchronized(dbWriteLock) {
-                writableDatabase.insertWithOnConflict(
+                val db = writableDatabase
+                if (!allowReset && !completed) {
+                    db.rawQuery(
+                        "SELECT position_ms, duration_ms, completed FROM episode_progress WHERE episode_key = ? LIMIT 1",
+                        arrayOf(episodeKey),
+                    ).use { cursor ->
+                        if (cursor.moveToFirst()) {
+                            val existingPos = cursor.getLong(0)
+                            val existingCompleted = cursor.getInt(2) != 0
+                            // Never let a delayed/transient incomplete write clobber a completed episode.
+                            if (existingCompleted) return@synchronized
+                            // Never let a transient zero position from an unprepared engine erase valid progress.
+                            if (safePosition == 0L && existingPos > 0L) return@synchronized
+                        }
+                    }
+                }
+                val values = ContentValues().apply {
+                    put("episode_key", episodeKey)
+                    if (validAnimeId != null) put("anime_id", validAnimeId) else putNull("anime_id")
+                    put("title", title)
+                    put("position_ms", safePosition)
+                    put("duration_ms", safeDuration)
+                    put("completed", if (completed) 1 else 0)
+                    put("updated_at_ms", System.currentTimeMillis())
+                }
+                db.insertWithOnConflict(
                     "episode_progress",
                     null,
                     values,
                     SQLiteDatabase.CONFLICT_REPLACE,
                 )
+                updated = true
             }
-            progressVersionFlow.update { it + 1L }
+            if (updated) {
+                progressVersionFlow.update { it + 1L }
+            }
         }.onFailure { error ->
             Log.w(TAG, "Failed saving episode progress", error)
         }
@@ -407,11 +429,11 @@ internal class StillDatabase private constructor(context: Context) :
             INNER JOIN (
                 SELECT anime_id, MAX(updated_at_ms) AS max_updated
                 FROM episode_progress
-                WHERE completed = 0 AND position_ms > 0 AND anime_id IS NOT NULL AND anime_id > 0
+                WHERE (position_ms > 0 OR completed = 1) AND anime_id IS NOT NULL AND anime_id > 0
                   AND length(trim(episode_key)) > 0 AND episode_key NOT LIKE 'fixture-%'
                 GROUP BY anime_id
             ) latest ON p.anime_id = latest.anime_id AND p.updated_at_ms = latest.max_updated
-            WHERE p.completed = 0 AND p.position_ms > 0 AND p.anime_id IS NOT NULL AND p.anime_id > 0
+            WHERE (p.position_ms > 0 OR p.completed = 1) AND p.anime_id IS NOT NULL AND p.anime_id > 0
               AND length(trim(p.episode_key)) > 0 AND p.episode_key NOT LIKE 'fixture-%'
             ORDER BY p.updated_at_ms DESC, p.episode_key DESC
             LIMIT ?
@@ -470,7 +492,7 @@ internal class StillDatabase private constructor(context: Context) :
                 """
                 SELECT episode_key, anime_id, title, position_ms, duration_ms, completed, updated_at_ms
                 FROM episode_progress
-                WHERE anime_id = ? AND completed = 0 AND position_ms > 0
+                WHERE anime_id = ? AND (position_ms > 0 OR completed = 1)
                   AND length(trim(episode_key)) > 0 AND episode_key NOT LIKE 'fixture-%'
                 ORDER BY updated_at_ms DESC, episode_key DESC
                 LIMIT 1
@@ -478,7 +500,7 @@ internal class StillDatabase private constructor(context: Context) :
                 arrayOf(animeId.toString()),
             ).use { cursor ->
                 if (!cursor.moveToFirst()) return@use null
-                EpisodeProgress(
+                val latest = EpisodeProgress(
                     episodeKey = cursor.getString(0),
                     animeId = if (cursor.isNull(1)) null else cursor.getLong(1),
                     title = cursor.getString(2),
@@ -487,6 +509,7 @@ internal class StillDatabase private constructor(context: Context) :
                     completed = cursor.getInt(5) != 0,
                     updatedAtMs = cursor.getLong(6),
                 )
+                latest.takeIf(StillProgressPolicy::isEligibleForContinueWatching)
             }
         }.getOrNull()
     }
@@ -505,6 +528,7 @@ internal class StillDatabase private constructor(context: Context) :
             animeId = animeId,
             title = title,
             completed = completed,
+            allowReset = true,
         )
     }
 
