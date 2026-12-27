@@ -5,7 +5,10 @@ import android.content.Context
 import android.net.Uri
 import androidx.compose.runtime.Immutable
 import androidx.media3.common.MimeTypes
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -13,12 +16,15 @@ import kotlinx.coroutines.withContext
 import uniffi.native_anime_core.AnimeQuery
 import uniffi.native_anime_core.AudioVariant
 import uniffi.native_anime_core.DiscoveryResult
+import uniffi.native_anime_core.DiscoveryUpdate
+import uniffi.native_anime_core.ExtensionDiscoveryListener
 import uniffi.native_anime_core.ExtensionDeviceConfig
 import uniffi.native_anime_core.ExtensionException
 import uniffi.native_anime_core.ExtensionManifest
 import uniffi.native_anime_core.ExtensionTrustState
 import uniffi.native_anime_core.InstalledExtensionRecord
 import uniffi.native_anime_core.PlaybackSource
+import uniffi.native_anime_core.ProgressiveDiscoveryRequest
 import uniffi.native_anime_core.ProviderHealthStatus
 import uniffi.native_anime_core.RepositoryRecord
 import uniffi.native_anime_core.RuntimePoolStats
@@ -31,6 +37,7 @@ import uniffi.native_anime_core.clearExtensionCache
 import uniffi.native_anime_core.configureExtensionDevice
 import uniffi.native_anime_core.configureExtensions
 import uniffi.native_anime_core.discoverExtensionSources
+import uniffi.native_anime_core.discoverExtensionSourcesProgressively
 import uniffi.native_anime_core.extensionSdkVersion
 import uniffi.native_anime_core.getExtensionPoolStats
 import uniffi.native_anime_core.installExtensionFromRepository
@@ -62,6 +69,7 @@ internal data class ExtensionSourceOption(
     val qualityLabel: String?,
     val headers: Map<String, String>,
     val subtitles: List<ExternalPlaybackSubtitle>,
+    val expiresAtMs: ULong? = null,
 )
 
 @Immutable
@@ -176,6 +184,7 @@ internal object ExtensionSourcePolicy {
             qualityLabel = source.quality,
             headers = headers,
             subtitles = subs,
+            expiresAtMs = source.expiresAtMs,
         )
     }
 
@@ -296,14 +305,18 @@ internal object StillExtensionController {
         }
     }
 
+    private val lifecycleScope by lazy {
+        CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
+    }
+
     fun setActivePlaybackIfInitialized(active: Boolean) {
         if (!initialized) return
-        runCatching { setExtensionActivePlayback(active) }
+        lifecycleScope.launch { runCatching { setExtensionActivePlayback(active) } }
     }
 
     fun onMemoryPressureIfInitialized(level: Int) {
         if (!initialized) return
-        runCatching { notifyExtensionMemoryPressure(level.coerceAtLeast(0).toUInt()) }
+        lifecycleScope.launch { runCatching { notifyExtensionMemoryPressure(level.coerceAtLeast(0).toUInt()) } }
     }
 
     suspend fun refreshState(context: Context) = withContext(Dispatchers.IO) {
@@ -311,7 +324,10 @@ internal object StillExtensionController {
         if (!initialized) return@withContext
         runCatching {
             _repositories.value = listExtensionRepositories().map(ExtensionSourcePolicy::mapRepository)
-            _installed.value = listInstalledExtensions().map(ExtensionSourcePolicy::mapInstalled)
+            val previous = _installed.value
+            val current = listInstalledExtensions().map(ExtensionSourcePolicy::mapInstalled)
+            _installed.value = current
+            if (previous != current) ProviderCatalog.invalidateAvailability()
             _available.value = listAvailableExtensions()
             _poolStats.value = ExtensionSourcePolicy.mapPoolStats(getExtensionPoolStats())
         }
@@ -445,6 +461,7 @@ internal object StillExtensionController {
     suspend fun clearCache(context: Context) = withContext(Dispatchers.IO) {
         ensureInitialized(context)
         runCatching { clearExtensionCache() }
+        ProviderCatalog.invalidateAvailability()
         _statusMessage.value = "Extension cache cleared"
         refreshState(context)
     }
@@ -468,30 +485,38 @@ internal object StillExtensionController {
         preferredQuality: String? = null,
         preferredProviderId: String? = null,
         priority: TaskPriority = TaskPriority.CRITICAL,
+        requiredEpisodeId: String? = null,
+        forceRefresh: Boolean = false,
+        onUpdate: ((DiscoveryUpdate) -> Unit)? = null,
     ): DiscoveryResult? = withContext(Dispatchers.IO) {
         ensureInitialized(context)
         if (!initialized) return@withContext null
-        runCatching {
-            discoverExtensionSources(
-                requestKey = requestKey,
-                preferredProviderId = preferredProviderId,
-                query = AnimeQuery(
-                    anilistId = anilistId,
-                    title = title,
-                    titleHints = titleHints,
-                    season = season,
-                    format = format,
-                    releaseYear = releaseYear,
+        val query = AnimeQuery(
+            anilistId = anilistId,
+            title = title,
+            titleHints = titleHints,
+            season = season,
+            format = format,
+            releaseYear = releaseYear,
+        )
+        val preferences = StreamPreferences(
+            audio = ExtensionSourcePolicy.audioVariantForPreference(audioPreference),
+            preferredQuality = preferredQuality,
+            serverId = null,
+        )
+        if (onUpdate != null) {
+            discoverExtensionSourcesProgressively(
+                ProgressiveDiscoveryRequest(
+                    requestKey, preferredProviderId, query, episodeNumber, preferences, priority,
+                    requiredEpisodeId, forceRefresh,
                 ),
-                episodeNumber = episodeNumber,
-                preferences = StreamPreferences(
-                    audio = ExtensionSourcePolicy.audioVariantForPreference(audioPreference),
-                    preferredQuality = preferredQuality,
-                    serverId = null,
-                ),
-                priority = priority,
+                object : ExtensionDiscoveryListener {
+                    override fun onProviderResult(update: DiscoveryUpdate) = onUpdate(update)
+                },
             )
-        }.getOrNull()
+        } else {
+            discoverExtensionSources(requestKey, preferredProviderId, query, episodeNumber, preferences, priority)
+        }
     }
 
     fun cancelDiscovery(requestKey: String) {

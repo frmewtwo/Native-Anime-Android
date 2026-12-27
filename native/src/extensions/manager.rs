@@ -1,6 +1,7 @@
 use crate::extensions::cache::{ExtensionCache, unix_ms};
 use crate::extensions::discovery::{
-    EnabledExtension, discover_sources_progressive, resolve_single_provider_streams,
+    EnabledExtension, cached_provider_episodes, discover_sources_progressive,
+    load_provider_episodes, resolve_single_provider_streams,
 };
 use crate::extensions::manifest::{
     active_script_path, atomic_install_script, atomic_write_json, backup_script_path,
@@ -24,7 +25,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{
+    Arc, Mutex, RwLock,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant};
 
 const STATE_FILE: &str = "state.json";
@@ -47,6 +51,26 @@ pub struct ExtensionManager {
     runtime: Mutex<Option<Arc<ExtensionRuntimeHost>>>,
     active_cancels: Mutex<HashMap<String, CancelHandle>>,
     allow_loopback_tests: bool,
+    low_ram_device: AtomicBool,
+}
+
+struct DiscoveryCancellation<'a> {
+    requests: &'a Mutex<HashMap<String, CancelHandle>>,
+    key: &'a str,
+    handle: CancelHandle,
+}
+
+impl Drop for DiscoveryCancellation<'_> {
+    fn drop(&mut self) {
+        self.handle.cancel();
+        let mut requests = self.requests.lock().unwrap_or_else(|e| e.into_inner());
+        if requests
+            .get(self.key)
+            .is_some_and(|handle| handle.is_same_request(&self.handle))
+        {
+            requests.remove(self.key);
+        }
+    }
 }
 
 impl ExtensionManager {
@@ -62,6 +86,7 @@ impl ExtensionManager {
             runtime: Mutex::new(None),
             active_cancels: Mutex::new(HashMap::new()),
             allow_loopback_tests,
+            low_ram_device: AtomicBool::new(false),
         })
     }
 
@@ -92,15 +117,28 @@ impl ExtensionManager {
     }
 
     pub fn configure_device(&self, config: ExtensionDeviceConfig) {
+        self.low_ram_device.store(
+            config.is_low_ram_device || config.total_ram_mb < 3200,
+            Ordering::Release,
+        );
         self.scheduler.configure_device(&config);
-        if (config.is_low_ram_device || config.total_ram_mb < 3200)
-            && let Some(rt) = self
-                .runtime
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
+        if let Some(rt) = self
+            .runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
         {
-            rt.set_memory_limit(LOW_MEMORY_LIMIT_BYTES);
+            rt.set_memory_limit(self.worker_memory_limit());
+        }
+    }
+
+    fn worker_memory_limit(&self) -> usize {
+        if self.low_ram_device.load(Ordering::Acquire)
+            || self.scheduler.stats().memory_pressure_level >= 15
+        {
+            LOW_MEMORY_LIMIT_BYTES
+        } else {
+            DEFAULT_MEMORY_LIMIT_BYTES
         }
     }
 
@@ -128,19 +166,25 @@ impl ExtensionManager {
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
         {
-            if level >= 15 {
-                rt.set_memory_limit(LOW_MEMORY_LIMIT_BYTES);
-                rt.trim_idle(true);
-            } else if level >= 10 {
-                rt.trim_idle(false);
-            } else {
-                rt.set_memory_limit(DEFAULT_MEMORY_LIMIT_BYTES);
+            rt.set_memory_limit(self.worker_memory_limit());
+            if level >= 10 {
+                rt.trim_idle(level >= 15);
             }
         }
     }
 
     pub fn pool_stats(&self) -> RuntimePoolStats {
-        self.scheduler.stats()
+        let mut stats = self.scheduler.stats();
+        stats.active_workers = 0;
+        if let Some(runtime) = self
+            .runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            (stats.active_workers, stats.warm_runtimes) = runtime.usage();
+        }
+        stats
     }
 
     fn require_root(&self) -> Result<PathBuf, ExtensionError> {
@@ -172,6 +216,7 @@ impl ExtensionManager {
             Arc::clone(&self.storage),
             handle,
         ));
+        rt.set_memory_limit(self.worker_memory_limit());
         *guard = Some(Arc::clone(&rt));
         rt
     }
@@ -812,48 +857,24 @@ impl ExtensionManager {
                 .ok_or_else(|| ExtensionError::ProviderUnavailable {
                     detail: format!("Extension '{provider_id}' is not enabled or trusted"),
                 })?;
-        let cancel = self.register_cancel(&format!("ep:{provider_id}"));
-        let _permit = self.scheduler.acquire(priority, cancel.clone()).await?;
-        let runtime = self.ensure_runtime();
-
-        let match_arg = serde_json::to_string(&query).unwrap_or_else(|_| "{}".to_owned());
-        let (raw_match, _) = runtime
-            .call_json(
-                provider.manifest.clone(),
-                provider.script.clone(),
-                provider.settings_json.clone(),
-                "resolveAnime",
-                match_arg,
-                None,
-                DEFAULT_EXEC_TIMEOUT,
-                cancel.raw(),
-            )
+        if let Some(cached) = cached_provider_episodes(&provider, &query, &self.cache) {
+            return Ok(cached);
+        }
+        let cancel = CancelHandle::new();
+        let permit = self
+            .scheduler
+            .acquire_for(Some(provider_id), priority, cancel.clone())
             .await?;
-        let matched: AnimeMatch = serde_json::from_str::<Option<AnimeMatch>>(&raw_match)
-            .ok()
-            .flatten()
-            .ok_or_else(|| ExtensionError::AnimeNotFound {
-                detail: format!("{} did not match '{}'", provider.manifest.name, query.title),
-            })?;
-
-        let ep_arg = serde_json::to_string(&matched).unwrap_or_else(|_| "{}".to_owned());
-        let (raw_eps, _) = runtime
-            .call_json(
-                provider.manifest.clone(),
-                provider.script.clone(),
-                provider.settings_json.clone(),
-                "getEpisodes",
-                ep_arg,
-                None,
-                DEFAULT_EXEC_TIMEOUT,
-                cancel.raw(),
-            )
-            .await?;
-        let episodes: Vec<ExtensionEpisode> =
-            serde_json::from_str(&raw_eps).map_err(|_| ExtensionError::EpisodeUnavailable {
-                detail: "Invalid episode list JSON".to_owned(),
-            })?;
-        Ok((matched, episodes))
+        load_provider_episodes(
+            &provider,
+            &query,
+            &self.ensure_runtime(),
+            &self.cache,
+            &permit,
+            cancel,
+            DEFAULT_EXEC_TIMEOUT,
+        )
+        .await
     }
 
     pub async fn discover_sources(
@@ -865,14 +886,48 @@ impl ExtensionManager {
         preferences: StreamPreferences,
         priority: TaskPriority,
     ) -> Result<DiscoveryResult, ExtensionError> {
-        let providers = self.load_enabled_providers(None)?;
+        self.discover_sources_reporting(
+            request_key,
+            preferred_provider_id,
+            query,
+            episode_number,
+            preferences,
+            priority,
+            None,
+            false,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn discover_sources_reporting(
+        &self,
+        request_key: &str,
+        preferred_provider_id: Option<String>,
+        query: AnimeQuery,
+        episode_number: u32,
+        preferences: StreamPreferences,
+        priority: TaskPriority,
+        required_episode_id: Option<String>,
+        force_refresh: bool,
+        report: Option<&(dyn Fn(crate::extensions::types::DiscoveryUpdate) + Send + Sync)>,
+    ) -> Result<DiscoveryResult, ExtensionError> {
         let cancel = self.register_cancel(request_key);
+        let _registration = DiscoveryCancellation {
+            requests: &self.active_cancels,
+            key: request_key,
+            handle: cancel.clone(),
+        };
+        let providers = self.load_enabled_providers(None)?;
         let runtime = self.ensure_runtime();
-        let res = discover_sources_progressive(
+        Ok(discover_sources_progressive(
             providers,
             preferred_provider_id.as_deref(),
             query,
             episode_number,
+            required_episode_id.as_deref(),
+            force_refresh,
             preferences,
             runtime,
             Arc::clone(&self.cache),
@@ -882,13 +937,9 @@ impl ExtensionManager {
             cancel,
             DEFAULT_EXEC_TIMEOUT,
             self.allow_loopback_tests,
+            report,
         )
-        .await;
-        self.active_cancels
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(request_key);
-        Ok(res)
+        .await)
     }
 
     pub async fn refresh_stream(
@@ -909,15 +960,16 @@ impl ExtensionManager {
                 detail: "Provider does not support refreshing expired streams".to_owned(),
             });
         }
-        let cancel = self.register_cancel(&format!("refresh:{provider_id}"));
-        let _permit = self
+        let cancel = CancelHandle::new();
+        let permit = self
             .scheduler
-            .acquire(TaskPriority::Critical, cancel.clone())
+            .acquire_for(Some(provider_id), TaskPriority::Critical, cancel.clone())
             .await?;
         let runtime = self.ensure_runtime();
         let arg = serde_json::to_string(&source).unwrap_or_else(|_| "{}".to_owned());
         let (raw, _) = runtime
             .call_json(
+                &permit,
                 provider.manifest.clone(),
                 provider.script.clone(),
                 provider.settings_json.clone(),
@@ -925,7 +977,7 @@ impl ExtensionManager {
                 arg,
                 None,
                 Duration::from_secs(10),
-                cancel.raw(),
+                cancel.clone(),
             )
             .await?;
         let wrapped = format!("[{raw}]");
@@ -963,6 +1015,8 @@ impl ExtensionManager {
             &provider,
             &query,
             episode_number,
+            None,
+            false,
             &preferences,
             &runtime,
             &self.cache,
@@ -974,9 +1028,19 @@ impl ExtensionManager {
             self.allow_loopback_tests,
         )
         .await?;
+        let cancel = CancelHandle::new();
+        let permit = self
+            .scheduler
+            .acquire_for(
+                Some(&provider.manifest.id),
+                TaskPriority::High,
+                cancel.clone(),
+            )
+            .await?;
         let warm_start = Instant::now();
         let _ = runtime
             .call_json(
+                &permit,
                 provider.manifest.clone(),
                 provider.script.clone(),
                 provider.settings_json.clone(),
@@ -984,16 +1048,19 @@ impl ExtensionManager {
                 serde_json::to_string(&query.title).unwrap_or_default(),
                 None,
                 DEFAULT_EXEC_TIMEOUT,
-                CancelHandle::new().raw(),
+                cancel,
             )
             .await?;
         let warm_init_us = warm_start.elapsed().as_micros() as u64;
+        drop(permit);
 
         let cache_start = Instant::now();
         let _ = resolve_single_provider_streams(
             &provider,
             &query,
             episode_number,
+            None,
+            false,
             &preferences,
             &runtime,
             &self.cache,

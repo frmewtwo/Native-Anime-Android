@@ -489,3 +489,139 @@ fn handles_offline_repo_untrusted_blocking_and_update_rollback() {
 
     let _ = fs::remove_dir_all(storage.parent().unwrap());
 }
+
+#[test]
+fn fast_provider_reports_a_source_while_preferred_provider_is_still_waiting() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let (release_slow, fast_was_reported) = std::sync::mpsc::channel();
+    let (storage, cache) = temp_dirs("progressive");
+    let manager = Arc::new(ExtensionManager::new(true).unwrap());
+    manager.configure_dirs(storage.clone(), cache).unwrap();
+    manager.configure_device(native_anime_core::extensions::ExtensionDeviceConfig {
+        total_ram_mb: 4608,
+        cpu_cores: 4,
+        is_low_ram_device: false,
+    });
+    let serve = |socket: &mut std::net::TcpStream| {
+        let body = r#"[{"id":"episode-1","number":1,"has_sub":true,"has_dub":false}]"#;
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ).unwrap();
+    };
+    let server_manager = Arc::clone(&manager);
+    let server = std::thread::spawn(move || {
+        let mut slow = None;
+        let mut fast = None;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while (slow.is_none() || fast.is_none()) && Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut socket, _)) => {
+                    socket
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    let mut request = [0; 2048];
+                    let read = socket.read(&mut request).unwrap();
+                    if request[..read].starts_with(b"GET /test.slow/") {
+                        slow = Some(socket);
+                    } else if request[..read].starts_with(b"GET /test.fast/") {
+                        fast = Some(socket);
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("{error}"),
+            }
+        }
+        assert_eq!(server_manager.pool_stats().active_workers, 2);
+        serve(
+            fast.as_mut()
+                .expect("fast provider reached HTTP concurrently"),
+        );
+        fast_was_reported
+            .recv_timeout(Duration::from_secs(4))
+            .expect("fast source arrived before slow HTTP completed");
+        serve(
+            slow.as_mut()
+                .expect("preferred slow provider started its own HTTP call"),
+        );
+    });
+
+    for provider in ["test.slow", "test.fast"] {
+        let script = format!(
+            r#"
+            export default {{
+                resolveAnime(query) {{
+                    return {{ provider_id: "{provider}", provider_anime_id: "anime-1",
+                              anilist_id: query.anilist_id, title: query.title, season: 1 }};
+                }},
+                async getEpisodes() {{
+                    const response = await fetch("http://{addr}/{provider}/episodes");
+                    return response.json();
+                }},
+                getStreams() {{
+                    return [{{ url: "https://example.org/{provider}/stream.m3u8", transport: "hls", audio: "sub" }}];
+                }}
+            }};
+        "#
+        );
+        manager
+            .install_extension_bytes(
+                make_manifest(provider, "1.0.0", &script, vec!["127.0.0.1"], true),
+                script.as_bytes(),
+                None,
+                ExtensionTrustState::Trusted,
+                None,
+                false,
+            )
+            .unwrap();
+    }
+
+    let result = test_rt()
+        .block_on(manager.discover_sources_reporting(
+            "progressive-overlap",
+            Some("test.slow".to_owned()),
+            AnimeQuery {
+                anilist_id: Some(120),
+                title: "Progressive fixture".to_owned(),
+                title_hints: Vec::new(),
+                season: Some(1),
+                format: None,
+                release_year: None,
+            },
+            1,
+            StreamPreferences {
+                audio: AudioVariant::Sub,
+                preferred_quality: None,
+                server_id: None,
+            },
+            TaskPriority::Critical,
+            None,
+            false,
+            Some(&|update| {
+                if update.outcome.provider_id == "test.fast" && !update.sources.is_empty() {
+                    release_slow.send(()).unwrap();
+                }
+            }),
+        ))
+        .unwrap();
+    server.join().unwrap();
+    assert_eq!(result.sources.len(), 2);
+    assert_eq!(result.sources[0].provider_id, "test.fast");
+    assert_eq!(result.sources[1].provider_id, "test.slow");
+    assert_eq!(manager.pool_stats().active_workers, 0);
+    assert_eq!(manager.pool_stats().warm_runtimes, 2);
+    assert!(result.first_source_ms.unwrap() <= result.total_ms);
+    manager.on_memory_pressure(80);
+    let trim_deadline = Instant::now() + Duration::from_secs(2);
+    while manager.pool_stats().warm_runtimes > 0 && Instant::now() < trim_deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(manager.pool_stats().warm_runtimes, 0);
+    assert_eq!(manager.pool_stats().effective_workers, 1);
+    let _ = fs::remove_dir_all(storage.parent().unwrap());
+}

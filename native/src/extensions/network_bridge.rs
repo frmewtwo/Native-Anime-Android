@@ -315,7 +315,16 @@ impl ExtensionNetworkBridge {
                 .clamp(500, REQUEST_TIMEOUT.as_millis() as u64),
         );
 
-        let dedup_key = (method == Method::GET).then(|| format!("{provider_id}:{}", initial_url));
+        let deadline = tokio::time::Instant::now() + timeout;
+        let key = || {
+            let context = serde_json::to_vec(&(permissions, &safe_headers)).unwrap_or_default();
+            format!(
+                "{provider_id}:{}:{}",
+                initial_url,
+                crate::extensions::security::sha256_hex(&context)
+            )
+        };
+        let dedup_key = (method == Method::GET).then(key);
         let coalesced_slot = dedup_key.as_ref().map(|key| {
             let mut map = INFLIGHT_GETS
                 .get_or_init(|| Mutex::new(HashMap::new()))
@@ -333,7 +342,11 @@ impl ExtensionNetworkBridge {
 
         let _leader_guard = match coalesced_slot {
             Some((ref slot, is_leader)) => {
-                let guard = slot.lock().await;
+                let guard = tokio::time::timeout_at(deadline, slot.lock())
+                    .await
+                    .map_err(|_| ExtensionError::NetworkTimeout {
+                        detail: "Timed out waiting for an identical request".to_owned(),
+                    })?;
                 if !is_leader && let Some(cached) = guard.as_ref() {
                     let mut clone = cached.clone();
                     clone.from_cache = true;
@@ -345,8 +358,8 @@ impl ExtensionNetworkBridge {
         };
 
         let started = unix_ms();
-        let res = tokio::time::timeout(
-            timeout,
+        let res = tokio::time::timeout_at(
+            deadline,
             self.fetch_with_redirects(
                 provider_id,
                 permissions,

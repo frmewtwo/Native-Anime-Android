@@ -73,6 +73,9 @@ private fun PlaybackSessionRequest.saveRequest(): Bundle? {
     return Bundle().apply {
         putLong("animeId", animeId)
         putString("animeTitle", animeTitle)
+        putStringArrayList("titleHints", ArrayList(titleHints))
+        putString("format", format)
+        releaseYear?.let { putInt("year", it.toInt()) }
         putInt("index", initialIndex)
         putString("preference", enginePreference.name)
         putBoolean("beginning", startAtBeginning)
@@ -88,6 +91,7 @@ private fun PlaybackSessionRequest.saveRequest(): Bundle? {
                 putBoolean("sub", episode.hasSub)
                 putBoolean("dub", episode.hasDub)
                 putString("extension", episode.extensionProviderId)
+                putString("episodeVariant", episode.requiredExtensionEpisodeId)
                 episode.providerEpisode?.let {
                     putLong("series", it.seriesId.toLong())
                     putLong("legacyEpisode", it.episodeId.toLong())
@@ -116,6 +120,7 @@ private fun Bundle.readRequest(): PlaybackSessionRequest? {
             hasSub = episode.getBoolean("sub"),
             hasDub = episode.getBoolean("dub"),
             extensionProviderId = episode.getString("extension"),
+            requiredExtensionEpisodeId = episode.getString("episodeVariant"),
             providerEpisode = episode.takeIf { it.containsKey("series") }?.let {
                 AniKotoEpisodeRef(it.getLong("series").toUInt(), it.getLong("legacyEpisode").toUInt())
             },
@@ -129,5 +134,8 @@ private fun Bundle.readRequest(): PlaybackSessionRequest? {
         enginePreference = PlayerEnginePreference.entries.find { it.name == getString("preference") }
             ?: PlayerEnginePreference.Auto,
         startAtBeginning = getBoolean("beginning"),
+        titleHints = getStringArrayList("titleHints").orEmpty(),
+        format = getString("format"),
+        releaseYear = getInt("year").takeIf { it > 0 }?.toUShort(),
     )
 }

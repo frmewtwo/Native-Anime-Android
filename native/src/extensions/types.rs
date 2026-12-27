@@ -365,6 +365,24 @@ pub struct ProviderDiscoveryOutcome {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+pub struct ProgressiveDiscoveryRequest {
+    pub request_key: String,
+    pub preferred_provider_id: Option<String>,
+    pub query: AnimeQuery,
+    pub episode_number: u32,
+    pub preferences: StreamPreferences,
+    pub priority: TaskPriority,
+    pub required_episode_id: Option<String>,
+    pub force_refresh: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+pub struct DiscoveryUpdate {
+    pub outcome: ProviderDiscoveryOutcome,
+    pub sources: Vec<PlaybackSource>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
 pub struct DiscoveryResult {
     pub anime_match: Option<AnimeMatch>,
     pub sources: Vec<PlaybackSource>,

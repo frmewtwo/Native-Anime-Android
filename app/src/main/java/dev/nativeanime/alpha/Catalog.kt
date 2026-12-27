@@ -1862,7 +1862,7 @@ private fun DetailsScreen(
     var providerRetry by remember(id) { mutableIntStateOf(0) }
     var availability by remember(id) {
         mutableStateOf(
-            ProviderAnimeAvailability(
+            ProviderCatalog.cachedAvailability(id) ?: ProviderAnimeAvailability(
                 status = PlaybackAvailabilityStatus.Loading,
                 statusMessage = "Checking episode availability…",
             ),
@@ -1889,11 +1889,10 @@ private fun DetailsScreen(
 
     LaunchedEffect(details, providerRetry) {
         val anime = details ?: return@LaunchedEffect
-        availability = ProviderAnimeAvailability(
-            status = PlaybackAvailabilityStatus.Loading,
-            statusMessage = "Checking episode availability…",
-        )
-        availability = ProviderCatalog.loadAnimeAvailability(context, anime)
+        val refreshed = ProviderCatalog.loadAnimeAvailability(context, anime, refresh = providerRetry > 0)
+        if (refreshed.status != PlaybackAvailabilityStatus.RetryableError || availability.episodes.isEmpty()) {
+            availability = refreshed
+        }
     }
 
     val anime = details
@@ -1960,6 +1959,9 @@ private fun DetailsScreen(
                 initialIndex = targetIndex,
                 enginePreference = playbackPrefs.enginePreference,
                 startAtBeginning = startAtBeginning,
+                titleHints = ProviderCatalog.buildTitleHints(anime),
+                format = anime.format,
+                releaseYear = anime.seasonYear ?: anime.startDate.year,
             ),
         )
     }

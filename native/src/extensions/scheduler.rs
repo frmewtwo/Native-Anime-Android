@@ -1,15 +1,17 @@
 use crate::extensions::types::{
     ExtensionDeviceConfig, ExtensionError, RuntimePoolStats, TaskPriority,
 };
+use futures_util::future::{Either, select};
 use std::collections::VecDeque;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+    atomic::{AtomicBool, Ordering},
 };
 use tokio::sync::{Notify, oneshot};
 
 pub const MAX_QUEUED_TASKS: usize = 48;
 const FAIRNESS_EVERY: u32 = 4;
+pub const MAX_WORKERS: usize = 3;
 
 pub fn adaptive_max_workers(config: &ExtensionDeviceConfig) -> usize {
     if config.is_low_ram_device || config.total_ram_mb < 3200 || config.cpu_cores < 4 {
@@ -39,6 +41,7 @@ pub fn effective_worker_limit(
 #[derive(Clone)]
 pub struct CancelHandle {
     flag: Arc<AtomicBool>,
+    changed: Arc<Notify>,
 }
 
 impl Default for CancelHandle {
@@ -51,15 +54,28 @@ impl CancelHandle {
     pub fn new() -> Self {
         Self {
             flag: Arc::new(AtomicBool::new(false)),
+            changed: Arc::new(Notify::new()),
         }
     }
 
     pub fn cancel(&self) {
         self.flag.store(true, Ordering::Release);
+        self.changed.notify_waiters();
     }
 
     pub fn is_cancelled(&self) -> bool {
         self.flag.load(Ordering::Acquire)
+    }
+
+    pub async fn cancelled(&self) {
+        let changed = self.changed.notified();
+        if !self.is_cancelled() {
+            changed.await;
+        }
+    }
+
+    pub fn is_same_request(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.flag, &other.flag)
     }
 
     pub fn raw(&self) -> Arc<AtomicBool> {
@@ -68,8 +84,15 @@ impl CancelHandle {
 }
 
 struct QueuedItem {
+    provider: Option<String>,
     cancel: CancelHandle,
-    granted: oneshot::Sender<Result<(), ExtensionError>>,
+    granted: oneshot::Sender<WorkerPermit>,
+}
+
+#[derive(Default)]
+struct WorkerSlot {
+    occupied: bool,
+    last_provider: Option<String>,
 }
 
 struct SchedulerState {
@@ -79,11 +102,16 @@ struct SchedulerState {
     thermal_severe: bool,
     high_streak: u32,
     queues: [VecDeque<QueuedItem>; 4],
+    workers: [WorkerSlot; MAX_WORKERS],
 }
 
 impl SchedulerState {
     fn queued_len(&self) -> usize {
         self.queues.iter().map(VecDeque::len).sum()
+    }
+
+    fn active_count(&self) -> usize {
+        self.workers.iter().filter(|worker| worker.occupied).count()
     }
 
     fn effective_limit(&self) -> usize {
@@ -95,59 +123,69 @@ impl SchedulerState {
         )
     }
 
-    fn pop_next(&mut self) -> Option<QueuedItem> {
-        loop {
-            let allow_low = !self.active_playback;
-            let promote_lower = self.high_streak >= FAIRNESS_EVERY;
+    fn worker_for(&self, provider: Option<&str>) -> Option<usize> {
+        // Provider calls are serialized to preserve the SDK's provider context state.
+        if provider.is_some()
+            && self
+                .workers
+                .iter()
+                .any(|slot| slot.occupied && slot.last_provider.as_deref() == provider)
+        {
+            return None;
+        }
+        let free_workers = self.workers[..self.effective_limit()]
+            .iter()
+            .enumerate()
+            .filter(|(_, worker)| !worker.occupied);
+        free_workers
+            .clone()
+            .find(|(_, worker)| worker.last_provider.as_deref() == provider)
+            .or_else(|| free_workers.into_iter().next())
+            .map(|(index, _)| index)
+    }
 
-            let chosen = if promote_lower {
-                if !self.queues[TaskPriority::Normal.rank() as usize].is_empty() {
-                    Some(TaskPriority::Normal)
-                } else if allow_low && !self.queues[TaskPriority::Low.rank() as usize].is_empty() {
-                    Some(TaskPriority::Low)
-                } else {
-                    self.highest_available(allow_low)
-                }
-            } else {
-                self.highest_available(allow_low)
-            }?;
-
-            let item = self.queues[chosen.rank() as usize].pop_front()?;
-            if item.cancel.is_cancelled() {
-                let _ = item.granted.send(Err(ExtensionError::Cancelled {
-                    detail: "Queued extension task was cancelled".to_owned(),
-                }));
-                continue;
-            }
-            if matches!(chosen, TaskPriority::Critical | TaskPriority::High) {
-                self.high_streak = self.high_streak.saturating_add(1);
-            } else {
-                self.high_streak = 0;
-            }
-            return Some(item);
+    fn remove_abandoned(&mut self) {
+        for queue in &mut self.queues {
+            queue.retain(|item| !item.cancel.is_cancelled() && !item.granted.is_closed());
         }
     }
 
-    fn highest_available(&self, allow_low: bool) -> Option<TaskPriority> {
-        if !self.queues[TaskPriority::Critical.rank() as usize].is_empty() {
-            Some(TaskPriority::Critical)
-        } else if !self.queues[TaskPriority::High.rank() as usize].is_empty() {
-            Some(TaskPriority::High)
-        } else if !self.queues[TaskPriority::Normal.rank() as usize].is_empty() {
-            Some(TaskPriority::Normal)
-        } else if allow_low && !self.queues[TaskPriority::Low.rank() as usize].is_empty() {
-            Some(TaskPriority::Low)
+    fn next_ready(&self) -> Option<(usize, usize, usize)> {
+        let order = if self.high_streak >= FAIRNESS_EVERY {
+            [
+                TaskPriority::Normal,
+                TaskPriority::Low,
+                TaskPriority::Critical,
+                TaskPriority::High,
+            ]
         } else {
-            None
+            [
+                TaskPriority::Critical,
+                TaskPriority::High,
+                TaskPriority::Normal,
+                TaskPriority::Low,
+            ]
+        };
+        for priority in order {
+            if priority == TaskPriority::Low && self.active_playback {
+                continue;
+            }
+            let lane = priority.rank() as usize;
+            for (position, item) in self.queues[lane].iter().enumerate() {
+                if !item.cancel.is_cancelled()
+                    && !item.granted.is_closed()
+                    && let Some(worker) = self.worker_for(item.provider.as_deref())
+                {
+                    return Some((lane, position, worker));
+                }
+            }
         }
+        None
     }
 }
 
 pub struct PriorityScheduler {
     state: Mutex<SchedulerState>,
-    active_workers: AtomicUsize,
-    warm_runtimes: AtomicU32,
-    notify: Notify,
 }
 
 impl Default for PriorityScheduler {
@@ -160,86 +198,79 @@ impl PriorityScheduler {
     pub fn new(max_workers: usize) -> Self {
         Self {
             state: Mutex::new(SchedulerState {
-                max_workers: max_workers.clamp(1, 3),
+                max_workers: max_workers.clamp(1, MAX_WORKERS),
                 active_playback: false,
                 memory_pressure: 0,
                 thermal_severe: false,
                 high_streak: 0,
-                queues: [
-                    VecDeque::new(),
-                    VecDeque::new(),
-                    VecDeque::new(),
-                    VecDeque::new(),
-                ],
+                queues: Default::default(),
+                workers: Default::default(),
             }),
-            active_workers: AtomicUsize::new(0),
-            warm_runtimes: AtomicU32::new(0),
-            notify: Notify::new(),
         }
     }
 
-    pub fn configure_device(&self, config: &ExtensionDeviceConfig) {
+    pub fn configure_device(self: &Arc<Self>, config: &ExtensionDeviceConfig) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.max_workers = adaptive_max_workers(config);
         self.dispatch_locked(&mut guard);
     }
 
-    pub fn set_active_playback(&self, active: bool) {
+    pub fn set_active_playback(self: &Arc<Self>, active: bool) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.active_playback = active;
         self.dispatch_locked(&mut guard);
     }
 
-    pub fn set_memory_pressure(&self, level: u32) {
+    pub fn set_memory_pressure(self: &Arc<Self>, level: u32) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.memory_pressure = level;
         self.dispatch_locked(&mut guard);
     }
 
-    pub fn set_thermal_severe(&self, severe: bool) {
+    pub fn set_thermal_severe(self: &Arc<Self>, severe: bool) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.thermal_severe = severe;
         self.dispatch_locked(&mut guard);
     }
 
-    pub fn set_warm_runtimes(&self, count: u32) {
-        self.warm_runtimes.store(count, Ordering::Relaxed);
-    }
-
     pub fn stats(&self) -> RuntimePoolStats {
-        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove_abandoned();
         RuntimePoolStats {
             max_workers: guard.max_workers as u32,
             effective_workers: guard.effective_limit() as u32,
-            active_workers: self.active_workers.load(Ordering::Relaxed) as u32,
-            warm_runtimes: self.warm_runtimes.load(Ordering::Relaxed),
+            active_workers: guard.active_count() as u32,
+            warm_runtimes: 0,
             queued_tasks: guard.queued_len() as u32,
             active_playback_throttled: guard.active_playback,
             memory_pressure_level: guard.memory_pressure,
         }
     }
 
-    pub async fn acquire(
+    #[cfg(test)]
+    async fn acquire(
         self: &Arc<Self>,
         priority: TaskPriority,
         cancel: CancelHandle,
     ) -> Result<WorkerPermit, ExtensionError> {
+        self.acquire_for(None, priority, cancel).await
+    }
+
+    pub async fn acquire_for(
+        self: &Arc<Self>,
+        provider: Option<&str>,
+        priority: TaskPriority,
+        cancel: CancelHandle,
+    ) -> Result<WorkerPermit, ExtensionError> {
+        let cancelled = || ExtensionError::Cancelled {
+            detail: "Queued extension task was cancelled".to_owned(),
+        };
         if cancel.is_cancelled() {
-            return Err(ExtensionError::Cancelled {
-                detail: "Task cancelled before enqueue".to_owned(),
-            });
+            return Err(cancelled());
         }
         let rx = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let limit = guard.effective_limit();
-            let active = self.active_workers.load(Ordering::Acquire);
-            let allow_now = priority != TaskPriority::Low || !guard.active_playback;
-            if allow_now && active < limit && guard.queued_len() == 0 {
-                self.active_workers.fetch_add(1, Ordering::AcqRel);
-                return Ok(WorkerPermit {
-                    scheduler: Arc::clone(self),
-                });
-            }
+            guard.remove_abandoned();
             if guard.queued_len() >= MAX_QUEUED_TASKS {
                 return Err(ExtensionError::QueueFull {
                     detail: "Extension worker queue is full; try again shortly".to_owned(),
@@ -247,61 +278,83 @@ impl PriorityScheduler {
             }
             let (tx, rx) = oneshot::channel();
             guard.queues[priority.rank() as usize].push_back(QueuedItem {
+                provider: provider.map(str::to_owned),
                 cancel: cancel.clone(),
                 granted: tx,
             });
             self.dispatch_locked(&mut guard);
             rx
         };
-
-        match rx.await {
-            Ok(Ok(())) => {
-                if cancel.is_cancelled() {
-                    self.release_slot();
-                    return Err(ExtensionError::Cancelled {
-                        detail: "Task cancelled after acquiring worker".to_owned(),
-                    });
-                }
-                Ok(WorkerPermit {
-                    scheduler: Arc::clone(self),
-                })
-            }
-            Ok(Err(err)) => Err(err),
-            Err(_) => Err(ExtensionError::Cancelled {
-                detail: "Scheduler dropped queued task".to_owned(),
-            }),
+        match select(std::pin::pin!(cancel.cancelled()), rx).await {
+            Either::Left(_) => Err(cancelled()),
+            Either::Right((result, _)) => result.map_err(|_| cancelled()),
         }
     }
 
-    fn release_slot(&self) {
-        self.active_workers.fetch_sub(1, Ordering::AcqRel);
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        self.dispatch_locked(&mut guard);
-        self.notify.notify_waiters();
-    }
-
-    fn dispatch_locked(&self, state: &mut SchedulerState) {
-        let limit = state.effective_limit();
-        while self.active_workers.load(Ordering::Acquire) < limit {
-            let Some(item) = state.pop_next() else {
+    fn dispatch_locked(self: &Arc<Self>, state: &mut SchedulerState) {
+        state.remove_abandoned();
+        while state.active_count() < state.effective_limit() {
+            let Some((lane, position, worker)) = state.next_ready() else {
                 break;
             };
-            self.active_workers.fetch_add(1, Ordering::AcqRel);
-            if item.granted.send(Ok(())).is_err() {
-                // Caller already dropped future; reclaim slot immediately.
-                self.active_workers.fetch_sub(1, Ordering::AcqRel);
+            let Some(item) = state.queues[lane].remove(position) else {
+                break;
+            };
+            state.workers[worker] = WorkerSlot {
+                occupied: true,
+                last_provider: item.provider,
+            };
+            let permit = WorkerPermit(Arc::new(WorkerLease {
+                scheduler: Arc::clone(self),
+                worker,
+                release_on_drop: true,
+            }));
+            if let Err(mut abandoned) = item.granted.send(permit) {
+                // The receiver disappeared while the lock was held. Disarm the
+                // fresh permit and reclaim its slot here instead of locking in Drop.
+                Arc::get_mut(&mut abandoned.0)
+                    .expect("permit was never shared")
+                    .release_on_drop = false;
+                state.workers[worker].occupied = false;
+                continue;
+            }
+            if lane == TaskPriority::Critical.rank() as usize
+                || lane == TaskPriority::High.rank() as usize
+            {
+                state.high_streak = state.high_streak.saturating_add(1);
+            } else {
+                state.high_streak = 0;
             }
         }
     }
 }
 
-pub struct WorkerPermit {
-    scheduler: Arc<PriorityScheduler>,
+#[derive(Clone)]
+pub struct WorkerPermit(Arc<WorkerLease>);
+
+impl WorkerPermit {
+    pub fn worker(&self) -> usize {
+        self.0.worker
+    }
 }
 
-impl Drop for WorkerPermit {
+struct WorkerLease {
+    scheduler: Arc<PriorityScheduler>,
+    worker: usize,
+    release_on_drop: bool,
+}
+
+impl Drop for WorkerLease {
     fn drop(&mut self) {
-        self.scheduler.release_slot();
+        if self.release_on_drop {
+            let mut guard = self
+                .scheduler
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.workers[self.worker].occupied = false;
+            self.scheduler.dispatch_locked(&mut guard);
+        }
     }
 }
 
@@ -398,6 +451,41 @@ mod tests {
                 Err(ExtensionError::Cancelled { .. })
             ));
             assert_eq!(*order.lock().unwrap(), vec!["critical", "low"]);
+        });
+    }
+
+    #[test]
+    fn cancels_a_queued_request_without_releasing_another_providers_worker() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let scheduler = Arc::new(PriorityScheduler::new(1));
+            let _busy = scheduler
+                .acquire_for(Some("active"), TaskPriority::High, CancelHandle::new())
+                .await
+                .unwrap();
+            let cancel = CancelHandle::new();
+            let queued = tokio::spawn({
+                let scheduler = Arc::clone(&scheduler);
+                let cancel = cancel.clone();
+                async move {
+                    scheduler
+                        .acquire_for(Some("queued"), TaskPriority::Critical, cancel)
+                        .await
+                }
+            });
+            tokio::task::yield_now().await;
+            assert_eq!(scheduler.stats().queued_tasks, 1);
+            cancel.cancel();
+            let result = tokio::time::timeout(std::time::Duration::from_secs(1), queued)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(result, Err(ExtensionError::Cancelled { .. })));
+            assert_eq!(scheduler.stats().active_workers, 1);
+            assert_eq!(scheduler.stats().queued_tasks, 0);
         });
     }
 

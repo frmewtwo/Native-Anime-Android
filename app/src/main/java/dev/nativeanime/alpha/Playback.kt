@@ -93,6 +93,7 @@ internal data class PlayableEpisode(
     val mimeType: String? = null,
     val externalSubtitles: List<ExternalPlaybackSubtitle> = emptyList(),
     val extensionProviderId: String? = null,
+    val requiredExtensionEpisodeId: String? = null,
     val availableSources: List<ExtensionSourceOption> = emptyList(),
 )
 

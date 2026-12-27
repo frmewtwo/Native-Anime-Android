@@ -9,6 +9,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -26,6 +27,7 @@ import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy.LoadErrorInfo
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -48,12 +50,14 @@ internal class PlaybackSession(
     private val database = StillDatabase.get(context)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var openJob: Job? = null
+    private var discoveryJob: Job? = null
     private var loadGeneration = 0
     private var playbackPrefs = StillPlaybackPreferences()
     private var configured = false
-    private var foreground = false
+    private var isInForeground by mutableStateOf(false)
     private var cachedEpisode: PlayableEpisode? = null
     private var failedSourceIds = emptySet<String>()
+    private var forceSourceRefresh = false
     private var fallbackAttemptedForEpisode = false
     private var providerPreference = restored?.getString("provider")
     private var requestedPosition = restored?.takeIf { it.containsKey("position") }?.getLong("position")
@@ -99,6 +103,11 @@ internal class PlaybackSession(
             } else userPlayIntent
 
     init {
+        scope.launch {
+            snapshotFlow { isInForeground && activeTransport.snapshot.isPlaying }.collect {
+                StillExtensionController.setActivePlaybackIfInitialized(it)
+            }
+        }
         media3Transport.onSpeedChanged = {
             speed = it
             persist()
@@ -107,7 +116,7 @@ internal class PlaybackSession(
         scope.launch {
             while (isActive) {
                 delay(250)
-                if (!foreground || !activeTransport.snapshot.isPlaying) continue
+                if (!isInForeground || !activeTransport.snapshot.isPlaying) continue
                 val engine = media3Player
                 if (engine != null) {
                     media3Transport.positionMs.longValue = engine.currentPosition.coerceAtLeast(0L)
@@ -118,7 +127,7 @@ internal class PlaybackSession(
         scope.launch {
             while (isActive) {
                 delay(15_000)
-                if (foreground && activeTransport.snapshot.isPlaying) checkpoint()
+                if (isInForeground && activeTransport.snapshot.isPlaying) checkpoint()
             }
         }
     }
@@ -149,13 +158,12 @@ internal class PlaybackSession(
     }
 
     fun setForeground(value: Boolean) {
-        if (foreground == value) return
+        if (isInForeground == value) return
         if (!value) {
             userPlayIntent = playIntent
             checkpoint()
         }
-        foreground = value
-        StillExtensionController.setActivePlaybackIfInitialized(value)
+        isInForeground = value
         if (value && userPlayIntent && activeTransport.snapshot.state != PlayerPlaybackState.Ended) {
             activeTransport.play()
         } else if (!value) {
@@ -178,6 +186,7 @@ internal class PlaybackSession(
         availableSources = emptyList()
         selectedSourceId = null
         failedSourceIds = emptySet()
+        forceSourceRefresh = false
         fallbackAttemptedForEpisode = false
         userPlayIntent = true
         open()
@@ -185,6 +194,11 @@ internal class PlaybackSession(
     }
 
     fun selectSource(chosen: ExtensionSourceOption, automatic: Boolean = false) {
+        if (chosen.expiresAtMs?.let { it <= System.currentTimeMillis().toULong() } == true) {
+            providerPreference = chosen.providerId
+            retryResolution()
+            return
+        }
         if (chosen.id == selectedSourceId) return
         prepareTransition()
         if (!automatic) failedSourceIds = emptySet()
@@ -203,6 +217,7 @@ internal class PlaybackSession(
         failedSourceIds = emptySet()
         selectedSourceId = null
         fallbackAttemptedForEpisode = false
+        forceSourceRefresh = true
         open()
     }
 
@@ -221,7 +236,7 @@ internal class PlaybackSession(
     }
 
     private fun prepareTransition() {
-        userPlayIntent = if (foreground) playIntent else userPlayIntent
+        userPlayIntent = if (isInForeground) playIntent else userPlayIntent
         requestedPosition = positionToSave()
         saveProgress()
         retire()
@@ -262,7 +277,7 @@ internal class PlaybackSession(
             putString("audio", preferAudio)
             putString("text", preferText)
             putBoolean("textDisabled", textDisabled)
-            putBoolean("play", if (foreground) playIntent else userPlayIntent)
+            putBoolean("play", if (isInForeground) playIntent else userPlayIntent)
             orientationOverride?.let { putInt("orientation", it) }
             positionToSave()?.let { putLong("position", it) }
         })
@@ -279,6 +294,8 @@ internal class PlaybackSession(
         loadGeneration++
         openJob?.cancel()
         openJob = null
+        discoveryJob?.cancel()
+        discoveryJob = null
         val engine = media3Player
         media3Player = null
         if (engine != null) {
@@ -315,6 +332,45 @@ internal class PlaybackSession(
                 title = currentEpisode.title,
             )
         }
+    }
+
+    private suspend fun resolveProgressively(episode: PlayableEpisode, generation: Int): PlayableEpisode {
+        val first = CompletableDeferred<PlayableEpisode>()
+        val preferred = providerPreference ?: episode.extensionProviderId
+        val refresh = forceSourceRefresh
+        forceSourceRefresh = false
+        fun accept(sources: List<ExtensionSourceOption>) {
+            if (loadGeneration != generation || sources.isEmpty()) return
+            availableSources = (availableSources + sources).distinctBy(ExtensionSourceOption::id)
+            if (first.isCompleted) return
+            val chosen = sources.firstOrNull { it.providerId == preferred } ?: sources.first()
+            selectedSourceId = chosen.id
+            providerPreference = chosen.providerId
+            first.complete(ProviderCatalog.applySourceOption(episode, chosen, availableSources))
+        }
+        discoveryJob = scope.launch {
+            try {
+                val resolved = ProviderCatalog.resolveExtensionEpisode(
+                    context = context,
+                    request = request,
+                    episode = episode,
+                    audioPreference = playbackPrefs.preferredAudio,
+                    preferredQuality = playbackPrefs.qualityPreference,
+                    preferredProviderId = preferred,
+                    forceRefresh = refresh,
+                    onSources = { batch ->
+                        scope.launch(Dispatchers.Main) { accept(batch) }
+                    },
+                )
+                accept(resolved.availableSources)
+            } catch (error: CancellationException) {
+                first.cancel(error)
+                throw error
+            } catch (error: Exception) {
+                first.completeExceptionally(error)
+            }
+        }
+        return first.await()
     }
 
     private fun tracePlayback(stage: String) {
@@ -358,21 +414,7 @@ internal class PlaybackSession(
                             if (activeEngineKind == PlayerEngineKind.LibMpv) mpvTransport.showResolving()
                             else media3Transport.updateState(PlayerPlaybackState.Buffering, "Finding source")
                             try {
-                                val resolved = ProviderCatalog.resolveExtensionEpisode(
-                                    context = context,
-                                    animeTitle = request.animeTitle,
-                                    episode = episode,
-                                    audioPreference = playbackPrefs.preferredAudio,
-                                    preferredQuality = playbackPrefs.qualityPreference,
-                                    preferredProviderId = providerPreference ?: episode.extensionProviderId,
-                                )
-                                availableSources = resolved.availableSources
-                                val activeOpt = resolved.availableSources.firstOrNull {
-                                    it.providerId == resolved.extensionProviderId && it.url == resolved.uri.toString()
-                                }
-                                selectedSourceId = activeOpt?.id
-                                providerPreference = activeOpt?.providerId ?: providerPreference
-                                resolved
+                                resolveProgressively(episode, generation)
                             } catch (error: ExtensionPlaybackException) {
                                 if (activeEngineKind == PlayerEngineKind.LibMpv) mpvTransport.showSourceError(error.message, error.errorKind)
                                 else media3Transport.updateError(error.message, error.errorKind)
@@ -435,7 +477,7 @@ internal class PlaybackSession(
                         headers = resolvedEpisode.headers,
                         subtitles = subtitles,
                         startPositionMs = resumePositionMs,
-                        playWhenReady = foreground && userPlayIntent,
+                        playWhenReady = isInForeground && userPlayIntent,
                         speed = sanitizePlaybackSpeed(speed),
                         preferAudio = preferAudio,
                         preferText = preferText,
@@ -642,7 +684,7 @@ internal class PlaybackSession(
                             .build()
                     })
                 engine.setMediaItem(item.build(), resumePositionMs)
-                engine.playWhenReady = foreground && userPlayIntent
+                engine.playWhenReady = isInForeground && userPlayIntent
                 tracePlayback("PrepareMedia3")
                 engine.prepare()
             } catch (error: CancellationException) {

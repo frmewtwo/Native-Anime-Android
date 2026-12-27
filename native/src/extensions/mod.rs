@@ -229,6 +229,32 @@ pub async fn discover_extension_sources(
         .await
 }
 
+#[uniffi::export(callback_interface)]
+pub trait ExtensionDiscoveryListener: Send + Sync {
+    fn on_provider_result(&self, update: DiscoveryUpdate);
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn discover_extension_sources_progressively(
+    request: ProgressiveDiscoveryRequest,
+    listener: Box<dyn ExtensionDiscoveryListener>,
+) -> Result<DiscoveryResult, ExtensionError> {
+    let report = |update| listener.on_provider_result(update);
+    manager()?
+        .discover_sources_reporting(
+            &request.request_key,
+            request.preferred_provider_id,
+            request.query,
+            request.episode_number,
+            request.preferences,
+            request.priority,
+            request.required_episode_id,
+            request.force_refresh,
+            Some(&report),
+        )
+        .await
+}
+
 #[uniffi::export]
 pub fn cancel_extension_request(request_key: String) {
     if let Ok(m) = manager() {

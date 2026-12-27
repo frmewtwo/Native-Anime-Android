@@ -224,6 +224,9 @@ internal data class PlaybackSessionRequest(
     val initialIndex: Int = 0,
     val enginePreference: PlayerEnginePreference = PlayerEnginePreference.Auto,
     val startAtBeginning: Boolean = false,
+    val titleHints: List<String> = emptyList(),
+    val format: String? = null,
+    val releaseYear: UShort? = null,
 )
 
 @Immutable

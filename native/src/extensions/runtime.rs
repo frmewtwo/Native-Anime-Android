@@ -1,14 +1,15 @@
 use crate::extensions::network_bridge::{ExtensionNetworkBridge, HttpRequest, HttpResponse};
+use crate::extensions::scheduler::{CancelHandle, MAX_WORKERS, WorkerPermit};
 use crate::extensions::security::{sanitize_log_message, sha256_hex};
 use crate::extensions::types::{ExtensionError, ExtensionManifest, STILL_SDK_VERSION};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use rquickjs::{Context, Function, Module, Object, Runtime};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     mpsc,
 };
 use std::time::{Duration, Instant};
@@ -18,6 +19,7 @@ pub const LOW_MEMORY_LIMIT_BYTES: usize = 8 * 1024 * 1024;
 pub const DEFAULT_STACK_LIMIT_BYTES: usize = 512 * 1024;
 pub const DEFAULT_EXEC_TIMEOUT: Duration = Duration::from_secs(15);
 pub const MAX_STORAGE_BYTES: usize = 256 * 1024;
+const MAX_HOST_EVENTS: usize = 48;
 const IDLE_EVICT_DURATION: Duration = Duration::from_secs(120);
 
 /// Trusted internal JS bootstrap evaluated in-memory per runtime.
@@ -89,7 +91,12 @@ const TRUSTED_BOOTSTRAP_JS: &str = r#"
     };
     return new Promise((resolve, reject) => {
       pendingFetches.set(id, { resolve, reject });
-      globalThis.__activeFetchFn(id, JSON.stringify(req));
+      if (!globalThis.__activeFetchFn(id, JSON.stringify(req))) {
+        pendingFetches.delete(id);
+        const err = new Error("Too many pending extension requests");
+        err.code = "QueueFull";
+        reject(err);
+      }
     });
   }
 
@@ -101,12 +108,19 @@ const TRUSTED_BOOTSTRAP_JS: &str = r#"
     pendingTimers.delete(id);
     fn();
   };
+  globalThis.__clearHostEvents = function() {
+    pendingFetches.clear();
+    pendingTimers.clear();
+  };
   globalThis.setTimeout = function(fn, delayMs) {
     if (typeof fn !== "function") return 0;
     const id = nextTimerId++;
     pendingTimers.set(id, fn);
     const ms = Math.max(0, Math.min(Number(delayMs) || 0, 10000));
-    globalThis.__activeTimerFn(id, ms);
+    if (!globalThis.__activeTimerFn(id, ms)) {
+      pendingTimers.delete(id);
+      throw new Error("Too many pending extension timers");
+    }
     return id;
   };
   globalThis.clearTimeout = function(id) {
@@ -208,6 +222,7 @@ struct WorkerCall {
     arg2_json: String,
     deadline: Instant,
     cancel: Arc<AtomicBool>,
+    _permit: WorkerPermit,
     reply: tokio::sync::oneshot::Sender<Result<(String, bool), ExtensionError>>,
 }
 
@@ -276,22 +291,92 @@ impl InterruptState {
     }
 }
 
-#[derive(Clone)]
 struct PendingHostEvents {
     tx: mpsc::Sender<RuntimeEvent>,
+    tasks: Arc<Mutex<Vec<tokio::task::AbortHandle>>>,
 }
 
-/// Manages warm single-threaded QuickJS-NG worker runtimes isolated per extension.
-/// Every JS runtime stays strictly bound to its dedicated OS thread.
+impl PendingHostEvents {
+    fn new(tx: mpsc::Sender<RuntimeEvent>) -> Self {
+        Self {
+            tx,
+            tasks: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+}
+
+impl Drop for PendingHostEvents {
+    fn drop(&mut self) {
+        for task in self
+            .tasks
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .drain(..)
+        {
+            task.abort();
+        }
+    }
+}
+
+fn track_host_task(
+    tasks: &Mutex<Vec<tokio::task::AbortHandle>>,
+    task: tokio::task::JoinHandle<()>,
+) {
+    let mut tasks = tasks.lock().unwrap_or_else(|error| error.into_inner());
+    tasks.retain(|task| !task.is_finished());
+    tasks.push(task.abort_handle());
+}
+
+/// Lazily starts the dedicated OS threads assigned by the priority scheduler.
+/// A permit covers the whole provider operation, including every JS call.
 pub struct ExtensionRuntimeHost {
-    tx: mpsc::Sender<WorkerCommand>,
+    workers: Mutex<[Option<WorkerThread>; MAX_WORKERS]>,
+    network: Arc<ExtensionNetworkBridge>,
+    storage: Arc<ExtensionStorage>,
+    tokio_handle: tokio::runtime::Handle,
+    memory_limit: Arc<AtomicUsize>,
+}
+
+struct WorkerThread {
+    tx: mpsc::SyncSender<WorkerCommand>,
+    shared: Arc<WorkerShared>,
+}
+
+#[derive(Default)]
+struct WorkerShared {
+    maintenance: Mutex<WorkerMaintenance>,
+    active: AtomicBool,
+    wake_pending: AtomicBool,
+    warm: AtomicUsize,
+}
+
+#[derive(Default)]
+struct WorkerMaintenance {
+    clear_all: bool,
+    evict: HashSet<String>,
 }
 
 enum WorkerCommand {
     Call(Box<WorkerCall>),
-    EvictExtension(String),
-    TrimIdle { all: bool },
-    SetMemoryLimit(usize),
+    Wake,
+}
+
+struct CancelOnDrop(Option<CancelHandle>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.0.take() {
+            cancel.cancel();
+        }
+    }
+}
+
+struct ActiveCall<'a>(&'a AtomicBool);
+
+impl Drop for ActiveCall<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 impl ExtensionRuntimeHost {
@@ -300,20 +385,45 @@ impl ExtensionRuntimeHost {
         storage: Arc<ExtensionStorage>,
         tokio_handle: tokio::runtime::Handle,
     ) -> Self {
-        let (tx, rx) = mpsc::channel::<WorkerCommand>();
+        Self {
+            workers: Mutex::new(Default::default()),
+            network,
+            storage,
+            tokio_handle,
+            memory_limit: Arc::new(AtomicUsize::new(DEFAULT_MEMORY_LIMIT_BYTES)),
+        }
+    }
+
+    fn worker(&self, index: usize) -> Result<mpsc::SyncSender<WorkerCommand>, ExtensionError> {
+        let mut workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(worker) = &workers[index] {
+            return Ok(worker.tx.clone());
+        }
+        let (tx, rx) = mpsc::sync_channel(2);
+        let shared = Arc::new(WorkerShared::default());
+        let state = Arc::clone(&shared);
+        let network = Arc::clone(&self.network);
+        let storage = Arc::clone(&self.storage);
+        let tokio_handle = self.tokio_handle.clone();
+        let memory_limit = Arc::clone(&self.memory_limit);
         std::thread::Builder::new()
-            .name("still-qjs-host".to_owned())
+            .name(format!("still-qjs-{index}"))
             .stack_size(2 * 1024 * 1024)
-            .spawn(move || {
-                run_worker_loop(rx, network, storage, tokio_handle);
-            })
-            .expect("failed to spawn QuickJS host thread");
-        Self { tx }
+            .spawn(move || run_worker_loop(rx, state, memory_limit, network, storage, tokio_handle))
+            .map_err(|err| ExtensionError::InitFailed {
+                detail: format!("Could not start QuickJS worker: {err}"),
+            })?;
+        workers[index] = Some(WorkerThread {
+            tx: tx.clone(),
+            shared,
+        });
+        Ok(tx)
     }
 
     #[allow(clippy::too_many_arguments)]
     pub async fn call_json(
         &self,
+        permit: &WorkerPermit,
         manifest: ExtensionManifest,
         script: String,
         settings_json: String,
@@ -321,9 +431,16 @@ impl ExtensionRuntimeHost {
         arg1_json: String,
         arg2_json: Option<String>,
         timeout: Duration,
-        cancel: Arc<AtomicBool>,
+        cancel: CancelHandle,
     ) -> Result<(String, bool), ExtensionError> {
+        if cancel.is_cancelled() {
+            return Err(ExtensionError::Cancelled {
+                detail: "Extension task cancelled".to_owned(),
+            });
+        }
+        let tx = self.worker(permit.worker())?;
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        let mut cancellation = CancelOnDrop(Some(cancel.clone()));
         let call = WorkerCall {
             manifest,
             script,
@@ -332,63 +449,124 @@ impl ExtensionRuntimeHost {
             arg1_json,
             arg2_json: arg2_json.unwrap_or_default(),
             deadline: Instant::now() + timeout,
-            cancel,
+            cancel: cancel.raw(),
+            _permit: permit.clone(),
             reply: reply_tx,
         };
-        self.tx
-            .send(WorkerCommand::Call(Box::new(call)))
-            .map_err(|_| ExtensionError::InitFailed {
-                detail: "QuickJS worker thread is unavailable".to_owned(),
+        tx.try_send(WorkerCommand::Call(Box::new(call)))
+            .map_err(|err| match err {
+                mpsc::TrySendError::Full(_) => ExtensionError::QueueFull {
+                    detail: "QuickJS worker queue is full".to_owned(),
+                },
+                mpsc::TrySendError::Disconnected(_) => ExtensionError::InitFailed {
+                    detail: "QuickJS worker is unavailable".to_owned(),
+                },
             })?;
-        reply_rx.await.map_err(|_| ExtensionError::Internal {
+        let result = reply_rx.await;
+        cancellation.0 = None;
+        result.map_err(|_| ExtensionError::Internal {
             detail: "QuickJS worker dropped response channel".to_owned(),
         })?
     }
 
+    fn notify_workers(&self, update: impl Fn(&mut WorkerMaintenance)) {
+        let workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+        for worker in workers.iter().flatten() {
+            update(
+                &mut worker
+                    .shared
+                    .maintenance
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
+            // A queued call already wakes this thread and applies maintenance.
+            if !worker.shared.wake_pending.swap(true, Ordering::AcqRel)
+                && worker.tx.try_send(WorkerCommand::Wake).is_err()
+            {
+                worker.shared.wake_pending.store(false, Ordering::Release);
+            }
+        }
+    }
+
     pub fn evict_extension(&self, ext_id: &str) {
-        let _ = self
-            .tx
-            .send(WorkerCommand::EvictExtension(ext_id.to_owned()));
+        self.notify_workers(|state| {
+            if state.evict.len() < 32 && !state.clear_all {
+                state.evict.insert(ext_id.to_owned());
+            } else {
+                state.evict.clear();
+                state.clear_all = true;
+            }
+        });
     }
 
     pub fn trim_idle(&self, all: bool) {
-        let _ = self.tx.send(WorkerCommand::TrimIdle { all });
+        self.notify_workers(|state| state.clear_all |= all);
     }
 
     pub fn set_memory_limit(&self, bytes: usize) {
-        let _ = self.tx.send(WorkerCommand::SetMemoryLimit(bytes));
+        self.memory_limit
+            .store(bytes.max(2 * 1024 * 1024), Ordering::Release);
+        self.notify_workers(|_| {});
+    }
+
+    pub fn usage(&self) -> (u32, u32) {
+        let workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+        workers
+            .iter()
+            .flatten()
+            .fold((0, 0), |(active, warm), worker| {
+                (
+                    active + u32::from(worker.shared.active.load(Ordering::Acquire)),
+                    warm + worker.shared.warm.load(Ordering::Acquire) as u32,
+                )
+            })
     }
 }
 
 fn run_worker_loop(
     rx: mpsc::Receiver<WorkerCommand>,
+    shared: Arc<WorkerShared>,
+    memory_limit: Arc<AtomicUsize>,
     network: Arc<ExtensionNetworkBridge>,
     storage: Arc<ExtensionStorage>,
     tokio_handle: tokio::runtime::Handle,
 ) {
     let mut slots: HashMap<String, LoadedSlot> = HashMap::new();
-    let mut memory_limit = DEFAULT_MEMORY_LIMIT_BYTES;
+    let mut applied_limit = 0;
     const MAX_WARM_CONTEXTS: usize = 4;
 
     loop {
-        match rx.recv_timeout(Duration::from_secs(30)) {
-            Ok(WorkerCommand::EvictExtension(id)) => {
-                slots.remove(&id);
+        let command = rx.recv_timeout(Duration::from_secs(15));
+        if matches!(command, Ok(WorkerCommand::Wake)) {
+            shared.wake_pending.store(false, Ordering::Release);
+        }
+        let maintenance =
+            std::mem::take(&mut *shared.maintenance.lock().unwrap_or_else(|e| e.into_inner()));
+        if maintenance.clear_all {
+            slots.clear();
+        } else {
+            slots.retain(|id, slot| {
+                !maintenance.evict.contains(id) && slot.last_used.elapsed() < IDLE_EVICT_DURATION
+            });
+        }
+        let limit = memory_limit.load(Ordering::Acquire);
+        if limit != applied_limit {
+            for slot in slots.values() {
+                slot.runtime.set_memory_limit(limit);
             }
-            Ok(WorkerCommand::TrimIdle { all }) => {
-                if all {
-                    slots.clear();
-                } else {
-                    slots.retain(|_, slot| slot.last_used.elapsed() < IDLE_EVICT_DURATION);
-                }
-            }
-            Ok(WorkerCommand::SetMemoryLimit(bytes)) => {
-                memory_limit = bytes.max(2 * 1024 * 1024);
-                for slot in slots.values() {
-                    slot.runtime.set_memory_limit(memory_limit);
-                }
-            }
+            applied_limit = limit;
+        }
+        shared.warm.store(slots.len(), Ordering::Release);
+        match command {
             Ok(WorkerCommand::Call(call)) => {
+                if call.cancel.load(Ordering::Acquire) || call.reply.is_closed() {
+                    let _ = call.reply.send(Err(ExtensionError::Cancelled {
+                        detail: "Extension task cancelled before execution".to_owned(),
+                    }));
+                    continue;
+                }
+                shared.active.store(true, Ordering::Release);
+                let active = ActiveCall(&shared.active);
                 let settings_hash = sha256_hex(call.settings_json.as_bytes());
                 let ext_id = call.manifest.id.clone();
                 let needs_init = slots.get(&ext_id).is_none_or(|s| {
@@ -408,7 +586,7 @@ fn run_worker_loop(
                     match create_and_init_slot(
                         &call,
                         &settings_hash,
-                        memory_limit,
+                        limit,
                         &network,
                         &storage,
                         &tokio_handle,
@@ -417,6 +595,8 @@ fn run_worker_loop(
                             slots.insert(ext_id.clone(), slot);
                         }
                         Err(err) => {
+                            shared.warm.store(slots.len(), Ordering::Release);
+                            drop(active);
                             let _ = call.reply.send(Err(err));
                             continue;
                         }
@@ -448,15 +628,18 @@ fn run_worker_loop(
                     Err(ExtensionError::MemoryLimit { .. })
                         | Err(ExtensionError::Timeout { .. })
                         | Err(ExtensionError::InitFailed { .. })
+                        | Err(ExtensionError::Cancelled { .. })
                 );
                 if remove_slot {
                     slots.remove(&ext_id);
+                } else if let Some(slot) = slots.get_mut(&ext_id) {
+                    slot.last_used = Instant::now();
                 }
+                shared.warm.store(slots.len(), Ordering::Release);
+                drop(active);
                 let _ = call.reply.send(result.map(|s| (s, !needs_init)));
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                slots.retain(|_, slot| slot.last_used.elapsed() < IDLE_EVICT_DURATION);
-            }
+            Ok(WorkerCommand::Wake) | Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
@@ -501,7 +684,7 @@ fn create_and_init_slot(
     };
 
     let (ev_tx, ev_rx) = mpsc::channel::<RuntimeEvent>();
-    let pending_events = PendingHostEvents { tx: ev_tx };
+    let pending_events = PendingHostEvents::new(ev_tx);
     let pending_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
     let init_res = slot.context.with(|ctx| -> Result<(), ExtensionError> {
@@ -604,7 +787,7 @@ fn execute_call_on_slot(
 ) -> Result<String, ExtensionError> {
     slot.interrupt_state.arm(deadline, Arc::clone(&cancel));
     let (ev_tx, ev_rx) = mpsc::channel::<RuntimeEvent>();
-    let pending_events = PendingHostEvents { tx: ev_tx };
+    let pending_events = PendingHostEvents::new(ev_tx);
     let pending_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
     let call_res = slot.context.with(|ctx| -> Result<String, ExtensionError> {
@@ -984,6 +1167,7 @@ fn install_fetch_and_timer_rebind<'js>(
     ctx.eval::<(), _>(
         "(function(){\
           const r = globalThis.__rebind; delete globalThis.__rebind;\
+          globalThis.__clearHostEvents();\
           globalThis.__activeFetchFn = r.startFetch;\
           globalThis.__activeTimerFn = r.scheduleTimer;\
         })();",
@@ -1012,6 +1196,7 @@ fn attach_fetch_and_timer_fns<'js>(
     let provider_id = manifest.id.clone();
     let perms = manifest.network_permissions.clone();
     let cancel_f = Arc::clone(cancel);
+    let fetch_tasks = Arc::clone(&pending_events.tasks);
 
     target
         .set(
@@ -1019,12 +1204,14 @@ fn attach_fetch_and_timer_fns<'js>(
             Function::new(ctx.clone(), move |id: u32, req_json: String| {
                 let net = Arc::clone(&net);
                 let tx = tx.clone();
-                let pcount = Arc::clone(&pcount);
+                if pcount.load(Ordering::Acquire) >= MAX_HOST_EVENTS {
+                    return false;
+                }
                 let provider_id = provider_id.clone();
                 let perms = perms.clone();
                 let cancel_f = Arc::clone(&cancel_f);
                 pcount.fetch_add(1, Ordering::AcqRel);
-                handle.spawn(async move {
+                let task = handle.spawn(async move {
                     let result = if cancel_f.load(Ordering::Acquire) {
                         Err(ExtensionError::Cancelled {
                             detail: "Fetch cancelled".to_owned(),
@@ -1041,6 +1228,8 @@ fn attach_fetch_and_timer_fns<'js>(
                         kind: RuntimeEventKind::FetchDone { id, result },
                     });
                 });
+                track_host_task(&fetch_tasks, task);
+                true
             }),
         )
         .map_err(|e| ExtensionError::InitFailed {
@@ -1051,16 +1240,19 @@ fn attach_fetch_and_timer_fns<'js>(
     let tx_t = pending_events.tx.clone();
     let pcount_t = Arc::clone(pending_count);
     let cancel_t = Arc::clone(cancel);
+    let timer_tasks = Arc::clone(&pending_events.tasks);
     target
         .set(
             "scheduleTimer",
             Function::new(ctx.clone(), move |id: u32, ms: f64| {
                 let tx = tx_t.clone();
-                let pcount = Arc::clone(&pcount_t);
+                if pcount_t.load(Ordering::Acquire) >= MAX_HOST_EVENTS {
+                    return false;
+                }
                 let cancel_t = Arc::clone(&cancel_t);
                 let delay = Duration::from_millis(ms.clamp(0.0, 10_000.0) as u64);
-                pcount.fetch_add(1, Ordering::AcqRel);
-                handle_t.spawn(async move {
+                pcount_t.fetch_add(1, Ordering::AcqRel);
+                let task = handle_t.spawn(async move {
                     tokio::time::sleep(delay).await;
                     if !cancel_t.load(Ordering::Acquire) {
                         let _ = tx.send(RuntimeEvent {
@@ -1068,6 +1260,8 @@ fn attach_fetch_and_timer_fns<'js>(
                         });
                     }
                 });
+                track_host_task(&timer_tasks, task);
+                true
             }),
         )
         .map_err(|e| ExtensionError::InitFailed {
