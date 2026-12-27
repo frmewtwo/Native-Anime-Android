@@ -1,9 +1,14 @@
 package dev.nativeanime.alpha
 
 import android.app.Activity
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
+import android.media.AudioAttributes as AndroidAudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
@@ -20,11 +25,13 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableLongState
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -32,6 +39,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -49,6 +57,8 @@ import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.text.CueGroup
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
@@ -60,7 +70,6 @@ import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy.LoadErrorInfo
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
-import androidx.compose.runtime.rememberCoroutineScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -68,6 +77,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 
 internal data class PlayableEpisode(
     val key: String,
@@ -75,6 +85,14 @@ internal data class PlayableEpisode(
     val uri: Uri,
     val subtitle: Uri? = null,
     val animeId: Long? = null,
+    val number: Int = 1,
+    val jpTitle: String? = null,
+    val thumbnailUrl: String? = null,
+    val durationMs: Long? = null,
+    val releaseLabel: String? = null,
+    val hasSub: Boolean = true,
+    val hasDub: Boolean = false,
+    val headers: Map<String, String> = emptyMap(),
 )
 
 internal val TEST_EPISODES = (1..2).map { index ->
@@ -83,6 +101,7 @@ internal val TEST_EPISODES = (1..2).map { index ->
         title = "Synthetic episode $index",
         uri = Uri.parse("asset:///playback/episode-$index.mp4"),
         subtitle = Uri.parse("asset:///playback/episode-$index.vtt"),
+        number = index,
     )
 }
 
@@ -98,13 +117,23 @@ private class Media3TrackHandle(
     val language: String?,
 )
 
+private class Media3QualityHandle(
+    val trackGroup: TrackGroup,
+    val trackIndex: Int,
+    val label: String,
+)
+
 @OptIn(UnstableApi::class)
 private class Media3PlayerTransport(
     initialSpeed: Float,
     initialTextDisabled: Boolean,
 ) : PlayerTransport {
     override var snapshot by mutableStateOf(
-        PlayerPlaybackSnapshot(speed = initialSpeed, textDisabled = initialTextDisabled),
+        PlayerPlaybackSnapshot(
+            speed = initialSpeed,
+            textDisabled = initialTextDisabled,
+            engine = PlayerEngineKind.Media3,
+        ),
     )
         private set
 
@@ -114,13 +143,16 @@ private class Media3PlayerTransport(
     var onSpeedChanged: (Float) -> Unit = {}
     var onTrackPreferencesChanged: (preferAudio: String?, preferText: String?, textDisabled: Boolean) -> Unit =
         { _, _, _ -> }
+    var onQualityPreferenceChanged: (String) -> Unit = {}
 
     private var engine: ExoPlayer? = null
     private var rawTracks: Tracks = Tracks.EMPTY
     private var trackHandles: Map<String, Media3TrackHandle> = emptyMap()
+    private var qualityHandles: Map<String, Media3QualityHandle> = emptyMap()
     private var preferAudio: String? = null
     private var preferText: String? = null
     private var textDisabled: Boolean = initialTextDisabled
+    private var selectedQualityId: String? = null
 
     fun attach(
         player: ExoPlayer?,
@@ -136,8 +168,13 @@ private class Media3PlayerTransport(
         if (player == null) {
             rawTracks = Tracks.EMPTY
             trackHandles = emptyMap()
+            qualityHandles = emptyMap()
         }
-        snapshot = snapshot.copy(speed = speed, textDisabled = textDisabled)
+        snapshot = snapshot.copy(
+            speed = speed,
+            textDisabled = textDisabled,
+            engine = PlayerEngineKind.Media3,
+        )
     }
 
     fun resetForEpisode(
@@ -150,15 +187,27 @@ private class Media3PlayerTransport(
         this.preferAudio = preferAudio
         this.preferText = preferText
         this.textDisabled = textDisabled
+        this.selectedQualityId = null
         positionMs.longValue = initialPositionMs
         bufferedPositionMs.longValue = initialPositionMs
         rawTracks = Tracks.EMPTY
         trackHandles = emptyMap()
-        snapshot = PlayerPlaybackSnapshot(speed = speed, textDisabled = textDisabled)
+        qualityHandles = emptyMap()
+        snapshot = PlayerPlaybackSnapshot(
+            speed = speed,
+            textDisabled = textDisabled,
+            engine = PlayerEngineKind.Media3,
+            loadingStage = "Opening stream",
+        )
     }
 
-    fun updateState(state: PlayerPlaybackState) {
-        snapshot = snapshot.copy(state = state)
+    fun updateState(state: PlayerPlaybackState, loadingStage: String? = snapshot.loadingStage) {
+        val stage = when (state) {
+            PlayerPlaybackState.Ready, PlayerPlaybackState.Ended -> null
+            PlayerPlaybackState.Buffering -> loadingStage ?: "Buffering"
+            PlayerPlaybackState.Idle -> null
+        }
+        snapshot = snapshot.copy(state = state, loadingStage = stage)
     }
 
     fun updatePlaying(isPlaying: Boolean) {
@@ -170,7 +219,7 @@ private class Media3PlayerTransport(
     }
 
     fun updateFirstFrame() {
-        snapshot = snapshot.copy(firstFrameRendered = true)
+        snapshot = snapshot.copy(firstFrameRendered = true, loadingStage = null)
     }
 
     fun updateCaptionReceived() {
@@ -183,8 +232,19 @@ private class Media3PlayerTransport(
         snapshot = snapshot.copy(decoderName = decoderName)
     }
 
-    fun updateError(message: String?, fallbackAvailable: Boolean = false) {
-        snapshot = snapshot.copy(errorMessage = message, fallbackAvailable = fallbackAvailable)
+    fun updateError(
+        message: String?,
+        errorKind: PlayerErrorKind = PlayerErrorKind.None,
+        fallbackAvailable: Boolean = false,
+        fallbackEligible: Boolean = fallbackAvailable,
+    ) {
+        snapshot = snapshot.copy(
+            errorMessage = message,
+            errorKind = errorKind,
+            fallbackAvailable = fallbackAvailable,
+            isFallbackEligible = fallbackEligible,
+            loadingStage = null,
+        )
     }
 
     fun updateTracks(tracks: Tracks) {
@@ -195,40 +255,94 @@ private class Media3PlayerTransport(
     private fun rebuildTracks() {
         val handles = LinkedHashMap<String, Media3TrackHandle>()
         val options = ArrayList<PlayerTrackOption>()
+        val qHandles = LinkedHashMap<String, Media3QualityHandle>()
+        val qCandidates = ArrayList<Triple<String, PlayerQualityOption, Media3QualityHandle>>()
+
         rawTracks.groups.forEachIndexed { groupIndex, group ->
-            val kind = when (group.type) {
-                C.TRACK_TYPE_AUDIO -> PlayerTrackKind.Audio
-                C.TRACK_TYPE_TEXT -> PlayerTrackKind.Text
-                else -> return@forEachIndexed
-            }
-            repeat(group.length) { trackIndex ->
-                if (!group.isTrackSupported(trackIndex)) return@repeat
-                val format = group.getTrackFormat(trackIndex)
-                val id = "${kind.name}:$groupIndex:$trackIndex"
-                val label = format.label?.takeIf { it.isNotBlank() }
-                    ?: format.language?.takeIf { it.isNotBlank() }
-                    ?: "Track ${trackIndex + 1}"
-                val selected = when (kind) {
-                    PlayerTrackKind.Audio -> group.isTrackSelected(trackIndex)
-                    PlayerTrackKind.Text -> !textDisabled && group.isTrackSelected(trackIndex)
+            when (group.type) {
+                C.TRACK_TYPE_AUDIO, C.TRACK_TYPE_TEXT -> {
+                    val kind = if (group.type == C.TRACK_TYPE_AUDIO) {
+                        PlayerTrackKind.Audio
+                    } else {
+                        PlayerTrackKind.Text
+                    }
+                    repeat(group.length) { trackIndex ->
+                        if (!group.isTrackSupported(trackIndex)) return@repeat
+                        val format = group.getTrackFormat(trackIndex)
+                        val id = "${kind.name}:$groupIndex:$trackIndex"
+                        val label = format.label?.takeIf { it.isNotBlank() }
+                            ?: format.language?.takeIf { it.isNotBlank() }
+                            ?: "Track ${trackIndex + 1}"
+                        val selected = when (kind) {
+                            PlayerTrackKind.Audio -> group.isTrackSelected(trackIndex)
+                            PlayerTrackKind.Text -> !textDisabled && group.isTrackSelected(trackIndex)
+                        }
+                        handles[id] = Media3TrackHandle(
+                            trackType = group.type,
+                            trackGroup = group.mediaTrackGroup,
+                            trackIndex = trackIndex,
+                            language = format.language,
+                        )
+                        options += PlayerTrackOption(
+                            id = id,
+                            kind = kind,
+                            label = label,
+                            language = format.language,
+                            selected = selected,
+                        )
+                    }
                 }
-                handles[id] = Media3TrackHandle(
-                    trackType = group.type,
-                    trackGroup = group.mediaTrackGroup,
-                    trackIndex = trackIndex,
-                    language = format.language,
-                )
-                options += PlayerTrackOption(
-                    id = id,
-                    kind = kind,
-                    label = label,
-                    language = format.language,
-                    selected = selected,
-                )
+                C.TRACK_TYPE_VIDEO -> {
+                    repeat(group.length) { trackIndex ->
+                        if (!group.isTrackSupported(trackIndex)) return@repeat
+                        val format = group.getTrackFormat(trackIndex)
+                        val height = format.height.coerceAtLeast(0)
+                        val bitrate = format.bitrate.coerceAtLeast(0)
+                        if (height <= 0 && bitrate <= 0) return@repeat
+                        val id = "video:$groupIndex:$trackIndex"
+                        val label = if (height > 0) {
+                            "${height}p"
+                        } else {
+                            "${(bitrate / 1000).coerceAtLeast(1)} kbps"
+                        }
+                        val opt = PlayerQualityOption(
+                            id = id,
+                            label = label,
+                            heightPx = height,
+                            bitrateBps = bitrate,
+                            selected = selectedQualityId == id,
+                        )
+                        val handle = Media3QualityHandle(
+                            trackGroup = group.mediaTrackGroup,
+                            trackIndex = trackIndex,
+                            label = label,
+                        )
+                        qCandidates += Triple(id, opt, handle)
+                    }
+                }
             }
         }
+
+        val sortedQualities = qCandidates
+            .sortedWith(
+                compareByDescending<Triple<String, PlayerQualityOption, Media3QualityHandle>> { it.second.heightPx }
+                    .thenByDescending { it.second.bitrateBps },
+            )
+            .distinctBy { it.second.label to it.second.bitrateBps }
+
+        val qualityOptions = sortedQualities.map { it.second }
+        sortedQualities.forEach { (id, _, handle) -> qHandles[id] = handle }
+
+        val activeQualityLabel = qualityOptions.firstOrNull { it.selected }?.label
+
         trackHandles = handles
-        snapshot = snapshot.copy(tracks = options, textDisabled = textDisabled)
+        qualityHandles = qHandles
+        snapshot = snapshot.copy(
+            tracks = options,
+            textDisabled = textDisabled,
+            qualityOptions = qualityOptions,
+            activeQualityLabel = activeQualityLabel,
+        )
     }
 
     override fun play() {
@@ -254,11 +368,7 @@ private class Media3PlayerTransport(
     override fun seekTo(positionMs: Long) {
         val active = engine ?: return
         if (!snapshot.seekable) return
-        val target = if (snapshot.durationMs > 0L) {
-            positionMs.coerceIn(0L, snapshot.durationMs)
-        } else {
-            positionMs.coerceAtLeast(0L)
-        }
+        val target = clampSeekPosition(positionMs, snapshot.durationMs)
         active.seekTo(target)
         this.positionMs.longValue = target
     }
@@ -266,8 +376,7 @@ private class Media3PlayerTransport(
     override fun seekBy(deltaMs: Long) {
         val active = engine ?: return
         if (!snapshot.seekable) return
-        val upper = if (snapshot.durationMs > 0L) snapshot.durationMs else Long.MAX_VALUE
-        val target = (active.currentPosition.coerceAtLeast(0L) + deltaMs).coerceIn(0L, upper)
+        val target = clampSeekPosition(active.currentPosition.coerceAtLeast(0L) + deltaMs, snapshot.durationMs)
         active.seekTo(target)
         this.positionMs.longValue = target
     }
@@ -322,11 +431,44 @@ private class Media3PlayerTransport(
         )
     }
 
+    override fun selectQuality(option: PlayerQualityOption) {
+        val handle = qualityHandles[option.id] ?: return
+        selectedQualityId = option.id
+        engine?.let { active ->
+            active.trackSelectionParameters = active.trackSelectionParameters.buildUpon()
+                .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
+                .setOverrideForType(TrackSelectionOverride(handle.trackGroup, handle.trackIndex))
+                .build()
+        }
+        onQualityPreferenceChanged(option.label)
+        snapshot = snapshot.copy(
+            activeQualityLabel = handle.label,
+            qualityOptions = snapshot.qualityOptions.map { it.copy(selected = it.id == option.id) },
+        )
+    }
+
+    override fun selectAutoQuality() {
+        selectedQualityId = null
+        engine?.let { active ->
+            active.trackSelectionParameters = active.trackSelectionParameters.buildUpon()
+                .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
+                .setMaxVideoSize(Int.MAX_VALUE, Int.MAX_VALUE)
+                .build()
+        }
+        onQualityPreferenceChanged("auto")
+        snapshot = snapshot.copy(
+            activeQualityLabel = null,
+            qualityOptions = snapshot.qualityOptions.map { it.copy(selected = false) },
+        )
+    }
+
     override fun retry() {
         snapshot = snapshot.copy(
             state = PlayerPlaybackState.Buffering,
             errorMessage = null,
+            errorKind = PlayerErrorKind.None,
             firstFrameRendered = false,
+            loadingStage = "Retrying stream",
         )
         engine?.prepare()
     }
@@ -335,6 +477,26 @@ private class Media3PlayerTransport(
 internal object PlaybackErrorPolicy {
     fun isPermanentHttpStatus(responseCode: Int): Boolean =
         responseCode == 401 || responseCode == 403 || responseCode == 404 || responseCode == 410
+
+    fun classifyErrorKind(
+        errorCode: Int,
+        httpStatus: Int? = null,
+    ): PlayerErrorKind = when {
+        httpStatus == 401 || httpStatus == 403 -> PlayerErrorKind.Unauthorized
+        httpStatus == 404 || httpStatus == 410 -> PlayerErrorKind.Expired
+        httpStatus == 429 -> PlayerErrorKind.Network
+        errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
+            errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
+            errorCode == PlaybackException.ERROR_CODE_IO_UNSPECIFIED ||
+            errorCode == PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE ||
+            errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS -> PlayerErrorKind.Network
+        errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED -> PlayerErrorKind.DecoderInit
+        errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED ||
+            errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES ||
+            errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED ||
+            errorCode == PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED -> PlayerErrorKind.UnsupportedFormat
+        else -> PlayerErrorKind.Unknown
+    }
 
     fun classifyErrorMessage(
         errorCode: Int,
@@ -371,11 +533,47 @@ internal object PlaybackErrorPolicy {
     }
 }
 
+internal object PlaybackEngineSelector {
+    fun resolveInitialEngine(
+        preference: PlayerEnginePreference,
+        mpvAvailable: Boolean,
+    ): PlayerEngineKind = when (preference) {
+        PlayerEnginePreference.Auto, PlayerEnginePreference.Media3 -> PlayerEngineKind.Media3
+        PlayerEnginePreference.LibMpv -> if (mpvAvailable) PlayerEngineKind.LibMpv else PlayerEngineKind.Media3
+    }
+}
+
 @OptIn(UnstableApi::class)
 private fun PlayerFitMode.toResizeMode(): Int = when (this) {
     PlayerFitMode.Fit -> AspectRatioFrameLayout.RESIZE_MODE_FIT
     PlayerFitMode.Crop -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
     PlayerFitMode.Stretch -> AspectRatioFrameLayout.RESIZE_MODE_FILL
+}
+
+@OptIn(UnstableApi::class)
+private fun SubtitleStyleConfig.toCaptionStyleCompat(): CaptionStyleCompat {
+    val edgeType = when (edge) {
+        SubtitleEdgePreset.DropShadow -> CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW
+        SubtitleEdgePreset.Outline -> CaptionStyleCompat.EDGE_TYPE_OUTLINE
+        SubtitleEdgePreset.BackgroundBox, SubtitleEdgePreset.None -> CaptionStyleCompat.EDGE_TYPE_NONE
+    }
+    val bgColor = if (edge == SubtitleEdgePreset.BackgroundBox) {
+        0x99000000.toInt()
+    } else {
+        android.graphics.Color.TRANSPARENT
+    }
+    val edgeColor = when (edge) {
+        SubtitleEdgePreset.DropShadow, SubtitleEdgePreset.Outline -> android.graphics.Color.BLACK
+        else -> android.graphics.Color.TRANSPARENT
+    }
+    return CaptionStyleCompat(
+        color.argb,
+        bgColor,
+        android.graphics.Color.TRANSPARENT,
+        edgeType,
+        edgeColor,
+        null,
+    )
 }
 
 private fun Int.toPlayerPlaybackState(): PlayerPlaybackState = when (this) {
@@ -385,9 +583,25 @@ private fun Int.toPlayerPlaybackState(): PlayerPlaybackState = when (this) {
     else -> PlayerPlaybackState.Idle
 }
 
-@OptIn(UnstableApi::class)
 @Composable
 internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) {
+    val prefs = LocalStillPlaybackPreferences.current
+    val request = remember(episodes, prefs.enginePreference) {
+        PlaybackSessionRequest(
+            animeId = episodes.firstOrNull()?.animeId ?: 0L,
+            animeTitle = episodes.firstOrNull()?.title ?: "Playback",
+            episodes = episodes,
+            initialIndex = 0,
+            enginePreference = prefs.enginePreference,
+        )
+    }
+    PlaybackScreen(request = request, close = close)
+}
+
+@OptIn(UnstableApi::class)
+@Composable
+internal fun PlaybackScreen(request: PlaybackSessionRequest, close: () -> Unit) {
+    val episodes = request.episodes
     if (episodes.isEmpty()) {
         LaunchedEffect(Unit) { close() }
         return
@@ -396,73 +610,105 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
     val context = LocalContext.current
     val activity = context as? Activity
     val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val playbackPrefs = LocalStillPlaybackPreferences.current
+    val themeConfig = LocalStillThemeConfig.current
     val database = remember(context.applicationContext) {
         StillDatabase.get(context.applicationContext)
     }
     val settings = remember(context.applicationContext) {
         context.applicationContext.getSharedPreferences("playback_settings", Context.MODE_PRIVATE)
     }
-    val autoplay = remember(settings) { settings.getBoolean("auto_next", false) }
-    val sideGestures = remember(settings) { settings.getBoolean("side_gestures", true) }
     val audioManager = remember(context) { context.getSystemService(AudioManager::class.java) }
     val accessibilityManager = remember(context) { context.getSystemService(AccessibilityManager::class.java) }
     val initialBrightness = remember(activity) {
         activity?.window?.attributes?.screenBrightness ?: WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
     }
-    var currentBrightness by remember { mutableStateOf(initialBrightness) }
-    val subtitleScale = remember(settings) {
-        when (settings.getString("subtitle_size", "Medium")) {
-            "Small" -> .045f
-            "Large" -> .073f
-            else -> .0533f
-        }
-    }
-    val episodeItems = remember(episodes) {
-        episodes.map { PlayerEpisodeItem(it.key, it.title, it.key.startsWith("fixture-")) }
+    var currentBrightness by remember {
+        mutableStateOf(
+            if (initialBrightness in 0.05f..1f) initialBrightness else 0.5f,
+        )
     }
 
-    var index by rememberSaveable { mutableIntStateOf(0) }
+    val progressVersion by StillDatabase.progressVersion.collectAsState()
+    var savedProgress by remember(request.animeId) { mutableStateOf<Map<String, EpisodeProgress>>(emptyMap()) }
+    LaunchedEffect(request.animeId, progressVersion) {
+        if (request.animeId > 0L) {
+            savedProgress = withContext(Dispatchers.IO) { database.progressForAnime(request.animeId) }
+        }
+    }
+
+    var index by rememberSaveable(request.animeId, request.initialIndex) {
+        mutableIntStateOf(request.initialIndex.coerceIn(0, episodes.lastIndex))
+    }
     val safeIndex = index.coerceIn(0, episodes.lastIndex)
     val episode = episodes[safeIndex]
-    var player by remember { mutableStateOf<ExoPlayer?>(null) }
+
+    val mpvAvailable = remember { MpvEngineBridge.isAvailable }
+    var activeEngineKindName by rememberSaveable(request.animeId, request.enginePreference) {
+        mutableStateOf(
+            PlaybackEngineSelector.resolveInitialEngine(request.enginePreference, mpvAvailable).name,
+        )
+    }
+    val activeEngineKind = runCatching { PlayerEngineKind.valueOf(activeEngineKindName) }
+        .getOrDefault(PlayerEngineKind.Media3)
+
+    var fallbackAttemptedForEpisode by remember(episode.key) { mutableStateOf(false) }
+    var pendingResumePositionMs by remember(episode.key) { mutableStateOf<Long?>(null) }
+
+    var media3Player by remember { mutableStateOf<ExoPlayer?>(null) }
     val surface = remember { PlaybackSurface() }
     var playIntent by rememberSaveable { mutableStateOf(true) }
-    var optionsOpen by rememberSaveable { mutableStateOf(false) }
-    var episodesOpen by rememberSaveable { mutableStateOf(false) }
-    var tracksKindName by rememberSaveable { mutableStateOf<String?>(null) }
-    val tracksKind = tracksKindName?.let { runCatching { PlayerTrackKind.valueOf(it) }.getOrNull() }
     var controlsVisible by rememberSaveable { mutableStateOf(true) }
     var locked by rememberSaveable { mutableStateOf(false) }
     var speed by rememberSaveable { mutableStateOf(1f) }
-    var fitModeName by rememberSaveable {
-        mutableStateOf(settings.getString("fit", null) ?: PlayerFitMode.Fit.name)
+    var fitModeName by rememberSaveable(playbackPrefs.defaultFitMode) {
+        mutableStateOf(settings.getString("fit", null) ?: playbackPrefs.defaultFitMode.name)
     }
-    val fitMode = runCatching { PlayerFitMode.valueOf(fitModeName) }.getOrDefault(PlayerFitMode.Fit)
+    val fitMode = runCatching { PlayerFitMode.valueOf(fitModeName) }.getOrDefault(playbackPrefs.defaultFitMode)
     val resizeMode = fitMode.toResizeMode()
-    var preferAudio by rememberSaveable { mutableStateOf(settings.getString("audio", null)?.takeIf(String::isNotBlank)) }
-    var preferText by rememberSaveable { mutableStateOf(settings.getString("subtitles", null)?.takeIf { it.isNotBlank() && it != "off" }) }
-    var textDisabled by rememberSaveable { mutableStateOf(settings.getString("subtitles", null) == "off") }
+
+    var preferAudio by rememberSaveable {
+        mutableStateOf(
+            (settings.getString("audio", null) ?: playbackPrefs.preferredAudio).takeIf(String::isNotBlank),
+        )
+    }
+    var preferText by rememberSaveable {
+        val raw = settings.getString("subtitles", null) ?: playbackPrefs.preferredSubtitle
+        mutableStateOf(raw.takeIf { it.isNotBlank() && it != "off" })
+    }
+    var textDisabled by rememberSaveable {
+        val raw = settings.getString("subtitles", null) ?: playbackPrefs.preferredSubtitle
+        mutableStateOf(raw == "off")
+    }
+
     var feedbackMessage by remember { mutableStateOf<String?>(null) }
     var feedbackNonce by remember { mutableIntStateOf(0) }
     var interactionNonce by remember { mutableIntStateOf(0) }
     var scrubbing by remember { mutableStateOf(false) }
+
     val initialOrientation = rememberSaveable {
         activity?.requestedOrientation ?: ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
     }
     val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
 
     val playbackScope = rememberCoroutineScope()
-    val transport = remember {
-        Media3PlayerTransport(initialSpeed = sanitizePlaybackSpeed(speed), initialTextDisabled = textDisabled)
+    val media3Transport = remember {
+        Media3PlayerTransport(
+            initialSpeed = sanitizePlaybackSpeed(speed),
+            initialTextDisabled = textDisabled,
+        )
     }
-    SideEffect {
-        transport.onSpeedChanged = { speed = it }
-        transport.onTrackPreferencesChanged = { audio, text, disabled ->
-            preferAudio = audio
-            preferText = text
-            textDisabled = disabled
-        }
+    val mpvTransport = remember {
+        MpvPlayerTransport(
+            initialSpeed = sanitizePlaybackSpeed(speed),
+            initialTextDisabled = textDisabled,
+        )
     }
+    DisposableEffect(mpvTransport) {
+        onDispose { mpvTransport.destroy() }
+    }
+    val activeTransport: PlayerTransport =
+        if (activeEngineKind == PlayerEngineKind.LibMpv) mpvTransport else media3Transport
 
     val showFeedback: (String) -> Unit = { message ->
         feedbackMessage = message
@@ -470,48 +716,188 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
     }
     val bumpInteraction: () -> Unit = { interactionNonce++ }
 
-    BackHandler {
-        when {
-            optionsOpen -> optionsOpen = false
-            tracksKind != null -> tracksKindName = null
-            episodesOpen -> episodesOpen = false
-            locked -> {
-                locked = false
-                showFeedback("Unlocked")
-            }
-            else -> close()
+    SideEffect {
+        media3Transport.onSpeedChanged = { speed = it }
+        media3Transport.onTrackPreferencesChanged = { audio, text, disabled ->
+            preferAudio = audio
+            preferText = text
+            textDisabled = disabled
+        }
+        mpvTransport.onSpeedChanged = { speed = it }
+        mpvTransport.onTrackPreferencesChanged = { audio, text, disabled ->
+            preferAudio = audio
+            preferText = text
+            textDisabled = disabled
+        }
+        mpvTransport.onEpisodeCompleted = { durMs ->
+            database.markCompletedAsync(
+                episode.key,
+                durationMs = durMs,
+                animeId = episode.animeId,
+                title = episode.title,
+            )
         }
     }
 
-    DisposableEffect(lifecycle, episode) {
-        val safeInitialSpeed = sanitizePlaybackSpeed(speed)
-        transport.resetForEpisode(
-            initialPositionMs = 0L,
-            speed = safeInitialSpeed,
-            preferAudio = preferAudio,
-            preferText = preferText,
-            textDisabled = textDisabled,
+    val episodeItems = remember(episodes, savedProgress, safeIndex) {
+        episodes.mapIndexed { idx, ep ->
+            val progress = savedProgress[ep.key]
+            BrowserEpisodeItem(
+                key = ep.key,
+                number = ep.number,
+                title = ep.title,
+                jpTitle = ep.jpTitle,
+                thumbnailUrl = ep.thumbnailUrl,
+                positionMs = progress?.positionMs ?: 0L,
+                durationMs = progress?.durationMs ?: ep.durationMs ?: 0L,
+                completed = progress?.completed == true,
+                isCurrent = idx == safeIndex,
+                releaseLabel = ep.releaseLabel,
+                hasSub = ep.hasSub,
+                hasDub = ep.hasDub,
+                isFixture = ep.key.startsWith("fixture-"),
+            )
+        }
+    }
+
+    val switchEngine: (PlayerEngineKind, Boolean) -> Unit = { target, isAutoFallback ->
+        if (target == PlayerEngineKind.LibMpv && !mpvAvailable) {
+            showFeedback("Native libmpv is not available on this build")
+        } else if (target != activeEngineKind) {
+            val currentPos = activeTransport.positionMs.longValue.coerceAtLeast(0L)
+            pendingResumePositionMs = currentPos
+            playIntent = activeTransport.snapshot.isPlaying || playIntent
+            if (isAutoFallback) {
+                fallbackAttemptedForEpisode = true
+                showFeedback("Switched to libmpv compatibility engine")
+            } else {
+                showFeedback("Switched to ${target.label}")
+            }
+            activeEngineKindName = target.name
+        }
+    }
+
+    BackHandler {
+        if (locked) {
+            locked = false
+            showFeedback("Unlocked")
+        } else {
+            close()
+        }
+    }
+
+    // Apply live subtitle styling and fit mode updates to active engine.
+    LaunchedEffect(playbackPrefs.subtitleStyle, fitMode, activeEngineKind) {
+        if (activeEngineKind == PlayerEngineKind.LibMpv) {
+            mpvTransport.applySubtitleStyle(playbackPrefs.subtitleStyle)
+            mpvTransport.setFitMode(fitMode)
+        }
+    }
+
+    // Audio focus & headphone disconnect handling for libmpv (Media3 handles its own via setAudioAttributes + setHandleAudioBecomingNoisy).
+    DisposableEffect(context, activeEngineKind, audioManager) {
+        if (activeEngineKind != PlayerEngineKind.LibMpv || audioManager == null) {
+            return@DisposableEffect onDispose {}
+        }
+        val focusListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+            when (focusChange) {
+                AudioManager.AUDIOFOCUS_LOSS, AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> mpvTransport.pause()
+                AudioManager.AUDIOFOCUS_GAIN -> if (playIntent) mpvTransport.play()
+            }
+        }
+        val focusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+            .setAudioAttributes(
+                AndroidAudioAttributes.Builder()
+                    .setUsage(AndroidAudioAttributes.USAGE_MEDIA)
+                    .setContentType(AndroidAudioAttributes.CONTENT_TYPE_MOVIE)
+                    .build(),
+            )
+            .setOnAudioFocusChangeListener(focusListener)
+            .build()
+        audioManager.requestAudioFocus(focusRequest)
+
+        val noisyReceiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
+                    mpvTransport.pause()
+                }
+            }
+        }
+        ContextCompat.registerReceiver(
+            context,
+            noisyReceiver,
+            IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
+            ContextCompat.RECEIVER_NOT_EXPORTED,
         )
+
+        onDispose {
+            runCatching { context.unregisterReceiver(noisyReceiver) }
+            audioManager.abandonAudioFocusRequest(focusRequest)
+        }
+    }
+
+    // Single active engine lifecycle tied to (lifecycle, episode, activeEngineKind).
+    DisposableEffect(lifecycle, episode, activeEngineKind) {
+        val safeInitialSpeed = sanitizePlaybackSpeed(speed)
+        if (activeEngineKind == PlayerEngineKind.Media3) {
+            media3Transport.resetForEpisode(
+                initialPositionMs = pendingResumePositionMs ?: 0L,
+                speed = safeInitialSpeed,
+                preferAudio = preferAudio,
+                preferText = preferText,
+                textDisabled = textDisabled,
+            )
+        }
 
         var disposed = false
         var started = false
         var openJob: Job? = null
 
         fun open() {
-            if (disposed || started || player != null || openJob != null) return
+            if (disposed || started || openJob != null) return
             started = true
-            transport.updateState(PlayerPlaybackState.Buffering)
             openJob = playbackScope.launch {
-                val resumePositionMs = try {
+                val resumePositionMs = pendingResumePositionMs ?: try {
                     withContext(Dispatchers.IO) { database.getPositionMs(episode.key) }
                 } catch (error: CancellationException) {
                     throw error
                 } catch (_: Exception) {
                     0L
                 }
-                if (disposed || !started || player != null) return@launch
-                transport.positionMs.longValue = resumePositionMs
-                transport.bufferedPositionMs.longValue = resumePositionMs
+                pendingResumePositionMs = null
+                if (disposed || !started) return@launch
+
+                if (activeEngineKind == PlayerEngineKind.LibMpv) {
+                    val (resolvedUri, resolvedSubUri) = withContext(Dispatchers.IO) {
+                        resolveMpvReadableUri(context, episode.uri) to
+                            episode.subtitle?.let { resolveMpvReadableUri(context, it) }
+                    }
+                    if (disposed || !started) return@launch
+                    mpvTransport.loadMedia(
+                        uri = resolvedUri,
+                        headers = episode.headers,
+                        subtitleUri = resolvedSubUri,
+                        startPositionMs = resumePositionMs,
+                        playWhenReady = playIntent,
+                        speed = sanitizePlaybackSpeed(speed),
+                        preferAudio = preferAudio,
+                        preferText = preferText,
+                        textDisabled = textDisabled,
+                        subtitleStyle = playbackPrefs.subtitleStyle,
+                        fitMode = fitMode,
+                    )
+                    openJob = null
+                    return@launch
+                }
+
+                // Media3 path
+                if (media3Player != null) {
+                    openJob = null
+                    return@launch
+                }
+                media3Transport.updateState(PlayerPlaybackState.Buffering, "Preparing video")
+                media3Transport.positionMs.longValue = resumePositionMs
+                media3Transport.bufferedPositionMs.longValue = resumePositionMs
 
                 val renderers = DefaultRenderersFactory(context.applicationContext)
                     .setEnableDecoderFallback(true)
@@ -521,7 +907,14 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
                         decoders.filter { it.softwareOnly }.ifEmpty { decoders }
                     }
                 }
-                val sourceFactory = DefaultMediaSourceFactory(context.applicationContext)
+                val dataSourceFactory = if (episode.headers.isNotEmpty()) {
+                    val httpFactory = DefaultHttpDataSource.Factory()
+                        .setDefaultRequestProperties(episode.headers)
+                    DefaultDataSource.Factory(context.applicationContext, httpFactory)
+                } else {
+                    DefaultDataSource.Factory(context.applicationContext)
+                }
+                val sourceFactory = DefaultMediaSourceFactory(dataSourceFactory)
                     .setLoadErrorHandlingPolicy(object : DefaultLoadErrorHandlingPolicy(1) {
                         override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorInfo): Long {
                             val exception = loadErrorInfo.exception
@@ -541,10 +934,10 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
                     engine.release()
                     return@launch
                 }
-                player = engine
+                media3Player = engine
                 val activeSpeed = sanitizePlaybackSpeed(speed)
-                transport.attach(engine, activeSpeed, preferAudio, preferText, textDisabled)
-                transport.updateState(PlayerPlaybackState.Buffering)
+                media3Transport.attach(engine, activeSpeed, preferAudio, preferText, textDisabled)
+                media3Transport.updateState(PlayerPlaybackState.Buffering, "Connecting")
                 val audioAttributes = AudioAttributes.Builder()
                     .setUsage(C.USAGE_MEDIA)
                     .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
@@ -552,11 +945,17 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
                 engine.setAudioAttributes(audioAttributes, true)
                 engine.setHandleAudioBecomingNoisy(true)
                 engine.setPlaybackSpeed(activeSpeed)
-                engine.trackSelectionParameters = engine.trackSelectionParameters.buildUpon()
+
+                val trackParamsBuilder = engine.trackSelectionParameters.buildUpon()
                     .setPreferredAudioLanguage(preferAudio)
                     .setPreferredTextLanguage(preferText)
                     .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, textDisabled)
-                    .build()
+                val targetHeight = playbackPrefs.qualityPreference.removeSuffix("p").toIntOrNull()
+                if (targetHeight != null && targetHeight > 0) {
+                    trackParamsBuilder.setMaxVideoSize(Int.MAX_VALUE, targetHeight)
+                }
+                engine.trackSelectionParameters = trackParamsBuilder.build()
+
                 engine.addAnalyticsListener(object : AnalyticsListener {
                     override fun onVideoDecoderInitialized(
                         eventTime: AnalyticsListener.EventTime,
@@ -564,19 +963,19 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
                         initializedTimestampMs: Long,
                         initializationDurationMs: Long,
                     ) {
-                        if (player === engine) transport.updateDecoder(decoderName)
+                        if (media3Player === engine) media3Transport.updateDecoder(decoderName)
                     }
                 })
                 engine.addListener(object : Player.Listener {
                     override fun onEvents(active: Player, events: Player.Events) {
-                        if (player !== active) return
+                        if (media3Player !== active) return
                         if (events.containsAny(
                                 Player.EVENT_TIMELINE_CHANGED,
                                 Player.EVENT_AVAILABLE_COMMANDS_CHANGED,
                                 Player.EVENT_PLAYBACK_STATE_CHANGED,
                             )
                         ) {
-                            transport.updateTimeline(
+                            media3Transport.updateTimeline(
                                 durationMs = active.duration.coerceAtLeast(0L),
                                 seekable = active.isCurrentMediaItemSeekable,
                             )
@@ -587,20 +986,20 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
                                 Player.EVENT_PLAYBACK_STATE_CHANGED,
                             )
                         ) {
-                            transport.positionMs.longValue = active.currentPosition.coerceAtLeast(0L)
-                            transport.bufferedPositionMs.longValue = active.bufferedPosition.coerceAtLeast(0L)
+                            media3Transport.positionMs.longValue = active.currentPosition.coerceAtLeast(0L)
+                            media3Transport.bufferedPositionMs.longValue = active.bufferedPosition.coerceAtLeast(0L)
                         }
                     }
 
                     override fun onCues(cueGroup: CueGroup) {
-                        if (player === engine && cueGroup.cues.isNotEmpty()) {
-                            transport.updateCaptionReceived()
+                        if (media3Player === engine && cueGroup.cues.isNotEmpty()) {
+                            media3Transport.updateCaptionReceived()
                         }
                     }
 
                     override fun onPlaybackStateChanged(playbackState: Int) {
-                        if (player !== engine) return
-                        transport.updateState(playbackState.toPlayerPlaybackState())
+                        if (media3Player !== engine) return
+                        media3Transport.updateState(playbackState.toPlayerPlaybackState())
                         if (playbackState == Player.STATE_ENDED) {
                             database.markCompletedAsync(
                                 episode.key,
@@ -612,34 +1011,40 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
                     }
 
                     override fun onIsPlayingChanged(isPlaying: Boolean) {
-                        if (player === engine) transport.updatePlaying(isPlaying)
+                        if (media3Player === engine) media3Transport.updatePlaying(isPlaying)
                     }
 
                     override fun onRenderedFirstFrame() {
-                        if (player === engine) transport.updateFirstFrame()
+                        if (media3Player === engine) media3Transport.updateFirstFrame()
                     }
 
                     override fun onTracksChanged(currentTracks: Tracks) {
-                        if (player === engine) transport.updateTracks(currentTracks)
+                        if (media3Player === engine) media3Transport.updateTracks(currentTracks)
                     }
 
                     override fun onPlayerError(failure: PlaybackException) {
-                        if (player !== engine) return
+                        if (media3Player !== engine) return
                         val httpStatus = (failure.cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode
                         Log.w("StillPlayback", "${failure.errorCodeName} status=${httpStatus ?: -1}")
-                        val fallback = MpvFallbackPolicy.shouldOfferFallback(
+                        val fallbackEligible = MpvFallbackPolicy.shouldOfferFallback(
                             currentEngine = PlayerEngineKind.Media3,
-                            alreadyAttempted = false,
+                            alreadyAttempted = fallbackAttemptedForEpisode,
                             errorCode = failure.errorCode,
                             uri = episode.uri,
                         )
-                        transport.updateError(
+                        if (fallbackEligible && request.enginePreference == PlayerEnginePreference.Auto) {
+                            switchEngine(PlayerEngineKind.LibMpv, true)
+                            return
+                        }
+                        media3Transport.updateError(
                             message = PlaybackErrorPolicy.classifyErrorMessage(
                                 errorCode = failure.errorCode,
                                 httpStatus = httpStatus,
-                                fallbackAvailable = fallback,
+                                fallbackAvailable = fallbackEligible,
                             ),
-                            fallbackAvailable = fallback,
+                            errorKind = PlaybackErrorPolicy.classifyErrorKind(failure.errorCode, httpStatus),
+                            fallbackAvailable = fallbackEligible,
+                            fallbackEligible = fallbackEligible,
                         )
                     }
                 })
@@ -667,20 +1072,46 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
             started = false
             openJob?.cancel()
             openJob = null
-            val engine = player ?: return
-            transport.positionMs.longValue = engine.currentPosition.coerceAtLeast(0L)
+
+            if (activeEngineKind == PlayerEngineKind.LibMpv) {
+                val pos = mpvTransport.positionMs.longValue.coerceAtLeast(0L)
+                val dur = mpvTransport.snapshot.durationMs.coerceAtLeast(0L)
+                if (mpvTransport.snapshot.state != PlayerPlaybackState.Ended && pos > 0L) {
+                    pendingResumePositionMs = pos
+                    database.saveProgressAsync(
+                        episode.key,
+                        positionMs = pos,
+                        durationMs = dur,
+                        animeId = episode.animeId,
+                        title = episode.title,
+                    )
+                }
+                playIntent = mpvTransport.snapshot.isPlaying || playIntent
+                if (isDisposing) {
+                    mpvTransport.stopForSwitch()
+                } else {
+                    mpvTransport.detachSurface()
+                    mpvTransport.pause()
+                }
+                return
+            }
+
+            val engine = media3Player ?: return
+            val pos = engine.currentPosition.coerceAtLeast(0L)
+            media3Transport.positionMs.longValue = pos
             if (engine.playbackState != Player.STATE_ENDED && engine.isCurrentMediaItemSeekable) {
+                pendingResumePositionMs = pos
                 database.saveProgressAsync(
                     episode.key,
-                    positionMs = transport.positionMs.longValue,
+                    positionMs = pos,
                     durationMs = engine.duration.coerceAtLeast(0L),
                     animeId = episode.animeId,
                     title = episode.title,
                 )
             }
             playIntent = engine.playWhenReady
-            player = null
-            transport.attach(null, sanitizePlaybackSpeed(speed), preferAudio, preferText, textDisabled)
+            media3Player = null
+            media3Transport.attach(null, sanitizePlaybackSpeed(speed), preferAudio, preferText, textDisabled)
             surface.view?.let { if (it.player === engine) it.player = null }
             engine.release()
         }
@@ -688,11 +1119,14 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_START -> open()
-                Lifecycle.Event.ON_STOP -> release()
+                Lifecycle.Event.ON_STOP -> release(isDisposing = false)
                 else -> Unit
             }
         }
         lifecycle.addObserver(observer)
+        if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+            open()
+        }
         onDispose {
             lifecycle.removeObserver(observer)
             release(isDisposing = true)
@@ -728,17 +1162,17 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
         }
     }
 
-    val isPlaying = transport.snapshot.isPlaying
+    val isPlaying = activeTransport.snapshot.isPlaying
     DisposableEffect(context, isPlaying) {
         val window = activity?.window
         if (isPlaying) window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         onDispose { window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
     }
 
-    val playbackState = transport.snapshot.state
-    val hasError = transport.snapshot.errorMessage != null
-    val firstFrameRendered = transport.snapshot.firstFrameRendered
-    val anySheetOpen = optionsOpen || episodesOpen || tracksKind != null
+    val playbackState = activeTransport.snapshot.state
+    val hasError = activeTransport.snapshot.errorMessage != null
+    val firstFrameRendered = activeTransport.snapshot.firstFrameRendered
+    val autoHideMs = playbackPrefs.autoHideSeconds.coerceIn(1, 15) * 1000L
     LaunchedEffect(
         controlsVisible,
         isPlaying,
@@ -746,39 +1180,45 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
         hasError,
         firstFrameRendered,
         locked,
-        anySheetOpen,
         scrubbing,
         interactionNonce,
+        autoHideMs,
     ) {
         val touchExploration = accessibilityManager?.isTouchExplorationEnabled == true
-        if (!controlsVisible || locked || anySheetOpen || scrubbing || hasError ||
+        if (!controlsVisible || locked || scrubbing || hasError ||
             !isPlaying || playbackState != PlayerPlaybackState.Ready || !firstFrameRendered || touchExploration
         ) {
             return@LaunchedEffect
         }
-        delay(3_000L)
+        delay(autoHideMs)
         controlsVisible = false
     }
-    LaunchedEffect(playbackState, safeIndex, autoplay) {
-        if (autoplay && playbackState == PlayerPlaybackState.Ended && safeIndex < episodes.lastIndex) {
+
+    val autoNext = remember(settings, playbackPrefs.autoNext) {
+        if (settings.contains("auto_next")) settings.getBoolean("auto_next", playbackPrefs.autoNext)
+        else playbackPrefs.autoNext
+    }
+    LaunchedEffect(playbackState, safeIndex, autoNext) {
+        if (autoNext && playbackState == PlayerPlaybackState.Ended && safeIndex < episodes.lastIndex) {
             index = safeIndex + 1
         }
     }
 
-    // 4 Hz position & buffer poll isolated to transport MutableLongStates (only PlayerTimeline reads them).
-    LaunchedEffect(player, isPlaying) {
-        val engine = player ?: return@LaunchedEffect
+    // 4 Hz position & buffer poll for Media3 (libmpv pushes property updates via its dedicated event thread).
+    LaunchedEffect(media3Player, activeEngineKind, isPlaying) {
+        if (activeEngineKind != PlayerEngineKind.Media3) return@LaunchedEffect
+        val engine = media3Player ?: return@LaunchedEffect
         if (!isPlaying) return@LaunchedEffect
         var ticks = 0
         while (isActive) {
             delay(250)
-            transport.positionMs.longValue = engine.currentPosition.coerceAtLeast(0L)
-            transport.bufferedPositionMs.longValue = engine.bufferedPosition.coerceAtLeast(0L)
-            if (++ticks % 60 == 0 && transport.snapshot.seekable) {
+            media3Transport.positionMs.longValue = engine.currentPosition.coerceAtLeast(0L)
+            media3Transport.bufferedPositionMs.longValue = engine.bufferedPosition.coerceAtLeast(0L)
+            if (++ticks % 60 == 0 && media3Transport.snapshot.seekable) {
                 database.saveProgressAsync(
                     episode.key,
-                    positionMs = transport.positionMs.longValue,
-                    durationMs = transport.snapshot.durationMs,
+                    positionMs = media3Transport.positionMs.longValue,
+                    durationMs = media3Transport.snapshot.durationMs,
                     animeId = episode.animeId,
                     title = episode.title,
                 )
@@ -786,53 +1226,82 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
         }
     }
 
+    // Periodic progress persistence for libmpv while playing.
+    LaunchedEffect(activeEngineKind, isPlaying) {
+        if (activeEngineKind != PlayerEngineKind.LibMpv || !isPlaying) return@LaunchedEffect
+        while (isActive) {
+            delay(15_000L)
+            if (mpvTransport.snapshot.seekable) {
+                database.saveProgressAsync(
+                    episode.key,
+                    positionMs = mpvTransport.positionMs.longValue,
+                    durationMs = mpvTransport.snapshot.durationMs,
+                    animeId = episode.animeId,
+                    title = episode.title,
+                )
+            }
+        }
+    }
+
+    val captionStyle = remember(playbackPrefs.subtitleStyle) {
+        playbackPrefs.subtitleStyle.toCaptionStyleCompat()
+    }
+    val fractionalTextSize = playbackPrefs.subtitleStyle.size.fractionalSize
+
     Box(Modifier.fillMaxSize().background(Color.Black)) {
-        AndroidView(
-            factory = { viewContext ->
-                PlayerView(viewContext).apply {
-                    setBackgroundColor(android.graphics.Color.BLACK)
-                    useController = false
-                    this.player = player
-                    this.resizeMode = resizeMode
-                    subtitleView?.apply {
-                        setFractionalTextSize(subtitleScale)
-                        setStyle(
-                            CaptionStyleCompat(
-                                android.graphics.Color.WHITE,
-                                android.graphics.Color.TRANSPARENT,
-                                android.graphics.Color.TRANSPARENT,
-                                CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW,
-                                android.graphics.Color.BLACK,
-                                null,
-                            ),
-                        )
-                        setBottomPaddingFraction(if (controlsVisible && !locked) 0.16f else 0.06f)
+        if (activeEngineKind == PlayerEngineKind.LibMpv) {
+            MpvVideoSurface(
+                transport = mpvTransport,
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else {
+            AndroidView(
+                factory = { viewContext ->
+                    PlayerView(viewContext).apply {
+                        setBackgroundColor(android.graphics.Color.BLACK)
+                        useController = false
+                        this.player = media3Player
+                        this.resizeMode = resizeMode
+                        subtitleView?.apply {
+                            setFractionalTextSize(fractionalTextSize)
+                            setStyle(captionStyle)
+                            setBottomPaddingFraction(if (controlsVisible && !locked) 0.16f else 0.06f)
+                        }
+                        surface.view = this
                     }
-                    surface.view = this
-                }
-            },
-            modifier = Modifier.fillMaxSize(),
-            update = {
-                if (it.player !== player) it.player = player
-                if (it.resizeMode != resizeMode) it.resizeMode = resizeMode
-                it.subtitleView?.setFractionalTextSize(subtitleScale)
-                it.subtitleView?.setBottomPaddingFraction(if (controlsVisible && !locked) 0.16f else 0.06f)
-            },
-            onRelease = {
-                it.player = null
-                if (surface.view === it) surface.view = null
-            },
-        )
+                },
+                modifier = Modifier.fillMaxSize(),
+                update = {
+                    if (it.player !== media3Player) it.player = media3Player
+                    if (it.resizeMode != resizeMode) it.resizeMode = resizeMode
+                    it.subtitleView?.setFractionalTextSize(fractionalTextSize)
+                    it.subtitleView?.setStyle(captionStyle)
+                    it.subtitleView?.setBottomPaddingFraction(if (controlsVisible && !locked) 0.16f else 0.06f)
+                },
+                onRelease = {
+                    it.player = null
+                    if (surface.view === it) surface.view = null
+                },
+            )
+        }
 
         PlayerControlsOverlay(
-            transport = transport,
+            transport = activeTransport,
+            animeTitle = request.animeTitle,
             episodes = episodeItems,
             currentIndex = safeIndex,
-            timelineKey = episode.key to player,
+            timelineKey = Triple(episode.key, activeEngineKind, media3Player),
             controlsVisible = controlsVisible,
             locked = locked,
             isFullscreen = isLandscape,
-            sideGesturesEnabled = sideGestures,
+            fitMode = fitMode,
+            seekIntervalSeconds = playbackPrefs.seekIntervalSeconds,
+            doubleTapSeekEnabled = playbackPrefs.doubleTapSeekEnabled,
+            brightnessGestureEnabled = playbackPrefs.brightnessGestureEnabled,
+            volumeGestureEnabled = playbackPrefs.volumeGestureEnabled,
+            enginePreference = request.enginePreference,
+            mpvAvailable = mpvAvailable,
+            blur = themeConfig.blurEnabled,
             feedbackMessage = feedbackMessage,
             feedbackNonce = feedbackNonce,
             onToggleControls = {
@@ -843,15 +1312,16 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
             onScrubbingChanged = { scrubbing = it },
             onAdjustBrightness = { deltaFraction ->
                 val window = activity?.window
+                val base = currentBrightness.coerceIn(0.05f, 1f)
+                val next = (base + deltaFraction).coerceIn(0.05f, 1f)
+                currentBrightness = next
                 if (window != null) {
-                    val base = if (currentBrightness in 0f..1f) currentBrightness else 0.5f
-                    val next = (base + deltaFraction).coerceIn(0.05f, 1f)
-                    currentBrightness = next
                     val attrs = window.attributes
                     attrs.screenBrightness = next
                     window.attributes = attrs
-                    showFeedback("Brightness ${(next * 100).toInt()}%")
                 }
+                showFeedback("Brightness ${(next * 100).toInt()}%")
+                next
             },
             onAdjustVolume = { deltaFraction ->
                 val manager = audioManager
@@ -867,23 +1337,25 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
                     if (next != current) {
                         manager.setStreamVolume(AudioManager.STREAM_MUSIC, next, 0)
                     }
-                    val pct = (next * 100f / max).toInt()
-                    showFeedback("Volume $pct%")
+                    val fraction = next.toFloat() / max.toFloat()
+                    showFeedback("Volume ${(fraction * 100).toInt()}%")
+                    fraction
+                } else {
+                    0.5f
                 }
             },
             onFeedback = showFeedback,
             onBack = close,
-            onOpenTracks = { kind ->
-                bumpInteraction()
-                tracksKindName = kind.name
+            onSetFitMode = { mode ->
+                fitModeName = mode.name
+                settings.edit().putString("fit", mode.name).apply()
+                if (activeEngineKind == PlayerEngineKind.LibMpv) {
+                    mpvTransport.setFitMode(mode)
+                }
             },
-            onOpenOptions = {
+            onSwitchEngine = { target ->
                 bumpInteraction()
-                optionsOpen = true
-            },
-            onOpenEpisodes = {
-                bumpInteraction()
-                episodesOpen = true
+                switchEngine(target, false)
             },
             onToggleLock = {
                 locked = !locked
@@ -906,52 +1378,31 @@ internal fun PlaybackScreen(episodes: List<PlayableEpisode>, close: () -> Unit) 
             },
             onSelectEpisode = { nextIndex ->
                 bumpInteraction()
+                pendingResumePositionMs = null
                 index = nextIndex.coerceIn(0, episodes.lastIndex)
-                episodesOpen = false
-                tracksKindName = null
+            },
+            onSwitchToFallbackEngine = {
+                bumpInteraction()
+                switchEngine(PlayerEngineKind.LibMpv, true)
             },
         )
     }
+}
 
-    if (optionsOpen) {
-        PlayerOptionsSheet(
-            speed = transport.snapshot.speed,
-            fitMode = fitMode,
-            onSelectSpeed = { rate -> transport.setSpeed(rate) },
-            onSelectFit = { mode ->
-                fitModeName = mode.name
-                settings.edit().putString("fit", mode.name).apply()
-            },
-            onDismiss = { optionsOpen = false },
-        )
+private fun resolveMpvReadableUri(context: Context, uri: Uri): Uri {
+    if (!uri.scheme.equals("asset", ignoreCase = true)) return uri
+    val rawPath = uri.path?.trimStart('/')?.takeIf { it.isNotBlank() } ?: return uri
+    val cacheRoot = File(context.cacheDir, "mpv_assets")
+    val outFile = File(cacheRoot, rawPath)
+    if (!outFile.exists() || outFile.length() == 0L) {
+        outFile.parentFile?.mkdirs()
+        try {
+            context.assets.open(rawPath).use { input ->
+                outFile.outputStream().use { output -> input.copyTo(output) }
+            }
+        } catch (_: Exception) {
+            return uri
+        }
     }
-
-    if (tracksKind != null) {
-        PlayerTracksSheet(
-            activeKind = tracksKind,
-            snapshot = transport.snapshot,
-            onSelectKind = { kind -> tracksKindName = kind.name },
-            onSelectTrack = { option ->
-                transport.selectTrack(option)
-                tracksKindName = null
-            },
-            onDisableText = {
-                transport.disableTextTracks()
-                tracksKindName = null
-            },
-            onDismiss = { tracksKindName = null },
-        )
-    }
-
-    if (episodesOpen) {
-        PlayerEpisodesSheet(
-            episodes = episodeItems,
-            currentIndex = safeIndex,
-            onSelectEpisode = { nextIndex ->
-                index = nextIndex.coerceIn(0, episodes.lastIndex)
-                episodesOpen = false
-            },
-            onDismiss = { episodesOpen = false },
-        )
-    }
+    return if (outFile.exists()) Uri.fromFile(outFile) else uri
 }

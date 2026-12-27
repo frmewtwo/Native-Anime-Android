@@ -1,0 +1,440 @@
+package dev.nativeanime.alpha
+
+import android.content.Context
+import android.content.SharedPreferences
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+
+/**
+ * Reactive, SharedPreferences-backed store for appearance, playback, and cache invalidation state.
+ *
+ * Reads and migrates legacy keys from `"appearance"` and `"playback_settings"` cleanly so
+ * existing user preferences survive upgrades without resetting.
+ */
+internal class StillPreferencesStore internal constructor(
+    private val appearancePrefs: SharedPreferences,
+    private val playbackPrefs: SharedPreferences,
+    private val legacyAppearancePrefs: SharedPreferences? = null,
+) {
+    private val themeConfigFlow: MutableStateFlow<StillThemeConfig>
+    val themeConfig: StateFlow<StillThemeConfig>
+
+    private val playbackPreferencesFlow: MutableStateFlow<StillPlaybackPreferences>
+    val playbackPreferences: StateFlow<StillPlaybackPreferences>
+
+    private val cacheClearEpochFlow = MutableStateFlow(0L)
+    val cacheClearEpoch: StateFlow<Long> = cacheClearEpochFlow.asStateFlow()
+
+    // Strong reference required because SharedPreferences holds listeners in a WeakHashMap.
+    private val prefChangeListener = SharedPreferences.OnSharedPreferenceChangeListener { prefs, key ->
+        when (prefs) {
+            appearancePrefs -> themeConfigFlow.value = readThemeConfig()
+            playbackPrefs -> playbackPreferencesFlow.value = readPlaybackPreferences()
+            legacyAppearancePrefs -> {
+                if (key == KEY_LEGACY_BLUR || key == KEY_LEGACY_MOTION) {
+                    val synced = readThemeConfigFromLegacyOverlay()
+                    if (synced != themeConfigFlow.value) {
+                        saveThemeConfig(synced, syncLegacy = false)
+                    }
+                }
+            }
+        }
+    }
+
+    init {
+        migrateLegacyAppearanceIfNeeded()
+        migrateLegacyPlaybackIfNeeded()
+        themeConfigFlow = MutableStateFlow(readThemeConfig())
+        themeConfig = themeConfigFlow.asStateFlow()
+        playbackPreferencesFlow = MutableStateFlow(readPlaybackPreferences())
+        playbackPreferences = playbackPreferencesFlow.asStateFlow()
+
+        appearancePrefs.registerOnSharedPreferenceChangeListener(prefChangeListener)
+        playbackPrefs.registerOnSharedPreferenceChangeListener(prefChangeListener)
+        legacyAppearancePrefs?.registerOnSharedPreferenceChangeListener(prefChangeListener)
+    }
+
+    fun setThemeMode(mode: StillThemeMode) = updateThemeConfig { it.copy(mode = mode) }
+
+    fun setAccentSource(source: StillAccentSource) = updateThemeConfig { it.copy(accentSource = source) }
+
+    fun setAccentPreset(preset: StillAccentPreset) = updateThemeConfig {
+        it.copy(accentSource = StillAccentSource.Preset, accentPreset = preset)
+    }
+
+    fun setCustomAccentArgb(argb: Long) {
+        val opaqueArgb = argb or 0xFF000000L
+        updateThemeConfig {
+            it.copy(accentSource = StillAccentSource.Custom, customAccentArgb = opaqueArgb)
+        }
+    }
+
+    fun setBlurEnabled(enabled: Boolean) = updateThemeConfig { it.copy(blurEnabled = enabled) }
+
+    fun setBlurIntensity(intensity: Float) = updateThemeConfig {
+        it.copy(blurIntensity = intensity.coerceIn(MIN_BLUR_INTENSITY, MAX_BLUR_INTENSITY))
+    }
+
+    fun setAmbientGlow(enabled: Boolean) = updateThemeConfig { it.copy(ambientGlow = enabled) }
+
+    fun setExpressiveMotion(enabled: Boolean) = updateThemeConfig { it.copy(expressiveMotion = enabled) }
+
+    fun setHapticsEnabled(enabled: Boolean) = updateThemeConfig { it.copy(hapticsEnabled = enabled) }
+
+    fun updateThemeConfig(transform: (StillThemeConfig) -> StillThemeConfig) {
+        val current = themeConfigFlow.value
+        val next = normalizeThemeConfig(transform(current))
+        saveThemeConfig(next, syncLegacy = true)
+    }
+
+    fun resetAppearanceToDefaults() {
+        val defaults = StillThemeConfig()
+        saveThemeConfig(defaults, syncLegacy = true)
+    }
+
+    fun setEnginePreference(engine: PlayerEnginePreference) =
+        updatePlaybackPreferences { it.copy(enginePreference = engine) }
+
+    fun setQualityPreference(quality: String) {
+        val normalized = normalizeQuality(quality)
+        updatePlaybackPreferences { it.copy(qualityPreference = normalized) }
+    }
+
+    fun setAutoNext(enabled: Boolean) =
+        updatePlaybackPreferences { it.copy(autoNext = enabled) }
+
+    fun setResumeMode(mode: String) {
+        val normalized = normalizeResumeMode(mode)
+        updatePlaybackPreferences { it.copy(resumeMode = normalized) }
+    }
+
+    fun setSeekIntervalSeconds(seconds: Int) {
+        val normalized = normalizeSeekInterval(seconds)
+        updatePlaybackPreferences { it.copy(seekIntervalSeconds = normalized) }
+    }
+
+    fun setAutoHideSeconds(seconds: Int) {
+        val normalized = normalizeAutoHide(seconds)
+        updatePlaybackPreferences { it.copy(autoHideSeconds = normalized) }
+    }
+
+    fun setDoubleTapSeekEnabled(enabled: Boolean) =
+        updatePlaybackPreferences { it.copy(doubleTapSeekEnabled = enabled) }
+
+    fun setBrightnessGestureEnabled(enabled: Boolean) =
+        updatePlaybackPreferences { it.copy(brightnessGestureEnabled = enabled) }
+
+    fun setVolumeGestureEnabled(enabled: Boolean) =
+        updatePlaybackPreferences { it.copy(volumeGestureEnabled = enabled) }
+
+    fun setDefaultFitMode(fitMode: PlayerFitMode) =
+        updatePlaybackPreferences { it.copy(defaultFitMode = fitMode) }
+
+    fun setPreferredAudio(languageCode: String) =
+        updatePlaybackPreferences { it.copy(preferredAudio = languageCode.trim()) }
+
+    fun setPreferredSubtitle(languageCode: String) =
+        updatePlaybackPreferences { it.copy(preferredSubtitle = languageCode.trim()) }
+
+    fun setSubtitleSize(size: SubtitleSizePreset) =
+        updatePlaybackPreferences { it.copy(subtitleStyle = it.subtitleStyle.copy(size = size)) }
+
+    fun setSubtitleColor(color: SubtitleColorPreset) =
+        updatePlaybackPreferences { it.copy(subtitleStyle = it.subtitleStyle.copy(color = color)) }
+
+    fun setSubtitleEdge(edge: SubtitleEdgePreset) =
+        updatePlaybackPreferences { it.copy(subtitleStyle = it.subtitleStyle.copy(edge = edge)) }
+
+    fun setSubtitleStyle(style: SubtitleStyleConfig) =
+        updatePlaybackPreferences { it.copy(subtitleStyle = style) }
+
+    fun updatePlaybackPreferences(transform: (StillPlaybackPreferences) -> StillPlaybackPreferences) {
+        val next = normalizePlaybackPreferences(transform(playbackPreferencesFlow.value))
+        savePlaybackPreferences(next)
+    }
+
+    fun resetPlaybackToDefaults() {
+        savePlaybackPreferences(StillPlaybackPreferences())
+    }
+
+    fun resetAllToDefaults() {
+        resetAppearanceToDefaults()
+        resetPlaybackToDefaults()
+    }
+
+    fun bumpCacheClearEpoch(): Long {
+        var updated = 0L
+        cacheClearEpochFlow.update { current ->
+            updated = current + 1L
+            updated
+        }
+        return updated
+    }
+
+    private fun migrateLegacyAppearanceIfNeeded() {
+        if (appearancePrefs.getBoolean(KEY_LEGACY_APPEARANCE_MIGRATED, false)) return
+        val legacy = legacyAppearancePrefs
+        val editor = appearancePrefs.edit().putBoolean(KEY_LEGACY_APPEARANCE_MIGRATED, true)
+        if (legacy != null) {
+            if (!appearancePrefs.contains(KEY_BLUR_ENABLED) && legacy.contains(KEY_LEGACY_BLUR)) {
+                editor.putBoolean(KEY_BLUR_ENABLED, legacy.getBoolean(KEY_LEGACY_BLUR, true))
+            }
+            if (!appearancePrefs.contains(KEY_EXPRESSIVE_MOTION) && legacy.contains(KEY_LEGACY_MOTION)) {
+                editor.putBoolean(KEY_EXPRESSIVE_MOTION, legacy.getBoolean(KEY_LEGACY_MOTION, true))
+            }
+        }
+        editor.apply()
+    }
+
+    private fun migrateLegacyPlaybackIfNeeded() {
+        val editor = playbackPrefs.edit()
+        var dirty = false
+        if (!playbackPrefs.contains(KEY_BRIGHTNESS_GESTURE) &&
+            !playbackPrefs.contains(KEY_VOLUME_GESTURE) &&
+            playbackPrefs.contains(KEY_LEGACY_SIDE_GESTURES)
+        ) {
+            val enabled = playbackPrefs.getBoolean(KEY_LEGACY_SIDE_GESTURES, true)
+            editor.putBoolean(KEY_BRIGHTNESS_GESTURE, enabled)
+            editor.putBoolean(KEY_VOLUME_GESTURE, enabled)
+            dirty = true
+        }
+        if (dirty) editor.apply()
+    }
+
+    private fun readThemeConfig(): StillThemeConfig {
+        val defaults = StillThemeConfig()
+        val modeKey = appearancePrefs.getString(KEY_THEME_MODE, defaults.mode.key)
+        val sourceKey = appearancePrefs.getString(KEY_ACCENT_SOURCE, defaults.accentSource.key)
+        val presetKey = appearancePrefs.getString(KEY_ACCENT_PRESET, defaults.accentPreset.key)
+        val customArgb = appearancePrefs.getLong(KEY_CUSTOM_ACCENT_ARGB, defaults.customAccentArgb)
+        val blur = appearancePrefs.getBoolean(KEY_BLUR_ENABLED, defaults.blurEnabled)
+        val intensity = appearancePrefs.getFloat(KEY_BLUR_INTENSITY, defaults.blurIntensity)
+        val glow = appearancePrefs.getBoolean(KEY_AMBIENT_GLOW, defaults.ambientGlow)
+        val motion = appearancePrefs.getBoolean(KEY_EXPRESSIVE_MOTION, defaults.expressiveMotion)
+        val haptics = appearancePrefs.getBoolean(KEY_HAPTICS_ENABLED, defaults.hapticsEnabled)
+        return normalizeThemeConfig(
+            StillThemeConfig(
+                mode = StillThemeMode.entries.firstOrNull { it.key == modeKey } ?: defaults.mode,
+                accentSource = StillAccentSource.entries.firstOrNull { it.key == sourceKey } ?: defaults.accentSource,
+                accentPreset = StillAccentPreset.entries.firstOrNull { it.key == presetKey } ?: defaults.accentPreset,
+                customAccentArgb = customArgb,
+                blurEnabled = blur,
+                blurIntensity = intensity,
+                ambientGlow = glow,
+                expressiveMotion = motion,
+                hapticsEnabled = haptics,
+            ),
+        )
+    }
+
+    private fun readThemeConfigFromLegacyOverlay(): StillThemeConfig {
+        val base = readThemeConfig()
+        val legacy = legacyAppearancePrefs ?: return base
+        val blur = if (legacy.contains(KEY_LEGACY_BLUR)) legacy.getBoolean(KEY_LEGACY_BLUR, base.blurEnabled) else base.blurEnabled
+        val motion = if (legacy.contains(KEY_LEGACY_MOTION)) legacy.getBoolean(KEY_LEGACY_MOTION, base.expressiveMotion) else base.expressiveMotion
+        return base.copy(blurEnabled = blur, expressiveMotion = motion)
+    }
+
+    private fun saveThemeConfig(config: StillThemeConfig, syncLegacy: Boolean) {
+        appearancePrefs.edit()
+            .putBoolean(KEY_LEGACY_APPEARANCE_MIGRATED, true)
+            .putString(KEY_THEME_MODE, config.mode.key)
+            .putString(KEY_ACCENT_SOURCE, config.accentSource.key)
+            .putString(KEY_ACCENT_PRESET, config.accentPreset.key)
+            .putLong(KEY_CUSTOM_ACCENT_ARGB, config.customAccentArgb)
+            .putBoolean(KEY_BLUR_ENABLED, config.blurEnabled)
+            .putFloat(KEY_BLUR_INTENSITY, config.blurIntensity)
+            .putBoolean(KEY_AMBIENT_GLOW, config.ambientGlow)
+            .putBoolean(KEY_EXPRESSIVE_MOTION, config.expressiveMotion)
+            .putBoolean(KEY_HAPTICS_ENABLED, config.hapticsEnabled)
+            .apply()
+        if (syncLegacy && legacyAppearancePrefs != null) {
+            legacyAppearancePrefs.edit()
+                .putBoolean(KEY_LEGACY_BLUR, config.blurEnabled)
+                .putBoolean(KEY_LEGACY_MOTION, config.expressiveMotion)
+                .apply()
+        }
+        themeConfigFlow.value = config
+    }
+
+    private fun readPlaybackPreferences(): StillPlaybackPreferences {
+        val defaults = StillPlaybackPreferences()
+        val engineKey = playbackPrefs.getString(KEY_ENGINE_PREF, defaults.enginePreference.key)
+        val quality = playbackPrefs.getString(KEY_QUALITY_PREF, defaults.qualityPreference) ?: defaults.qualityPreference
+        val autoNext = playbackPrefs.getBoolean(KEY_AUTO_NEXT, defaults.autoNext)
+        val resumeMode = playbackPrefs.getString(KEY_RESUME_MODE, defaults.resumeMode) ?: defaults.resumeMode
+        val seekInterval = playbackPrefs.getInt(KEY_SEEK_INTERVAL, defaults.seekIntervalSeconds)
+        val autoHide = playbackPrefs.getInt(KEY_AUTO_HIDE, defaults.autoHideSeconds)
+        val doubleTap = playbackPrefs.getBoolean(KEY_DOUBLE_TAP_SEEK, defaults.doubleTapSeekEnabled)
+        val legacySide = playbackPrefs.getBoolean(KEY_LEGACY_SIDE_GESTURES, true)
+        val brightness = playbackPrefs.getBoolean(KEY_BRIGHTNESS_GESTURE, legacySide)
+        val volume = playbackPrefs.getBoolean(KEY_VOLUME_GESTURE, legacySide)
+        val fitKey = playbackPrefs.getString(KEY_FIT_MODE, defaults.defaultFitMode.name)
+        val audio = playbackPrefs.getString(KEY_PREFERRED_AUDIO, defaults.preferredAudio) ?: defaults.preferredAudio
+        val subtitle = playbackPrefs.getString(KEY_PREFERRED_SUBTITLE, defaults.preferredSubtitle) ?: defaults.preferredSubtitle
+        val subSizeKey = playbackPrefs.getString(KEY_SUBTITLE_SIZE, defaults.subtitleStyle.size.key)
+        val subColorKey = playbackPrefs.getString(KEY_SUBTITLE_COLOR, defaults.subtitleStyle.color.key)
+        val subEdgeKey = playbackPrefs.getString(KEY_SUBTITLE_EDGE, defaults.subtitleStyle.edge.key)
+
+        return normalizePlaybackPreferences(
+            StillPlaybackPreferences(
+                enginePreference = PlayerEnginePreference.entries.firstOrNull { it.key == engineKey }
+                    ?: defaults.enginePreference,
+                qualityPreference = quality,
+                autoNext = autoNext,
+                resumeMode = resumeMode,
+                seekIntervalSeconds = seekInterval,
+                autoHideSeconds = autoHide,
+                doubleTapSeekEnabled = doubleTap,
+                brightnessGestureEnabled = brightness,
+                volumeGestureEnabled = volume,
+                defaultFitMode = PlayerFitMode.entries.firstOrNull {
+                    it.name.equals(fitKey, ignoreCase = true) || it.label.equals(fitKey, ignoreCase = true)
+                } ?: defaults.defaultFitMode,
+                preferredAudio = audio,
+                preferredSubtitle = subtitle,
+                subtitleStyle = SubtitleStyleConfig(
+                    size = SubtitleSizePreset.entries.firstOrNull {
+                        it.key.equals(subSizeKey, ignoreCase = true)
+                    } ?: defaults.subtitleStyle.size,
+                    color = SubtitleColorPreset.entries.firstOrNull {
+                        it.key.equals(subColorKey, ignoreCase = true)
+                    } ?: defaults.subtitleStyle.color,
+                    edge = SubtitleEdgePreset.entries.firstOrNull {
+                        it.key.equals(subEdgeKey, ignoreCase = true)
+                    } ?: defaults.subtitleStyle.edge,
+                ),
+            ),
+        )
+    }
+
+    private fun savePlaybackPreferences(prefs: StillPlaybackPreferences) {
+        playbackPrefs.edit()
+            .putString(KEY_ENGINE_PREF, prefs.enginePreference.key)
+            .putString(KEY_QUALITY_PREF, prefs.qualityPreference)
+            .putBoolean(KEY_AUTO_NEXT, prefs.autoNext)
+            .putString(KEY_RESUME_MODE, prefs.resumeMode)
+            .putInt(KEY_SEEK_INTERVAL, prefs.seekIntervalSeconds)
+            .putInt(KEY_AUTO_HIDE, prefs.autoHideSeconds)
+            .putBoolean(KEY_DOUBLE_TAP_SEEK, prefs.doubleTapSeekEnabled)
+            .putBoolean(KEY_BRIGHTNESS_GESTURE, prefs.brightnessGestureEnabled)
+            .putBoolean(KEY_VOLUME_GESTURE, prefs.volumeGestureEnabled)
+            .putBoolean(KEY_LEGACY_SIDE_GESTURES, prefs.brightnessGestureEnabled || prefs.volumeGestureEnabled)
+            .putString(KEY_FIT_MODE, prefs.defaultFitMode.name)
+            .putString(KEY_PREFERRED_AUDIO, prefs.preferredAudio)
+            .putString(KEY_PREFERRED_SUBTITLE, prefs.preferredSubtitle)
+            .putString(KEY_SUBTITLE_SIZE, prefs.subtitleStyle.size.key)
+            .putString(KEY_SUBTITLE_COLOR, prefs.subtitleStyle.color.key)
+            .putString(KEY_SUBTITLE_EDGE, prefs.subtitleStyle.edge.key)
+            .apply()
+        playbackPreferencesFlow.value = prefs
+    }
+
+    internal companion object {
+        const val APPEARANCE_PREFS = "still_appearance"
+        const val PLAYBACK_PREFS = "playback_settings"
+        const val LEGACY_APPEARANCE_PREFS = "appearance"
+
+        const val MIN_BLUR_INTENSITY = 0.4f
+        const val MAX_BLUR_INTENSITY = 1.2f
+
+        private const val KEY_LEGACY_APPEARANCE_MIGRATED = "__migrated_legacy_appearance_v1"
+        private const val KEY_LEGACY_BLUR = "blur"
+        private const val KEY_LEGACY_MOTION = "motion"
+
+        private const val KEY_THEME_MODE = "theme_mode"
+        private const val KEY_ACCENT_SOURCE = "accent_source"
+        private const val KEY_ACCENT_PRESET = "accent_preset"
+        private const val KEY_CUSTOM_ACCENT_ARGB = "custom_accent_argb"
+        private const val KEY_BLUR_ENABLED = "blur_enabled"
+        private const val KEY_BLUR_INTENSITY = "blur_intensity"
+        private const val KEY_AMBIENT_GLOW = "ambient_glow"
+        private const val KEY_EXPRESSIVE_MOTION = "expressive_motion"
+        private const val KEY_HAPTICS_ENABLED = "haptics_enabled"
+
+        private const val KEY_ENGINE_PREF = "engine_preference"
+        private const val KEY_QUALITY_PREF = "quality_preference"
+        private const val KEY_AUTO_NEXT = "auto_next"
+        private const val KEY_RESUME_MODE = "resume_mode"
+        private const val KEY_SEEK_INTERVAL = "seek_interval_seconds"
+        private const val KEY_AUTO_HIDE = "auto_hide_seconds"
+        private const val KEY_DOUBLE_TAP_SEEK = "double_tap_seek_enabled"
+        private const val KEY_BRIGHTNESS_GESTURE = "brightness_gesture_enabled"
+        private const val KEY_VOLUME_GESTURE = "volume_gesture_enabled"
+        private const val KEY_LEGACY_SIDE_GESTURES = "side_gestures"
+        private const val KEY_FIT_MODE = "fit"
+        private const val KEY_PREFERRED_AUDIO = "audio"
+        private const val KEY_PREFERRED_SUBTITLE = "subtitles"
+        private const val KEY_SUBTITLE_SIZE = "subtitle_size"
+        private const val KEY_SUBTITLE_COLOR = "subtitle_color"
+        private const val KEY_SUBTITLE_EDGE = "subtitle_edge"
+
+        private val VALID_QUALITIES = setOf("auto", "1080p", "720p", "480p")
+        private val VALID_SEEK_INTERVALS = setOf(5, 10, 15, 30)
+        private val VALID_AUTO_HIDE = setOf(2, 3, 5, 0)
+
+        @Volatile
+        private var instance: StillPreferencesStore? = null
+
+        fun get(context: Context): StillPreferencesStore =
+            instance ?: synchronized(this) {
+                instance ?: run {
+                    val app = context.applicationContext
+                    StillPreferencesStore(
+                        appearancePrefs = app.getSharedPreferences(APPEARANCE_PREFS, Context.MODE_PRIVATE),
+                        playbackPrefs = app.getSharedPreferences(PLAYBACK_PREFS, Context.MODE_PRIVATE),
+                        legacyAppearancePrefs = app.getSharedPreferences(LEGACY_APPEARANCE_PREFS, Context.MODE_PRIVATE),
+                    ).also { instance = it }
+                }
+            }
+
+        fun createForTesting(
+            appearancePrefs: SharedPreferences,
+            playbackPrefs: SharedPreferences,
+            legacyAppearancePrefs: SharedPreferences? = null,
+        ): StillPreferencesStore = StillPreferencesStore(
+            appearancePrefs = appearancePrefs,
+            playbackPrefs = playbackPrefs,
+            legacyAppearancePrefs = legacyAppearancePrefs,
+        )
+
+        fun normalizeThemeConfig(config: StillThemeConfig): StillThemeConfig = config.copy(
+            customAccentArgb = config.customAccentArgb or 0xFF000000L,
+            blurIntensity = if (config.blurIntensity.isFinite()) {
+                config.blurIntensity.coerceIn(MIN_BLUR_INTENSITY, MAX_BLUR_INTENSITY)
+            } else {
+                1.0f
+            },
+        )
+
+        fun normalizeQuality(quality: String): String {
+            val lower = quality.trim().lowercase()
+            return if (lower in VALID_QUALITIES) lower else "auto"
+        }
+
+        fun normalizeResumeMode(mode: String): String = when (mode.trim().lowercase()) {
+            "always_resume" -> "always_resume"
+            "start_over" -> "start_over"
+            "ask", "ask_or_resume" -> "ask_or_resume"
+            else -> "ask_or_resume"
+        }
+
+        fun normalizeSeekInterval(seconds: Int): Int =
+            if (seconds in VALID_SEEK_INTERVALS) seconds else 10
+
+        fun normalizeAutoHide(seconds: Int): Int =
+            if (seconds in VALID_AUTO_HIDE) seconds else 3
+
+        fun normalizePlaybackPreferences(prefs: StillPlaybackPreferences): StillPlaybackPreferences =
+            prefs.copy(
+                qualityPreference = normalizeQuality(prefs.qualityPreference),
+                resumeMode = normalizeResumeMode(prefs.resumeMode),
+                seekIntervalSeconds = normalizeSeekInterval(prefs.seekIntervalSeconds),
+                autoHideSeconds = normalizeAutoHide(prefs.autoHideSeconds),
+                preferredAudio = prefs.preferredAudio.trim(),
+                preferredSubtitle = prefs.preferredSubtitle.trim(),
+            )
+    }
+}

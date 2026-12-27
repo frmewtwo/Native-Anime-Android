@@ -77,6 +77,8 @@ fragment AnimeSummary on Media {
   title { english romaji native }
   seasonYear
   format
+  status
+  duration
   genres
   startDate { year month day }
   averageScore
@@ -86,7 +88,7 @@ fragment AnimeSummary on Media {
 }
 "#;
 
-#[derive(Clone, Copy, Serialize, uniffi::Enum)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize, uniffi::Enum)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Season {
     Winter,
@@ -128,6 +130,10 @@ pub struct AnimeSummary {
     pub title: Titles,
     pub season_year: Option<u16>,
     pub format: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub duration: Option<u32>,
     #[serde(default)]
     pub genres: Vec<String>,
     pub start_date: Option<ReleaseDate>,
@@ -177,7 +183,7 @@ query Search($search: String!, $page: Int!) {
     pageInfo { hasNextPage }
     media(type: ANIME, isAdult: false, search: $search, sort: [SEARCH_MATCH]) {
       id title { english romaji native } seasonYear averageScore episodes
-      format genres startDate { year month day }
+      format status duration genres startDate { year month day }
       coverImage { medium large extraLarge }
       bannerImage
     }
@@ -189,10 +195,12 @@ const DETAILS_QUERY: &str = r#"
 query Details($id: Int!) {
   Media(id: $id, type: ANIME, isAdult: false) {
     id title { english romaji native } synonyms description(asHtml: false)
-    format genres episodes averageScore
+    format status duration season seasonYear genres episodes averageScore
     startDate { year month day }
     coverImage { medium large extraLarge }
     bannerImage
+    studios(isMain: true) { nodes { name } }
+    trailer { id site thumbnail }
     nextAiringEpisode { airingAt episode }
     relations {
       edges {
@@ -235,11 +243,19 @@ pub struct Airing {
     pub episode: u32,
 }
 
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, uniffi::Record)]
+pub struct TrailerInfo {
+    pub id: String,
+    pub site: String,
+    pub thumbnail: Option<String>,
+}
+
 #[derive(Deserialize, uniffi::Record)]
 pub struct RelatedAnime {
     pub id: u32,
     pub title: Titles,
     pub format: Option<String>,
+    pub relation_type: Option<String>,
     pub start_date: ReleaseDate,
     #[serde(default)]
     pub cover_image: Option<CoverImage>,
@@ -254,7 +270,12 @@ pub struct Details {
     pub synonyms: Vec<String>,
     pub description: Option<String>,
     pub format: Option<String>,
+    pub status: Option<String>,
+    pub duration: Option<u32>,
+    pub season: Option<Season>,
+    pub season_year: Option<u16>,
     pub genres: Vec<String>,
+    pub studios: Vec<String>,
     pub episodes: Option<u32>,
     pub average_score: Option<u8>,
     pub start_date: ReleaseDate,
@@ -262,6 +283,7 @@ pub struct Details {
     pub cover_image: Option<CoverImage>,
     #[serde(default)]
     pub banner_image: Option<String>,
+    pub trailer: Option<TrailerInfo>,
     pub next_airing_episode: Option<Airing>,
     pub related: Vec<RelatedAnime>,
     pub has_prequel: bool,
@@ -277,7 +299,17 @@ struct DetailsResponse {
     description: Option<String>,
     format: Option<String>,
     #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    duration: Option<u32>,
+    #[serde(default)]
+    season: Option<Season>,
+    #[serde(default)]
+    season_year: Option<u16>,
+    #[serde(default)]
     genres: Vec<String>,
+    #[serde(default)]
+    studios: Option<StudiosConnection>,
     episodes: Option<u32>,
     average_score: Option<u8>,
     start_date: ReleaseDate,
@@ -285,8 +317,28 @@ struct DetailsResponse {
     cover_image: Option<CoverImage>,
     #[serde(default)]
     banner_image: Option<String>,
+    #[serde(default)]
+    trailer: Option<TrailerResponse>,
     next_airing_episode: Option<Airing>,
     relations: Relations,
+}
+
+#[derive(Deserialize)]
+struct StudiosConnection {
+    #[serde(default)]
+    nodes: Vec<StudioNode>,
+}
+
+#[derive(Deserialize)]
+struct StudioNode {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct TrailerResponse {
+    id: Option<String>,
+    site: Option<String>,
+    thumbnail: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -328,8 +380,16 @@ impl From<DetailsResponse> for Details {
                 continue;
             }
             has_prequel |= relation.relation_type == "PREQUEL";
-            if !matches!(relation.relation_type.as_str(), "PREQUEL" | "SEQUEL")
-                || node.is_adult != Some(false)
+            if !matches!(
+                relation.relation_type.as_str(),
+                "PREQUEL"
+                    | "SEQUEL"
+                    | "SIDE_STORY"
+                    | "SPIN_OFF"
+                    | "ALTERNATIVE"
+                    | "SUMMARY"
+                    | "PARENT"
+            ) || node.is_adult != Some(false)
                 || !seen.insert(node.id)
             {
                 continue;
@@ -338,6 +398,7 @@ impl From<DetailsResponse> for Details {
                 id: node.id,
                 title: node.title,
                 format: node.format,
+                relation_type: Some(relation.relation_type),
                 start_date: node.start_date,
                 cover_image: node.cover_image,
                 banner_image: node.banner_image,
@@ -351,18 +412,47 @@ impl From<DetailsResponse> for Details {
                 entry.id,
             )
         });
+        let studios = value
+            .studios
+            .map(|conn| {
+                conn.nodes
+                    .into_iter()
+                    .map(|n| n.name.trim().to_string())
+                    .filter(|n| !n.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let trailer = value.trailer.and_then(|t| {
+            let id = t.id?.trim().to_string();
+            let site = t.site?.trim().to_string();
+            if id.is_empty() || site.is_empty() {
+                None
+            } else {
+                Some(TrailerInfo {
+                    id,
+                    site,
+                    thumbnail: t.thumbnail,
+                })
+            }
+        });
         Self {
             id: value.id,
             title: value.title,
             synonyms: value.synonyms,
             description: value.description,
             format: value.format,
+            status: value.status,
+            duration: value.duration,
+            season: value.season,
+            season_year: value.season_year,
             genres: value.genres,
+            studios,
             episodes: value.episodes,
             average_score: value.average_score,
             start_date: value.start_date,
             cover_image: value.cover_image,
             banner_image: value.banner_image,
+            trailer,
             next_airing_episode: value.next_airing_episode,
             related,
             has_prequel,
@@ -662,6 +752,9 @@ mod tests {
             atomic::{AtomicUsize, Ordering},
         };
 
+        let _guard = cache::TEST_CACHE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         clear_search_cache();
         let payload = serde_json::json!({
             "data": {

@@ -1,6 +1,7 @@
 package dev.nativeanime.alpha
 
 import android.content.Context
+import android.os.Build
 import android.provider.Settings
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
@@ -13,6 +14,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,6 +25,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
+import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialExpressiveTheme
@@ -30,8 +33,13 @@ import androidx.compose.material3.MotionScheme
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.dynamicDarkColorScheme
+import androidx.compose.material3.dynamicLightColorScheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.ReadOnlyComposable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
@@ -41,6 +49,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -53,27 +62,82 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.pow
 
 /**
- * Central Still design tokens evolving Alpha 09 into a cohesive, production design system.
+ * Central Still design tokens backed dynamically by [LocalStillPalette].
  */
 internal object StillColors {
-    val background = Color(0xFF12181B)
-    val surface = Color(0xFF1A2226)
-    val surfaceHigh = Color(0xFF20292D)
-    val surfaceHighest = Color(0xFF293539)
-    val border = Color(0x1FD5EFE9)
-    val borderStrong = Color(0x38D5EFE9)
-    val ink = Color(0xFFF2F4F1)
-    val muted = Color(0xFFA7B6B9)
-    val subtle = Color(0xFF7F9195)
-    val accent = Color(0xFFC4E7DE)
-    val accentDim = Color(0x33C4E7DE)
-    val onAccent = Color(0xFF133430)
-    val secondaryButton = Color(0xFF283438)
-    val error = Color(0xFFF2B8B5)
-    val errorContainer = Color(0xFF3E2627)
-    val scrim = Color(0x990B1012)
+    val background: Color
+        @Composable @ReadOnlyComposable get() = LocalStillPalette.current.background
+
+    val surface: Color
+        @Composable @ReadOnlyComposable get() = LocalStillPalette.current.surface
+
+    val surfaceHigh: Color
+        @Composable @ReadOnlyComposable get() = LocalStillPalette.current.surfaceHigh
+
+    val surfaceHighest: Color
+        @Composable @ReadOnlyComposable get() = LocalStillPalette.current.surfaceHighest
+
+    val border: Color
+        @Composable @ReadOnlyComposable get() = LocalStillPalette.current.border
+
+    val borderStrong: Color
+        @Composable @ReadOnlyComposable get() = LocalStillPalette.current.borderStrong
+
+    val ink: Color
+        @Composable @ReadOnlyComposable get() = LocalStillPalette.current.ink
+
+    val muted: Color
+        @Composable @ReadOnlyComposable get() = LocalStillPalette.current.muted
+
+    val subtle: Color
+        @Composable @ReadOnlyComposable get() = LocalStillPalette.current.subtle
+
+    val accent: Color
+        @Composable @ReadOnlyComposable get() = LocalStillPalette.current.accent
+
+    val accentDim: Color
+        @Composable @ReadOnlyComposable get() = LocalStillPalette.current.accentDim
+
+    val onAccent: Color
+        @Composable @ReadOnlyComposable get() = LocalStillPalette.current.onAccent
+
+    val secondaryButton: Color
+        @Composable @ReadOnlyComposable get() = LocalStillPalette.current.secondaryButton
+
+    val error: Color
+        @Composable @ReadOnlyComposable get() = LocalStillPalette.current.error
+
+    val errorContainer: Color
+        @Composable @ReadOnlyComposable get() = LocalStillPalette.current.errorContainer
+
+    val scrim: Color
+        @Composable @ReadOnlyComposable get() = LocalStillPalette.current.scrim
+
+    val navCapsuleBg: Color
+        @Composable @ReadOnlyComposable get() = LocalStillPalette.current.navCapsuleBg
+
+    val navCapsuleFallbackBg: Color
+        @Composable @ReadOnlyComposable get() = LocalStillPalette.current.navCapsuleFallbackBg
+
+    val navInactiveInk: Color
+        @Composable @ReadOnlyComposable get() = LocalStillPalette.current.navInactiveInk
+
+    val sheetBg: Color
+        @Composable @ReadOnlyComposable get() = LocalStillPalette.current.sheetBg
+
+    val sheetFallbackBg: Color
+        @Composable @ReadOnlyComposable get() = LocalStillPalette.current.sheetFallbackBg
+
+    val sheetHandle: Color
+        @Composable @ReadOnlyComposable get() = LocalStillPalette.current.sheetHandle
+
+    val isDark: Boolean
+        @Composable @ReadOnlyComposable get() = LocalStillPalette.current.isDark
 }
 
 internal object StillSpacing {
@@ -92,6 +156,7 @@ internal object StillMotion {
     val navPillSpring = spring<Float>(dampingRatio = 0.72f, stiffness = Spring.StiffnessMediumLow)
     val dpSpatial = spring<Dp>(dampingRatio = 0.68f, stiffness = Spring.StiffnessMediumLow)
     val colorEffect = spring<Color>(dampingRatio = 1f, stiffness = Spring.StiffnessMedium)
+    val fadeSpec = tween<Float>(durationMillis = 180)
 }
 
 internal val LocalStillMotionEnabled = staticCompositionLocalOf { true }
@@ -100,31 +165,299 @@ internal fun systemAnimationsEnabled(context: Context): Boolean = runCatching {
     Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) > 0f
 }.getOrDefault(true)
 
-private val StillDarkColorScheme = darkColorScheme(
-    primary = StillColors.accent,
-    onPrimary = StillColors.onAccent,
-    primaryContainer = Color(0xFF244540),
-    onPrimaryContainer = StillColors.accent,
-    secondary = Color(0xFF9EB5B2),
-    onSecondary = Color(0xFF162C29),
-    secondaryContainer = StillColors.secondaryButton,
-    onSecondaryContainer = StillColors.ink,
-    background = StillColors.background,
-    onBackground = StillColors.ink,
-    surface = StillColors.surface,
-    onSurface = StillColors.ink,
-    surfaceVariant = StillColors.surfaceHigh,
-    onSurfaceVariant = StillColors.muted,
-    surfaceContainerLowest = Color(0xFF0E1316),
-    surfaceContainerLow = StillColors.surface,
-    surfaceContainer = StillColors.surfaceHigh,
-    surfaceContainerHigh = StillColors.surfaceHighest,
-    surfaceContainerHighest = Color(0xFF313E43),
-    outline = StillColors.borderStrong,
-    outlineVariant = StillColors.border,
-    error = StillColors.error,
-    errorContainer = StillColors.errorContainer,
+internal fun relativeLuminance(color: Color): Float {
+    fun linearize(channel: Float): Float = if (channel <= 0.04045f) {
+        channel / 12.92f
+    } else {
+        ((channel + 0.055f) / 1.055f).toDouble().pow(2.4).toFloat()
+    }
+    val r = linearize(color.red)
+    val g = linearize(color.green)
+    val b = linearize(color.blue)
+    return 0.2126f * r + 0.7152f * g + 0.0722f * b
+}
+
+internal fun contrastRatio(foreground: Color, background: Color): Float {
+    val l1 = relativeLuminance(foreground)
+    val l2 = relativeLuminance(background)
+    val lighter = max(l1, l2)
+    val darker = min(l1, l2)
+    return (lighter + 0.05f) / (darker + 0.05f)
+}
+
+internal fun resolveAccessibleOnAccent(accent: Color): Color {
+    val brandDark = Color(0xFF133430)
+    val neutralDark = Color(0xFF0E1416)
+    val light = Color(0xFFFFFFFF)
+
+    val brandDarkContrast = contrastRatio(brandDark, accent)
+    val neutralDarkContrast = contrastRatio(neutralDark, accent)
+    val lightContrast = contrastRatio(light, accent)
+
+    return when {
+        brandDarkContrast >= 4.5f && brandDarkContrast >= lightContrast -> brandDark
+        neutralDarkContrast >= 4.5f && neutralDarkContrast >= lightContrast -> neutralDark
+        lightContrast >= 4.5f -> light
+        contrastRatio(Color.Black, accent) >= lightContrast -> Color.Black
+        else -> light
+    }
+}
+
+private fun presetAccentForBrightness(preset: StillAccentPreset, isDark: Boolean): Color {
+    if (isDark) return Color(preset.colorArgb)
+    return when (preset) {
+        StillAccentPreset.Mint -> Color(0xFF1C6B5D)
+        StillAccentPreset.Lavender -> Color(0xFF5B4399)
+        StillAccentPreset.OceanBlue -> Color(0xFF1C5D99)
+        StillAccentPreset.Rose -> Color(0xFF9E3B5C)
+        StillAccentPreset.Amber -> Color(0xFF8A5A10)
+        StillAccentPreset.Neutral -> Color(0xFF455054)
+    }
+}
+
+private fun ensureSurfaceVisibility(accent: Color, surface: Color, isDark: Boolean): Color {
+    if (contrastRatio(accent, surface) >= 3.0f) return accent
+    val target = if (isDark) Color(0xFFF2F4F1) else Color(0xFF11181A)
+    var candidate = accent
+    for (step in 1..6) {
+        candidate = lerp(accent, target, step * 0.14f)
+        if (contrastRatio(candidate, surface) >= 3.5f) return candidate
+    }
+    return candidate
+}
+
+internal fun generateStillPalette(
+    config: StillThemeConfig,
+    systemDark: Boolean,
+    dynamicScheme: ColorScheme? = null,
+): StillPalette {
+    val isDark = when (config.mode) {
+        StillThemeMode.StillDark -> true
+        StillThemeMode.Amoled -> true
+        StillThemeMode.Light -> false
+        StillThemeMode.System -> systemDark
+    }
+
+    val mintDefault = if (isDark) Color(0xFFC4E7DE) else Color(0xFF1C6B5D)
+
+    val (background, surface, surfaceHigh, surfaceHighest, ink, muted, subtle, secondaryButton, error, errorContainer, scrim, navCapsuleBg, navCapsuleFallbackBg, navInactiveInk, sheetBg, sheetFallbackBg, sheetHandle) =
+        when {
+            config.mode == StillThemeMode.Amoled -> {
+                StillSurfaceSet(
+                    background = Color(0xFF000000),
+                    surface = Color(0xFF0B0E10),
+                    surfaceHigh = Color(0xFF12171A),
+                    surfaceHighest = Color(0xFF1A2024),
+                    ink = Color(0xFFF4F6F4),
+                    muted = Color(0xFFA0AEB2),
+                    subtle = Color(0xFF738286),
+                    secondaryButton = Color(0xFF1C2327),
+                    error = Color(0xFFF2B8B5),
+                    errorContainer = Color(0xFF3B1F21),
+                    scrim = Color(0xB3000000),
+                    navCapsuleBg = Color(0xC0050708),
+                    navCapsuleFallbackBg = Color(0xF2080B0D),
+                    navInactiveInk = Color(0xFFBFCACE),
+                    sheetBg = Color(0xE00C1012),
+                    sheetFallbackBg = Color(0xFF0E1215),
+                    sheetHandle = Color(0xFF4A565B),
+                )
+            }
+            isDark -> {
+                StillSurfaceSet(
+                    background = Color(0xFF12181B),
+                    surface = Color(0xFF1A2226),
+                    surfaceHigh = Color(0xFF20292D),
+                    surfaceHighest = Color(0xFF293539),
+                    ink = Color(0xFFF2F4F1),
+                    muted = Color(0xFFA7B6B9),
+                    subtle = Color(0xFF7F9195),
+                    secondaryButton = Color(0xFF283438),
+                    error = Color(0xFFF2B8B5),
+                    errorContainer = Color(0xFF3E2627),
+                    scrim = Color(0x990B1012),
+                    navCapsuleBg = Color(0xB2121A1D),
+                    navCapsuleFallbackBg = Color(0xEC121A1D),
+                    navInactiveInk = Color(0xFFC8D5D8),
+                    sheetBg = Color(0xD61C2428),
+                    sheetFallbackBg = Color(0xFF1F272B),
+                    sheetHandle = Color(0xFF5A686D),
+                )
+            }
+            else -> {
+                StillSurfaceSet(
+                    background = Color(0xFFF5F7F6),
+                    surface = Color(0xFFFFFFFF),
+                    surfaceHigh = Color(0xFFE9EFEA),
+                    surfaceHighest = Color(0xFFDFE7E2),
+                    ink = Color(0xFF11181A),
+                    muted = Color(0xFF4A595D),
+                    subtle = Color(0xFF68787C),
+                    secondaryButton = Color(0xFFE1E8E4),
+                    error = Color(0xFFB3261E),
+                    errorContainer = Color(0xFFF9DEDC),
+                    scrim = Color(0x660B1012),
+                    navCapsuleBg = Color(0xCCF2F6F4),
+                    navCapsuleFallbackBg = Color(0xF5F4F8F6),
+                    navInactiveInk = Color(0xFF415054),
+                    sheetBg = Color(0xEBFAFDFB),
+                    sheetFallbackBg = Color(0xFFFFFFFF),
+                    sheetHandle = Color(0xFF9AA8AB),
+                )
+            }
+        }
+
+    val rawAccent = when (config.accentSource) {
+        StillAccentSource.StillMint -> mintDefault
+        StillAccentSource.MaterialYou -> dynamicScheme?.primary ?: mintDefault
+        StillAccentSource.Preset -> presetAccentForBrightness(config.accentPreset, isDark)
+        StillAccentSource.Custom -> {
+            val opaque = Color((config.customAccentArgb or 0xFF000000L).toInt())
+            ensureSurfaceVisibility(opaque, surface, isDark)
+        }
+    }
+
+    val accent = ensureSurfaceVisibility(rawAccent, surface, isDark)
+    val onAccent = resolveAccessibleOnAccent(accent)
+    val accentDim = accent.copy(alpha = if (isDark) 0.20f else 0.14f)
+
+    val isDefaultDarkMint =
+        config.mode != StillThemeMode.Amoled &&
+            isDark &&
+            config.accentSource == StillAccentSource.StillMint
+
+    val border = when {
+        isDefaultDarkMint -> Color(0x1FD5EFE9)
+        isDark -> accent.copy(alpha = 0.13f)
+        else -> Color(0x1F121A1D)
+    }
+    val borderStrong = when {
+        isDefaultDarkMint -> Color(0x38D5EFE9)
+        isDark -> accent.copy(alpha = 0.25f)
+        else -> Color(0x38121A1D)
+    }
+
+    return StillPalette(
+        background = background,
+        surface = surface,
+        surfaceHigh = surfaceHigh,
+        surfaceHighest = surfaceHighest,
+        border = border,
+        borderStrong = borderStrong,
+        ink = ink,
+        muted = muted,
+        subtle = subtle,
+        accent = accent,
+        accentDim = accentDim,
+        onAccent = onAccent,
+        secondaryButton = secondaryButton,
+        error = error,
+        errorContainer = errorContainer,
+        scrim = scrim,
+        navCapsuleBg = navCapsuleBg,
+        navCapsuleFallbackBg = navCapsuleFallbackBg,
+        navInactiveInk = navInactiveInk,
+        sheetBg = sheetBg,
+        sheetFallbackBg = sheetFallbackBg,
+        sheetHandle = sheetHandle,
+        isDark = isDark,
+    )
+}
+
+private data class StillSurfaceSet(
+    val background: Color,
+    val surface: Color,
+    val surfaceHigh: Color,
+    val surfaceHighest: Color,
+    val ink: Color,
+    val muted: Color,
+    val subtle: Color,
+    val secondaryButton: Color,
+    val error: Color,
+    val errorContainer: Color,
+    val scrim: Color,
+    val navCapsuleBg: Color,
+    val navCapsuleFallbackBg: Color,
+    val navInactiveInk: Color,
+    val sheetBg: Color,
+    val sheetFallbackBg: Color,
+    val sheetHandle: Color,
 )
+
+internal fun toMaterialColorScheme(palette: StillPalette): ColorScheme {
+    val primaryContainer = if (palette.isDark) {
+        lerp(palette.surfaceHighest, palette.accent, 0.24f)
+    } else {
+        lerp(palette.surface, palette.accent, 0.16f)
+    }
+    val onPrimaryContainer = if (palette.isDark) palette.accent else palette.ink
+    val secondary = lerp(palette.muted, palette.accent, 0.28f)
+    val onSecondary = resolveAccessibleOnAccent(secondary)
+    val surfaceContainerLowest = if (palette.isDark) {
+        lerp(palette.background, Color.Black, 0.25f)
+    } else {
+        Color.White
+    }
+    val surfaceContainerHighest = if (palette.isDark) {
+        lerp(palette.surfaceHighest, Color.White, 0.05f)
+    } else {
+        lerp(palette.surfaceHighest, Color.Black, 0.04f)
+    }
+
+    return if (palette.isDark) {
+        darkColorScheme(
+            primary = palette.accent,
+            onPrimary = palette.onAccent,
+            primaryContainer = primaryContainer,
+            onPrimaryContainer = onPrimaryContainer,
+            secondary = secondary,
+            onSecondary = onSecondary,
+            secondaryContainer = palette.secondaryButton,
+            onSecondaryContainer = palette.ink,
+            background = palette.background,
+            onBackground = palette.ink,
+            surface = palette.surface,
+            onSurface = palette.ink,
+            surfaceVariant = palette.surfaceHigh,
+            onSurfaceVariant = palette.muted,
+            surfaceContainerLowest = surfaceContainerLowest,
+            surfaceContainerLow = palette.surface,
+            surfaceContainer = palette.surfaceHigh,
+            surfaceContainerHigh = palette.surfaceHighest,
+            surfaceContainerHighest = surfaceContainerHighest,
+            outline = palette.borderStrong,
+            outlineVariant = palette.border,
+            error = palette.error,
+            errorContainer = palette.errorContainer,
+        )
+    } else {
+        lightColorScheme(
+            primary = palette.accent,
+            onPrimary = palette.onAccent,
+            primaryContainer = primaryContainer,
+            onPrimaryContainer = onPrimaryContainer,
+            secondary = secondary,
+            onSecondary = onSecondary,
+            secondaryContainer = palette.secondaryButton,
+            onSecondaryContainer = palette.ink,
+            background = palette.background,
+            onBackground = palette.ink,
+            surface = palette.surface,
+            onSurface = palette.ink,
+            surfaceVariant = palette.surfaceHigh,
+            onSurfaceVariant = palette.muted,
+            surfaceContainerLowest = surfaceContainerLowest,
+            surfaceContainerLow = palette.surface,
+            surfaceContainer = palette.surfaceHigh,
+            surfaceContainerHigh = palette.surfaceHighest,
+            surfaceContainerHighest = surfaceContainerHighest,
+            outline = palette.borderStrong,
+            outlineVariant = palette.border,
+            error = palette.error,
+            errorContainer = palette.errorContainer,
+        )
+    }
+}
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -133,10 +466,45 @@ internal fun StillTheme(
     content: @Composable () -> Unit,
 ) {
     val context = LocalContext.current
-    val effectiveMotion = motionEnabled && remember(context) { systemAnimationsEnabled(context) }
-    CompositionLocalProvider(LocalStillMotionEnabled provides effectiveMotion) {
+    val store = remember(context.applicationContext) { StillPreferencesStore.get(context.applicationContext) }
+    val themeConfig by store.themeConfig.collectAsState()
+    val playbackPreferences by store.playbackPreferences.collectAsState()
+    val systemDark = isSystemInDarkTheme()
+    val effectiveDark = when (themeConfig.mode) {
+        StillThemeMode.StillDark, StillThemeMode.Amoled -> true
+        StillThemeMode.Light -> false
+        StillThemeMode.System -> systemDark
+    }
+    val dynamicScheme = if (
+        themeConfig.accentSource == StillAccentSource.MaterialYou &&
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+    ) {
+        remember(context, effectiveDark) {
+            if (effectiveDark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+        }
+    } else {
+        null
+    }
+    val palette = remember(themeConfig, systemDark, dynamicScheme) {
+        generateStillPalette(
+            config = themeConfig,
+            systemDark = systemDark,
+            dynamicScheme = dynamicScheme,
+        )
+    }
+    val colorScheme = remember(palette) { toMaterialColorScheme(palette) }
+    val systemMotion = remember(context) { systemAnimationsEnabled(context) }
+    val effectiveMotion = motionEnabled && themeConfig.expressiveMotion && systemMotion
+
+    CompositionLocalProvider(
+        LocalStillPalette provides palette,
+        LocalStillThemeConfig provides themeConfig,
+        LocalStillMotionEnabled provides effectiveMotion,
+        LocalStillHapticsEnabled provides themeConfig.hapticsEnabled,
+        LocalStillPlaybackPreferences provides playbackPreferences,
+    ) {
         MaterialExpressiveTheme(
-            colorScheme = StillDarkColorScheme,
+            colorScheme = colorScheme,
             motionScheme = if (effectiveMotion) MotionScheme.expressive() else MotionScheme.standard(),
             content = content,
         )
@@ -169,12 +537,14 @@ internal fun StillIconButton(
     description: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
-    containerColor: Color = Color(0xD9162226),
+    containerColor: Color = LocalStillPalette.current.surfaceHigh.copy(alpha = 0.90f),
     size: Dp = 44.dp,
     border: Boolean = true,
     haptic: Boolean = false,
     content: @Composable () -> Unit,
 ) {
+    val palette = LocalStillPalette.current
+    val hapticsEnabled = LocalStillHapticsEnabled.current
     val interaction = remember { MutableInteractionSource() }
     val haptics = LocalHapticFeedback.current
     Box(
@@ -185,7 +555,7 @@ internal fun StillIconButton(
                 indication = null,
                 role = Role.Button,
                 onClick = {
-                    if (haptic) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    if (haptic && hapticsEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     onClick()
                 },
             ),
@@ -197,7 +567,7 @@ internal fun StillIconButton(
                 .size(size)
                 .clip(RoundedCornerShape(percent = 50))
                 .background(containerColor)
-                .then(if (border) Modifier.border(1.dp, StillColors.border, RoundedCornerShape(percent = 50)) else Modifier)
+                .then(if (border) Modifier.border(1.dp, palette.border, RoundedCornerShape(percent = 50)) else Modifier)
                 .semantics { contentDescription = description },
             contentAlignment = Alignment.Center,
         ) {
@@ -218,6 +588,8 @@ internal fun StillSplitButton(
     trailingIcon: Boolean = false,
     onClick: () -> Unit,
 ) {
+    val palette = LocalStillPalette.current
+    val hapticsEnabled = LocalStillHapticsEnabled.current
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
     val motion = LocalStillMotionEnabled.current
@@ -232,13 +604,15 @@ internal fun StillSplitButton(
         primary -> RoundedCornerShape(topStart = 22.dp, bottomStart = 22.dp, topEnd = innerRadius, bottomEnd = innerRadius)
         else -> RoundedCornerShape(topStart = innerRadius, bottomStart = innerRadius, topEnd = 22.dp, bottomEnd = 22.dp)
     }
-    val tint = if (primary) StillColors.onAccent else StillColors.ink
+    val tint = if (primary) palette.onAccent else palette.ink
+    val pressedPrimary = lerp(palette.accent, palette.onAccent, 0.16f)
+    val pressedSecondary = lerp(palette.secondaryButton, palette.ink, 0.10f)
     val bg by animateColorAsState(
         targetValue = when {
-            primary && pressed -> Color(0xFFAAD8CC)
-            primary -> StillColors.accent
-            pressed -> Color(0xFF334347)
-            else -> StillColors.secondaryButton
+            primary && pressed -> pressedPrimary
+            primary -> palette.accent
+            pressed -> pressedSecondary
+            else -> palette.secondaryButton
         },
         animationSpec = if (motion) StillMotion.colorEffect else tween(0),
         label = "Split button bg",
@@ -251,7 +625,7 @@ internal fun StillSplitButton(
                 indication = null,
                 role = Role.Button,
                 onClick = {
-                    if (primary) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    if (primary && hapticsEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     onClick()
                 },
             ),
@@ -262,19 +636,19 @@ internal fun StillSplitButton(
                 .stillSpringPress(interaction, pressedScale = 0.96f)
                 .clip(shape)
                 .background(bg)
-                .then(if (!primary) Modifier.border(1.dp, StillColors.border, shape) else Modifier)
+                .then(if (!primary) Modifier.border(1.dp, palette.border, shape) else Modifier)
                 .heightIn(min = 42.dp)
                 .padding(horizontal = 16.dp),
             horizontalArrangement = Arrangement.spacedBy(7.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (!trailingIcon) AlphaGlyph(glyph, tint, Modifier.size(17.dp), stroke = 2.1f)
+            if (!trailingIcon) StillIcon(glyph, tint, Modifier.size(17.dp))
             BasicText(
                 text,
                 style = TextStyle(color = tint, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold),
                 maxLines = 1,
             )
-            if (trailingIcon) AlphaGlyph(glyph, tint, Modifier.size(15.dp), stroke = 2.2f)
+            if (trailingIcon) StillIcon(glyph, tint, Modifier.size(15.dp))
         }
     }
 }
@@ -286,6 +660,7 @@ internal fun StillSectionHeader(
     trailing: String? = null,
     onTrailingClick: (() -> Unit)? = null,
 ) {
+    val palette = LocalStillPalette.current
     Row(
         modifier = modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
@@ -293,7 +668,7 @@ internal fun StillSectionHeader(
     ) {
         BasicText(
             title,
-            style = TextStyle(color = StillColors.ink, fontSize = 19.sp, fontWeight = FontWeight.SemiBold),
+            style = TextStyle(color = palette.ink, fontSize = 19.sp, fontWeight = FontWeight.SemiBold),
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
@@ -310,7 +685,7 @@ internal fun StillSectionHeader(
             BasicText(
                 trailing,
                 style = TextStyle(
-                    color = if (onTrailingClick != null) StillColors.accent else StillColors.muted,
+                    color = if (onTrailingClick != null) palette.accent else palette.muted,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.Medium,
                 ),
@@ -326,6 +701,7 @@ internal fun StillLoadingView(
     label: String = "Loading…",
     modifier: Modifier = Modifier,
 ) {
+    val palette = LocalStillPalette.current
     Column(
         modifier = modifier.fillMaxWidth().padding(vertical = 28.dp, horizontal = 20.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -333,11 +709,11 @@ internal fun StillLoadingView(
     ) {
         LoadingIndicator(
             modifier = Modifier.size(40.dp),
-            color = StillColors.accent,
+            color = palette.accent,
         )
         BasicText(
             label,
-            style = TextStyle(color = StillColors.muted, fontSize = 13.sp),
+            style = TextStyle(color = palette.muted, fontSize = 13.sp),
         )
     }
 }
@@ -351,19 +727,20 @@ internal fun StillStatusCard(
     modifier: Modifier = Modifier,
     isError: Boolean = false,
 ) {
+    val palette = LocalStillPalette.current
     Column(
         modifier = modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(StillSpacing.cardRadius))
-            .background(if (isError) StillColors.errorContainer.copy(alpha = 0.55f) else StillColors.surfaceHigh)
-            .border(1.dp, if (isError) StillColors.error.copy(alpha = 0.25f) else StillColors.border, RoundedCornerShape(StillSpacing.cardRadius))
+            .background(if (isError) palette.errorContainer.copy(alpha = 0.55f) else palette.surfaceHigh)
+            .border(1.dp, if (isError) palette.error.copy(alpha = 0.28f) else palette.border, RoundedCornerShape(StillSpacing.cardRadius))
             .padding(horizontal = 18.dp, vertical = 16.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         BasicText(
             title,
             style = TextStyle(
-                color = if (isError) StillColors.error else StillColors.ink,
+                color = if (isError) palette.error else palette.ink,
                 fontSize = 15.sp,
                 fontWeight = FontWeight.SemiBold,
             ),
@@ -371,7 +748,7 @@ internal fun StillStatusCard(
         if (!subtitle.isNullOrBlank()) {
             BasicText(
                 subtitle,
-                style = TextStyle(color = StillColors.muted, fontSize = 13.sp, lineHeight = 18.sp),
+                style = TextStyle(color = palette.muted, fontSize = 13.sp, lineHeight = 18.sp),
             )
         }
         if (actionLabel != null && onAction != null) {
@@ -388,22 +765,44 @@ internal fun StillChip(
     selected: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    enabled: Boolean = true,
 ) {
+    val palette = LocalStillPalette.current
     val interaction = remember { MutableInteractionSource() }
     val motion = LocalStillMotionEnabled.current
+    val hapticsEnabled = LocalStillHapticsEnabled.current
+    val haptics = LocalHapticFeedback.current
     val bg by animateColorAsState(
-        targetValue = if (selected) StillColors.accent else StillColors.surfaceHighest,
+        targetValue = when {
+            !enabled -> palette.surfaceHigh
+            selected -> palette.accent
+            else -> palette.surfaceHighest
+        },
         animationSpec = if (motion) StillMotion.colorEffect else tween(0),
         label = "Chip bg",
     )
-    val fg = if (selected) StillColors.onAccent else StillColors.ink
+    val fg = when {
+        !enabled -> palette.subtle
+        selected -> palette.onAccent
+        else -> palette.ink
+    }
     val shape = RoundedCornerShape(if (selected) 16.dp else 12.dp)
     Box(
         modifier = modifier
-            .stillSpringPress(interaction, pressedScale = 0.94f)
+            .then(if (enabled) Modifier.stillSpringPress(interaction, pressedScale = 0.94f) else Modifier)
             .clip(shape)
             .background(bg)
-            .clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = onClick)
+            .border(1.dp, if (selected && enabled) palette.accent else palette.border, shape)
+            .clickable(
+                enabled = enabled,
+                interactionSource = interaction,
+                indication = null,
+                role = Role.Button,
+                onClick = {
+                    if (hapticsEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onClick()
+                },
+            )
             .heightIn(min = 38.dp)
             .padding(horizontal = 14.dp, vertical = 8.dp),
         contentAlignment = Alignment.Center,
@@ -416,7 +815,79 @@ internal fun StillChip(
                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
             ),
             maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
+    }
+}
+
+@Composable
+internal fun <T> StillSegmentedGroup(
+    options: List<T>,
+    selected: T,
+    labelOf: (T) -> String,
+    onSelect: (T) -> Unit,
+    modifier: Modifier = Modifier,
+    isEnabled: (T) -> Boolean = { true },
+) {
+    val palette = LocalStillPalette.current
+    val motion = LocalStillMotionEnabled.current
+    val hapticsEnabled = LocalStillHapticsEnabled.current
+    val haptics = LocalHapticFeedback.current
+    Row(
+        modifier = modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        options.forEachIndexed { index, item ->
+            val active = item == selected
+            val enabled = isEnabled(item)
+            val startRadius = if (index == 0) 16.dp else 6.dp
+            val endRadius = if (index == options.lastIndex) 16.dp else 6.dp
+            val shape = RoundedCornerShape(
+                topStart = if (active) 16.dp else startRadius,
+                bottomStart = if (active) 16.dp else startRadius,
+                topEnd = if (active) 16.dp else endRadius,
+                bottomEnd = if (active) 16.dp else endRadius,
+            )
+            val bg by animateColorAsState(
+                targetValue = when {
+                    !enabled -> palette.surface
+                    active -> palette.accent
+                    else -> palette.surfaceHighest
+                },
+                animationSpec = if (motion) StillMotion.colorEffect else tween(0),
+                label = "Segment bg",
+            )
+            val fg = when {
+                !enabled -> palette.subtle
+                active -> palette.onAccent
+                else -> palette.ink
+            }
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 44.dp)
+                    .clip(shape)
+                    .background(bg)
+                    .border(1.dp, if (active && enabled) palette.accent else palette.border, shape)
+                    .clickable(enabled = enabled, role = Role.RadioButton) {
+                        if (hapticsEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onSelect(item)
+                    }
+                    .padding(horizontal = 8.dp, vertical = 10.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                BasicText(
+                    text = labelOf(item),
+                    style = TextStyle(
+                        color = fg,
+                        fontSize = 12.5.sp,
+                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                    ),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
     }
 }
 
@@ -428,13 +899,15 @@ internal fun StillSwitchRow(
     enabled: Boolean = true,
     onCheckedChange: (Boolean) -> Unit,
 ) {
+    val palette = LocalStillPalette.current
+    val hapticsEnabled = LocalStillHapticsEnabled.current
     val haptics = LocalHapticFeedback.current
     Row(
         Modifier
             .fillMaxWidth()
             .heightIn(min = 52.dp)
             .clickable(enabled = enabled, role = Role.Switch) {
-                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                if (hapticsEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                 onCheckedChange(!checked)
             }
             .padding(vertical = 4.dp),
@@ -445,7 +918,7 @@ internal fun StillSwitchRow(
             BasicText(
                 label,
                 style = TextStyle(
-                    color = if (enabled) StillColors.ink else StillColors.subtle,
+                    color = if (enabled) palette.ink else palette.subtle,
                     fontSize = 15.sp,
                     fontWeight = FontWeight.Medium,
                 ),
@@ -453,23 +926,23 @@ internal fun StillSwitchRow(
             if (!subtitle.isNullOrBlank()) {
                 BasicText(
                     subtitle,
-                    style = TextStyle(color = StillColors.muted, fontSize = 12.sp, lineHeight = 16.sp),
+                    style = TextStyle(color = palette.muted, fontSize = 12.sp, lineHeight = 16.sp),
                 )
             }
         }
         Switch(
             checked = checked,
             onCheckedChange = {
-                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                if (hapticsEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                 onCheckedChange(it)
             },
             enabled = enabled,
             colors = SwitchDefaults.colors(
-                checkedTrackColor = StillColors.accent,
-                checkedThumbColor = StillColors.onAccent,
-                uncheckedTrackColor = StillColors.surfaceHighest,
-                uncheckedThumbColor = StillColors.muted,
-                uncheckedBorderColor = StillColors.borderStrong,
+                checkedTrackColor = palette.accent,
+                checkedThumbColor = palette.onAccent,
+                uncheckedTrackColor = palette.surfaceHighest,
+                uncheckedThumbColor = palette.muted,
+                uncheckedBorderColor = palette.borderStrong,
             ),
         )
     }

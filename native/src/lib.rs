@@ -1,3 +1,4 @@
+pub mod anikoto;
 pub mod anilist;
 mod artwork;
 mod cache;

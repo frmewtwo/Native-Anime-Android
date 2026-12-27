@@ -127,6 +127,37 @@ internal object StillProgressPolicy {
         return migrated
     }
 
+    fun selectViewingHistory(rows: Iterable<EpisodeProgress>, limit: Int = 100): List<EpisodeProgress> {
+        val capped = limit.coerceIn(1, 500)
+        return rows
+            .asSequence()
+            .filter { isPlayableEpisodeKey(it.episodeKey) && (it.positionMs > 0L || it.completed) }
+            .sortedWith(
+                compareByDescending<EpisodeProgress> { it.updatedAtMs }
+                    .thenByDescending { it.episodeKey },
+            )
+            .take(capped)
+            .toList()
+    }
+
+    fun selectWatchlist(entries: Iterable<WatchlistEntry>, limit: Int = 100): List<WatchlistEntry> {
+        val capped = limit.coerceIn(1, 500)
+        val deduplicated = LinkedHashMap<Long, WatchlistEntry>()
+        for (entry in entries) {
+            if (entry.animeId <= 0L || entry.title.isBlank()) continue
+            val prev = deduplicated[entry.animeId]
+            if (prev == null || entry.addedAtMs >= prev.addedAtMs) {
+                deduplicated[entry.animeId] = entry
+            }
+        }
+        return deduplicated.values
+            .sortedWith(
+                compareByDescending<WatchlistEntry> { it.addedAtMs }
+                    .thenByDescending { it.animeId },
+            )
+            .take(capped)
+    }
+
     fun retainBoundedArtworkMappings(
         mappings: List<StoredArtworkMapping>,
         maxRows: Int = MAX_ARTWORK_MAPPINGS,
@@ -153,6 +184,31 @@ internal object StillProgressPolicy {
                     .thenByDescending { it.anilistId },
             )
             .take(maxRows)
+    }
+
+    const val SCHEMA_VERSION = 2
+
+    val WATCHLIST_TABLE_SQL = """
+        CREATE TABLE IF NOT EXISTS watchlist (
+            anime_id INTEGER PRIMARY KEY NOT NULL,
+            title TEXT NOT NULL,
+            cover_url TEXT,
+            format TEXT,
+            year INTEGER,
+            added_at_ms INTEGER NOT NULL
+        )
+    """.trimIndent()
+
+    const val WATCHLIST_INDEX_SQL =
+        "CREATE INDEX IF NOT EXISTS idx_watchlist_added ON watchlist (added_at_ms DESC, anime_id DESC)"
+
+    fun upgradeStatementsFor(oldVersion: Int, newVersion: Int): List<String> {
+        val statements = ArrayList<String>()
+        if (oldVersion < 2 && newVersion >= 2) {
+            statements += WATCHLIST_TABLE_SQL
+            statements += WATCHLIST_INDEX_SQL
+        }
+        return statements
     }
 }
 
@@ -208,10 +264,15 @@ internal class StillDatabase private constructor(context: Context) :
             )
             """.trimIndent(),
         )
+        db.execSQL(StillProgressPolicy.WATCHLIST_TABLE_SQL)
+        db.execSQL(StillProgressPolicy.WATCHLIST_INDEX_SQL)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        // Future schema migrations belong here; keep user progress intact across upgrades.
+        // Preserve existing episode_progress and artwork_mappings rows across schema upgrades.
+        for (statement in StillProgressPolicy.upgradeStatementsFor(oldVersion, newVersion)) {
+            db.execSQL(statement)
+        }
     }
 
     fun migrateLegacyPreferences(context: Context) {
@@ -430,6 +491,162 @@ internal class StillDatabase private constructor(context: Context) :
         }.getOrNull()
     }
 
+    fun markEpisodeCompleted(
+        episodeKey: String,
+        animeId: Long? = null,
+        title: String = "",
+        durationMs: Long = 0L,
+        completed: Boolean = true,
+    ) {
+        saveProgress(
+            episodeKey = episodeKey,
+            positionMs = if (completed) durationMs else 0L,
+            durationMs = durationMs,
+            animeId = animeId,
+            title = title,
+            completed = completed,
+        )
+    }
+
+    fun getViewingHistory(limit: Int = 100): List<EpisodeProgress> = runCatching {
+        val capped = limit.coerceIn(1, 500)
+        readableDatabase.rawQuery(
+            """
+            SELECT episode_key, anime_id, title, position_ms, duration_ms, completed, updated_at_ms
+            FROM episode_progress
+            WHERE length(trim(episode_key)) > 0
+              AND episode_key NOT LIKE 'fixture-%'
+              AND (position_ms > 0 OR completed = 1)
+            ORDER BY updated_at_ms DESC, episode_key DESC
+            LIMIT ?
+            """.trimIndent(),
+            arrayOf(capped.toString()),
+        ).use { cursor ->
+            val rows = ArrayList<EpisodeProgress>(cursor.count)
+            while (cursor.moveToNext()) {
+                rows += EpisodeProgress(
+                    episodeKey = cursor.getString(0),
+                    animeId = if (cursor.isNull(1)) null else cursor.getLong(1),
+                    title = cursor.getString(2),
+                    positionMs = cursor.getLong(3),
+                    durationMs = cursor.getLong(4),
+                    completed = cursor.getInt(5) != 0,
+                    updatedAtMs = cursor.getLong(6),
+                )
+            }
+            StillProgressPolicy.selectViewingHistory(rows, capped)
+        }
+    }.getOrDefault(emptyList())
+
+    fun removeHistoryEntry(episodeKey: String) {
+        if (episodeKey.isBlank()) return
+        runCatching {
+            val deleted = synchronized(dbWriteLock) {
+                writableDatabase.delete("episode_progress", "episode_key = ?", arrayOf(episodeKey))
+            }
+            if (deleted > 0) {
+                progressVersionFlow.update { it + 1L }
+            }
+        }.onFailure { error ->
+            Log.w(TAG, "Failed removing history entry", error)
+        }
+    }
+
+    fun clearHistory() {
+        runCatching {
+            val deleted = synchronized(dbWriteLock) {
+                writableDatabase.delete("episode_progress", "episode_key NOT LIKE 'fixture-%'", null)
+            }
+            if (deleted > 0) {
+                progressVersionFlow.update { it + 1L }
+            }
+        }.onFailure { error ->
+            Log.w(TAG, "Failed clearing viewing history", error)
+        }
+    }
+
+    fun isInWatchlist(animeId: Long): Boolean {
+        if (animeId <= 0L) return false
+        return runCatching {
+            readableDatabase.rawQuery(
+                "SELECT 1 FROM watchlist WHERE anime_id = ? LIMIT 1",
+                arrayOf(animeId.toString()),
+            ).use { cursor -> cursor.moveToFirst() }
+        }.getOrDefault(false)
+    }
+
+    fun toggleWatchlist(
+        animeId: Long,
+        title: String,
+        coverUrl: String? = null,
+        format: String? = null,
+        year: Int? = null,
+    ): Boolean {
+        if (animeId <= 0L || title.isBlank()) return false
+        return runCatching {
+            var added = false
+            synchronized(dbWriteLock) {
+                val db = writableDatabase
+                db.beginTransactionNonExclusive()
+                try {
+                    val exists = db.rawQuery(
+                        "SELECT 1 FROM watchlist WHERE anime_id = ? LIMIT 1",
+                        arrayOf(animeId.toString()),
+                    ).use { cursor -> cursor.moveToFirst() }
+                    if (exists) {
+                        db.delete("watchlist", "anime_id = ?", arrayOf(animeId.toString()))
+                        added = false
+                    } else {
+                        val values = ContentValues().apply {
+                            put("anime_id", animeId)
+                            put("title", title)
+                            if (!coverUrl.isNullOrBlank()) put("cover_url", coverUrl) else putNull("cover_url")
+                            if (!format.isNullOrBlank()) put("format", format) else putNull("format")
+                            if (year != null && year > 0) put("year", year) else putNull("year")
+                            put("added_at_ms", System.currentTimeMillis())
+                        }
+                        db.insertWithOnConflict("watchlist", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+                        added = true
+                    }
+                    db.setTransactionSuccessful()
+                } finally {
+                    db.endTransaction()
+                }
+            }
+            watchlistVersionFlow.update { it + 1L }
+            added
+        }.getOrElse { error ->
+            Log.w(TAG, "Failed toggling watchlist", error)
+            false
+        }
+    }
+
+    fun getWatchlist(limit: Int = 100): List<WatchlistEntry> = runCatching {
+        val capped = limit.coerceIn(1, 500)
+        readableDatabase.rawQuery(
+            """
+            SELECT anime_id, title, cover_url, format, year, added_at_ms
+            FROM watchlist
+            ORDER BY added_at_ms DESC, anime_id DESC
+            LIMIT ?
+            """.trimIndent(),
+            arrayOf(capped.toString()),
+        ).use { cursor ->
+            val entries = ArrayList<WatchlistEntry>(cursor.count)
+            while (cursor.moveToNext()) {
+                entries += WatchlistEntry(
+                    animeId = cursor.getLong(0),
+                    title = cursor.getString(1),
+                    coverUrl = if (cursor.isNull(2)) null else cursor.getString(2),
+                    format = if (cursor.isNull(3)) null else cursor.getString(3),
+                    year = if (cursor.isNull(4)) null else cursor.getInt(4),
+                    addedAtMs = cursor.getLong(5),
+                )
+            }
+            StillProgressPolicy.selectWatchlist(entries, capped)
+        }
+    }.getOrDefault(emptyList())
+
     fun saveArtworkMapping(mapping: StoredArtworkMapping) {
         if (mapping.anilistId <= 0L ||
             mapping.rulesVersion <= 0 ||
@@ -501,12 +718,15 @@ internal class StillDatabase private constructor(context: Context) :
     companion object {
         private const val TAG = "StillDatabase"
         private const val DATABASE_NAME = "still_local.db"
-        private const val DATABASE_VERSION = 1
+        private const val DATABASE_VERSION = StillProgressPolicy.SCHEMA_VERSION
         private const val LEGACY_PREFS = "playback_progress"
         private const val LEGACY_MIGRATED_KEY = StillProgressPolicy.LEGACY_MIGRATED_KEY
 
         private val progressVersionFlow = MutableStateFlow(0L)
         val progressVersion: StateFlow<Long> = progressVersionFlow
+
+        private val watchlistVersionFlow = MutableStateFlow(0L)
+        val watchlistVersion: StateFlow<Long> = watchlistVersionFlow
 
         private val writeExecutor = Executors.newSingleThreadExecutor { task ->
             Thread(task, "still-db-writer").apply { isDaemon = true }

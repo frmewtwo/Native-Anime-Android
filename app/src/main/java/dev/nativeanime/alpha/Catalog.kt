@@ -1,63 +1,80 @@
 package dev.nativeanime.alpha
 
-import android.text.Html
 import android.content.Context
-import androidx.activity.compose.BackHandler
+import android.text.Html
+import androidx.activity.compose.PredictiveBackHandler
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.displayCutoutPadding
-import androidx.compose.foundation.layout.ime
-import androidx.compose.foundation.layout.navigationBars
-import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.pager.HorizontalPager
-import androidx.compose.foundation.pager.rememberPagerState
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Switch
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.LoadingIndicator
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -67,21 +84,27 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
 import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -89,6 +112,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -102,25 +126,28 @@ import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.util.Locale
 import kotlin.math.abs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
-import kotlinx.coroutines.async
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.native_anime_core.AnimeSummary
+import uniffi.native_anime_core.Artwork
 import uniffi.native_anime_core.CatalogException
 import uniffi.native_anime_core.CoverImage
-import uniffi.native_anime_core.Artwork
 import uniffi.native_anime_core.Details
 import uniffi.native_anime_core.Discovery
+import uniffi.native_anime_core.RelatedAnime
 import uniffi.native_anime_core.Season
 import uniffi.native_anime_core.Titles
+import uniffi.native_anime_core.TrailerInfo
 import uniffi.native_anime_core.configureCatalogCache
 import uniffi.native_anime_core.loadAnime
 import uniffi.native_anime_core.loadArtwork
@@ -128,30 +155,48 @@ import uniffi.native_anime_core.loadDiscovery
 import uniffi.native_anime_core.loadPoster
 import uniffi.native_anime_core.searchAnime
 import uniffi.native_anime_core.setTmdbArtworkScope
-import uniffi.native_anime_core.validateTmdbToken
 
-private val background = alphaBackground
-private val panel = alphaPanel
-private val foreground = alphaInk
-private val secondary = alphaMuted
 internal val LocalCatalogBottomPadding = staticCompositionLocalOf { 0.dp }
+
+private enum class DetailsSegment(val label: String) {
+    Overview("Overview"),
+    Episodes("Episodes"),
+    Related("Related"),
+}
+
+@OptIn(ExperimentalSharedTransitionApi::class)
+@Composable
+private fun Modifier.stillSharedPosterBounds(key: Any): Modifier {
+    val sharedScope = LocalSharedTransitionScope.current
+    val animatedScope = LocalNavAnimatedContentScope.current
+    val motion = LocalStillMotionEnabled.current
+    if (!motion || sharedScope == null || animatedScope == null) return this
+    return with(sharedScope) {
+        this@stillSharedPosterBounds.sharedBounds(
+            sharedContentState = rememberSharedContentState(key = key),
+            animatedVisibilityScope = animatedScope,
+        )
+    }
+}
 
 @Composable
 internal fun CatalogApp() {
     val context = LocalContext.current
-    val credential = remember(context.applicationContext) { ArtworkCredential(context.applicationContext) }
+    val palette = LocalStillPalette.current
+    val themeConfig = LocalStillThemeConfig.current
+    val effectiveMotion = LocalStillMotionEnabled.current
+    val store = remember(context.applicationContext) {
+        StillPreferencesStore.get(context.applicationContext)
+    }
+    val cacheClearEpoch by store.cacheClearEpoch.collectAsState()
+    val credential = remember(context.applicationContext) {
+        ArtworkCredential(context.applicationContext)
+    }
     val scope = rememberCoroutineScope()
     val preferences = remember(context.applicationContext) {
         context.applicationContext.getSharedPreferences("appearance", Context.MODE_PRIVATE)
     }
-    var blurPreference by remember { mutableStateOf<Boolean?>(null) }
-    var motion by remember { mutableStateOf(true) }
-    LaunchedEffect(preferences) {
-        val saved = withContext(Dispatchers.IO) { preferences.getBoolean("blur", true) }
-        if (blurPreference == null) blurPreference = saved
-        motion = withContext(Dispatchers.IO) { preferences.getBoolean("motion", true) }
-    }
-    val blur = blurPreference ?: true
+
     var token by remember { mutableStateOf("") }
     var catalogReady by remember { mutableStateOf(false) }
     var tabHistory by rememberSaveable { mutableStateOf(arrayListOf(CatalogTab.Home.name)) }
@@ -159,11 +204,14 @@ internal fun CatalogApp() {
     var animeId by rememberSaveable { mutableStateOf<Long?>(null) }
     var watchFromHome by rememberSaveable { mutableStateOf(false) }
     var watchEpisodeFromHome by rememberSaveable { mutableStateOf<Int?>(null) }
+    var activePlayback by remember { mutableStateOf<PlaybackSessionRequest?>(null) }
+
     var query by rememberSaveable { mutableStateOf("") }
-    val search = remember(query) { CatalogSearch(query) }
+    val search = remember { CatalogSearch() }
     val homeListState = rememberLazyListState()
     val searchListState = rememberLazyListState()
     val tabState = rememberSaveableStateHolder()
+
     var connection by remember { mutableStateOf(ArtworkConnection.Off) }
     var enhancement by remember { mutableStateOf(false) }
     var validated by remember { mutableStateOf(false) }
@@ -179,8 +227,15 @@ internal fun CatalogApp() {
     val posters = remember(artworkToken) {
         VisiblePosters(artworkToken, scope, onError = reportArtworkError)
     }
+    LaunchedEffect(cacheClearEpoch) {
+        if (cacheClearEpoch > 0L) {
+            posters.clear()
+        }
+    }
+
     var home by remember { mutableStateOf<Discovery?>(null) }
     var homeError by remember { mutableStateOf(false) }
+    var homeLoading by remember { mutableStateOf(false) }
     var homeRetry by remember { mutableIntStateOf(0) }
 
     LaunchedEffect(credential) {
@@ -194,6 +249,7 @@ internal fun CatalogApp() {
         token = stored.first
         enhancement = stored.second
     }
+
     LaunchedEffect(token, enhancement, artworkRetry) {
         if (token.isBlank() || !enhancement) {
             connection = ArtworkConnection.Off
@@ -206,10 +262,12 @@ internal fun CatalogApp() {
         if (result == ArtworkConnection.Connected) validated = true
         if (result == ArtworkConnection.Rejected) validated = false
     }
+
     LaunchedEffect(catalogReady, homeRetry) {
-        if (!catalogReady || home != null) return@LaunchedEffect
+        if (!catalogReady) return@LaunchedEffect
         homeError = false
-        home = catalogCall {
+        homeLoading = true
+        val fetched = catalogCall {
             val today = LocalDate.now()
             val season = when (today.monthValue) {
                 in 1..3 -> Season.WINTER
@@ -219,7 +277,13 @@ internal fun CatalogApp() {
             }
             loadDiscovery(season, today.year.toUShort())
         }
-        homeError = home == null
+        if (fetched != null) {
+            home = fetched
+            homeError = false
+        } else if (home == null) {
+            homeError = true
+        }
+        homeLoading = false
     }
 
     val back: () -> Unit = {
@@ -231,150 +295,215 @@ internal fun CatalogApp() {
             tabHistory = ArrayList(tabHistory.dropLast(1))
         }
     }
-    BackHandler(animeId != null || tabHistory.size > 1, onBack = back)
-    val keyboardVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
-    val effectiveMotion = motion && LocalStillMotionEnabled.current
 
-    CatalogFrameRate {
-        CatalogBody(
-            keyboardVisible = keyboardVisible,
-            motion = motion,
-            blur = blur,
-            animeId = animeId,
-            tab = tab,
-            select = { selected ->
-                if (selected != tab) {
-                    tabHistory = ArrayList(tabHistory.filterNot { it == selected.name } + selected.name)
-                }
-            },
-        ) {
-            val detailsId = animeId
-            AnimatedContent(
-                targetState = detailsId to tab,
-                transitionSpec = {
-                    val detailsTransition = (initialState.first == null) != (targetState.first == null)
-                    when {
-                        !effectiveMotion -> EnterTransition.None togetherWith ExitTransition.None
-                        detailsTransition -> (
-                            fadeIn(tween(220)) + scaleIn(
-                                initialScale = 0.96f,
-                                animationSpec = tween(220),
-                            )
-                            ) togetherWith fadeOut(tween(180))
-                        else -> fadeIn(tween(180)) togetherWith fadeOut(tween(150))
+    var predictiveProgress by remember { mutableFloatStateOf(0f) }
+    PredictiveBackHandler(enabled = activePlayback == null && (animeId != null || tabHistory.size > 1)) { progress ->
+        try {
+            progress.collect { event ->
+                predictiveProgress = event.progress.coerceIn(0f, 1f)
+            }
+            predictiveProgress = 0f
+            back()
+        } catch (e: CancellationException) {
+            predictiveProgress = 0f
+            throw e
+        }
+    }
+
+    val keyboardVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(palette.background),
+    ) {
+        CatalogFrameRate {
+            CatalogBody(
+                keyboardVisible = keyboardVisible && activePlayback == null,
+                motion = themeConfig.expressiveMotion,
+                blur = themeConfig.blurEnabled,
+                animeId = animeId,
+                tab = tab,
+                select = { selected ->
+                    if (selected != tab) {
+                        tabHistory = ArrayList(tabHistory.filterNot { it == selected.name } + selected.name)
                     }
                 },
-                label = "Catalog destination transition",
-            ) { (activeDetailsId, activeTab) ->
-                if (activeDetailsId != null) {
-                    if (catalogReady) DetailsScreen(
-                        id = activeDetailsId.toUInt(),
-                        token = artworkToken,
-                        onArtworkError = reportArtworkError,
-                        startWatching = watchFromHome,
-                        initialEpisode = watchEpisodeFromHome,
-                        back = back,
-                        blur = blur,
-                        open = {
-                            watchFromHome = false
-                            watchEpisodeFromHome = null
-                            animeId = it.toLong()
-                        },
-                        rememberPoster = { id, url -> posters.cache(id, url) },
-                    )
-                } else tabState.SaveableStateProvider(activeTab.name) {
-                    when (activeTab) {
-                    CatalogTab.Home -> HomeScreen(
-                        home = home,
-                        error = homeError,
-                        retry = { homeRetry++ },
-                        token = artworkToken,
-                        posters = posters,
-                        state = homeListState,
-                        watch = { id, episodeNumber ->
-                            watchFromHome = true
-                            watchEpisodeFromHome = episodeNumber
-                            animeId = id.toLong()
-                        },
-                        open = { id ->
-                            watchFromHome = false
-                            watchEpisodeFromHome = null
-                            animeId = id.toLong()
-                        },
-                    )
-                    CatalogTab.Search -> if (catalogReady) {
-                        SearchScreen(
-                            query = query,
-                            onQuery = { query = it.take(160) },
-                            search = search,
-                            exploration = home?.trending?.media.orEmpty(),
-                            posters = posters,
-                            list = searchListState,
-                        ) {
-                            watchFromHome = false
-                            watchEpisodeFromHome = null
-                            animeId = it.toLong()
+            ) {
+                val detailsId = animeId
+                val backTransformModifier = if (effectiveMotion && predictiveProgress > 0f) {
+                    Modifier.graphicsLayer {
+                        val s = 1f - predictiveProgress * 0.055f
+                        scaleX = s
+                        scaleY = s
+                        translationX = predictiveProgress * 22.dp.toPx()
+                        alpha = (1f - predictiveProgress * 0.14f).coerceIn(0.8f, 1f)
+                    }
+                } else {
+                    Modifier
+                }
+
+                AnimatedContent(
+                    targetState = detailsId to tab,
+                    modifier = backTransformModifier,
+                    transitionSpec = {
+                        val detailsTransition = (initialState.first == null) != (targetState.first == null)
+                        when {
+                            !effectiveMotion -> EnterTransition.None togetherWith ExitTransition.None
+                            detailsTransition -> (
+                                fadeIn(tween(240)) + scaleIn(
+                                    initialScale = 0.96f,
+                                    animationSpec = tween(240),
+                                )
+                                ) togetherWith fadeOut(tween(180))
+                            else -> fadeIn(tween(190)) togetherWith fadeOut(tween(150))
+                        }
+                    },
+                    label = "Catalog destination transition",
+                ) { (activeDetailsId, activeTab) ->
+                    CompositionLocalProvider(LocalNavAnimatedContentScope provides this) {
+                        if (activeDetailsId != null) {
+                            if (catalogReady) DetailsScreen(
+                                id = activeDetailsId.toUInt(),
+                                token = artworkToken,
+                                onArtworkError = reportArtworkError,
+                                startWatching = watchFromHome,
+                                initialEpisode = watchEpisodeFromHome,
+                                back = back,
+                                blur = themeConfig.blurEnabled,
+                                cacheClearEpoch = cacheClearEpoch,
+                                open = {
+                                    watchFromHome = false
+                                    watchEpisodeFromHome = null
+                                    animeId = it.toLong()
+                                },
+                                launchPlayback = { request ->
+                                    activePlayback = request
+                                },
+                                rememberPoster = { id, url -> posters.cache(id, url) },
+                            )
+                        } else tabState.SaveableStateProvider(activeTab.name) {
+                            when (activeTab) {
+                                CatalogTab.Home -> HomeScreen(
+                                    home = home,
+                                    loading = homeLoading,
+                                    error = homeError,
+                                    retry = { homeRetry++ },
+                                    token = artworkToken,
+                                    cacheClearEpoch = cacheClearEpoch,
+                                    posters = posters,
+                                    state = homeListState,
+                                    watch = { id, episodeNumber ->
+                                        watchFromHome = true
+                                        watchEpisodeFromHome = episodeNumber
+                                        animeId = id.toLong()
+                                    },
+                                    open = { id ->
+                                        watchFromHome = false
+                                        watchEpisodeFromHome = null
+                                        animeId = id.toLong()
+                                    },
+                                )
+                                CatalogTab.Search -> if (catalogReady) {
+                                    SearchScreen(
+                                        query = query,
+                                        onQuery = { query = it.take(160) },
+                                        search = search,
+                                        exploration = home?.trending?.media.orEmpty(),
+                                        posters = posters,
+                                        list = searchListState,
+                                        blur = themeConfig.blurEnabled,
+                                        open = {
+                                            watchFromHome = false
+                                            watchEpisodeFromHome = null
+                                            animeId = it.toLong()
+                                        },
+                                    )
+                                }
+                                CatalogTab.Settings -> AlphaSettings(
+                                    configured = token.isNotEmpty(),
+                                    connection = connection,
+                                    saving = savingCredential,
+                                    enhancement = enhancement,
+                                    onRetry = { artworkRetry++ },
+                                    setEnhancement = { enabled ->
+                                        enhancement = enabled
+                                        if (!enabled) {
+                                            connection = ArtworkConnection.Off
+                                            validated = false
+                                        }
+                                        preferences.edit().putBoolean("tmdb_enhanced", enabled).apply()
+                                    },
+                                    blur = themeConfig.blurEnabled,
+                                    onBlur = { enabled -> store.setBlurEnabled(enabled) },
+                                    motion = themeConfig.expressiveMotion,
+                                    onMotion = { enabled -> store.setExpressiveMotion(enabled) },
+                                    onToken = onToken@{ value ->
+                                        if (savingCredential) return@onToken null
+                                        savingCredential = true
+                                        run {
+                                            val previous = connection
+                                            try {
+                                                val status = if (value.isEmpty()) ArtworkConnection.Off else checkArtworkCredential(value)
+                                                if (value.isEmpty() || status == ArtworkConnection.Connected) {
+                                                    withContext(Dispatchers.IO) {
+                                                        credential.save(value)
+                                                        setTmdbArtworkScope(credential.scope())
+                                                    }
+                                                    token = value
+                                                    enhancement = value.isNotEmpty()
+                                                    validated = value.isNotEmpty()
+                                                    preferences.edit().putBoolean("tmdb_enhanced", enhancement).apply()
+                                                    connection = status
+                                                } else {
+                                                    connection = previous
+                                                }
+                                                status.message
+                                            } catch (error: CancellationException) {
+                                                throw error
+                                            } catch (_: Exception) {
+                                                connection = previous
+                                                "Could not save the artwork credential"
+                                            } finally {
+                                                savingCredential = false
+                                            }
+                                        }
+                                    },
+                                )
+                            }
                         }
                     }
-                    CatalogTab.Settings -> AlphaSettings(
-                        configured = token.isNotEmpty(),
-                        connection = connection,
-                        saving = savingCredential,
-                        enhancement = enhancement,
-                        onRetry = { artworkRetry++ },
-                        setEnhancement = { enabled ->
-                            enhancement = enabled
-                            if (!enabled) {
-                                connection = ArtworkConnection.Off
-                                validated = false
-                            }
-                            preferences.edit().putBoolean("tmdb_enhanced", enabled).apply()
-                        },
-                        blur = blur,
-                        onBlur = { enabled ->
-                            blurPreference = enabled
-                            preferences.edit().putBoolean("blur", enabled).apply()
-                        },
-                        motion = motion,
-                        onMotion = { enabled ->
-                            motion = enabled
-                            preferences.edit().putBoolean("motion", enabled).apply()
-                        },
-                        onToken = onToken@{ value ->
-                            if (savingCredential) return@onToken null
-                            savingCredential = true
-                            run {
-                                val previous = connection
-                                try {
-                                    val status = if (value.isEmpty()) ArtworkConnection.Off else checkArtworkCredential(value)
-                                    if (value.isEmpty() || status == ArtworkConnection.Connected) {
-                                        withContext(Dispatchers.IO) {
-                                            credential.save(value)
-                                            setTmdbArtworkScope(credential.scope())
-                                        }
-                                        token = value
-                                        enhancement = value.isNotEmpty()
-                                        validated = value.isNotEmpty()
-                                        preferences.edit().putBoolean("tmdb_enhanced", enhancement).apply()
-                                        connection = status
-                                    } else {
-                                        connection = previous
-                                    }
-                                    status.message
-                                } catch (error: CancellationException) {
-                                    throw error
-                                } catch (_: Exception) {
-                                    connection = previous
-                                    "Could not save the artwork credential"
-                                } finally {
-                                    savingCredential = false
-                                }
-                            }
-                        },
-                    )
                 }
             }
         }
+
+        AnimatedVisibility(
+            visible = activePlayback != null,
+            enter = if (effectiveMotion) {
+                fadeIn(tween(220)) + scaleIn(
+                    initialScale = 0.98f,
+                    animationSpec = spring(dampingRatio = 0.88f, stiffness = 420f),
+                )
+            } else {
+                EnterTransition.None
+            },
+            exit = if (effectiveMotion) {
+                fadeOut(tween(190)) + scaleOut(targetScale = 0.98f, animationSpec = tween(190))
+            } else {
+                ExitTransition.None
+            },
+        ) {
+            val request = activePlayback
+            if (request != null) {
+                PlaybackScreen(
+                    request = request,
+                    close = {
+                        activePlayback = null
+                        watchFromHome = false
+                        watchEpisodeFromHome = null
+                    },
+                )
+            }
         }
     }
 }
@@ -390,6 +519,7 @@ private fun CatalogBody(
     select: (CatalogTab) -> Unit,
     content: @Composable () -> Unit,
 ) {
+    val palette = LocalStillPalette.current
     val navigationVisible = animeId == null && !keyboardVisible
     val hazeState = rememberHazeState()
     val density = LocalDensity.current
@@ -404,7 +534,7 @@ private fun CatalogBody(
     Box(
         Modifier
             .fillMaxSize()
-            .background(background)
+            .background(palette.background)
             .imePadding()
             .semantics { testTagsAsResourceId = true },
     ) {
@@ -447,6 +577,10 @@ private class VisiblePosters(
 
     private val values = mutableStateMapOf<UInt, Entry>()
     private val pending = mutableMapOf<UInt, Pending>()
+
+    fun clear() {
+        values.clear()
+    }
 
     fun cache(id: UInt, url: String?) {
         val retryAt = if (url == null) elapsedMillis() + 24 * 60 * 60 * 1_000L else null
@@ -520,125 +654,186 @@ private class VisiblePosters(
             }
         }
     }
-
 }
 
-private fun parseEpisodeNumber(episodeKey: String, animeId: Long): Int? =
-    episodeKey.removePrefix("al-$animeId-ep-").toIntOrNull()
+private fun parseEpisodeNumber(episodeKey: String, animeId: Long): Int? {
+    val suffix = episodeKey.removePrefix("al-$animeId-ep-")
+    if (suffix == episodeKey) return null
+    return suffix.substringBefore('-').toIntOrNull()
+}
 
 @Composable
 private fun HomeScreen(
     home: Discovery?,
+    loading: Boolean,
     error: Boolean,
     retry: () -> Unit,
     token: String,
+    cacheClearEpoch: Long,
     posters: VisiblePosters,
     state: LazyListState,
     watch: (UInt, Int?) -> Unit,
     open: (UInt) -> Unit,
 ) {
     val context = LocalContext.current
+    val palette = LocalStillPalette.current
+    val themeConfig = LocalStillThemeConfig.current
     val progressVersion by StillDatabase.progressVersion.collectAsState()
+    val watchlistVersion by StillDatabase.watchlistVersion.collectAsState()
     var continueItems by remember { mutableStateOf<List<EpisodeProgress>>(emptyList()) }
+    var watchlistItems by remember { mutableStateOf<List<WatchlistEntry>>(emptyList()) }
+
     LaunchedEffect(context, progressVersion) {
         continueItems = withContext(Dispatchers.IO) {
             StillDatabase.get(context).continueWatching(12)
         }
     }
+    LaunchedEffect(context, watchlistVersion) {
+        watchlistItems = withContext(Dispatchers.IO) {
+            StillDatabase.get(context).getWatchlist(24)
+        }
+    }
+
     val featuredList = remember(home) {
         val pool = home?.trending?.media.orEmpty().ifEmpty { home?.seasonal?.media.orEmpty() }
         pool.distinctBy { it.id }.take(5)
     }
+
     HintDuringScroll(state)
-    LazyColumn(
-        state = state,
-        contentPadding = PaddingValues(bottom = LocalCatalogBottomPadding.current),
-        verticalArrangement = Arrangement.spacedBy(20.dp),
-    ) {
-        item("hero", contentType = "hero") {
-            HomeHeroCarousel(
-                featuredList = featuredList,
-                token = token,
-                progressVersion = progressVersion,
-                watch = watch,
-                open = open,
+    Box(Modifier.fillMaxSize()) {
+        if (themeConfig.ambientGlow) {
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .height(340.dp)
+                    .background(
+                        Brush.verticalGradient(
+                            0f to palette.accent.copy(alpha = if (palette.isDark) 0.14f else 0.10f),
+                            0.65f to palette.accent.copy(alpha = 0.04f),
+                            1f to Color.Transparent,
+                        ),
+                    ),
             )
         }
-        if (continueItems.isNotEmpty()) {
-            item("continue-watching", contentType = "continue-shelf") {
-                ContinueWatchingShelf(
-                    items = continueItems,
-                    onResume = { entry ->
-                        val id = entry.animeId ?: return@ContinueWatchingShelf
-                        val ep = parseEpisodeNumber(entry.episodeKey, id)
-                        watch(id.toUInt(), ep)
-                    },
-                    onDetails = { entry ->
-                        entry.animeId?.let { open(it.toUInt()) }
-                    },
+
+        LazyColumn(
+            state = state,
+            contentPadding = PaddingValues(bottom = LocalCatalogBottomPadding.current),
+            verticalArrangement = Arrangement.spacedBy(22.dp),
+        ) {
+            item("hero", contentType = "hero") {
+                HomeHeroShowcase(
+                    featuredList = featuredList,
+                    loading = loading && home == null,
+                    token = token,
+                    cacheClearEpoch = cacheClearEpoch,
+                    progressVersion = progressVersion,
+                    onRefresh = retry,
+                    watch = watch,
+                    open = open,
                 )
             }
-        }
-        if (home == null) {
-            item("loading", contentType = "status") { Loading(error, retry) }
-        } else {
-            item("trending", contentType = "shelf") { Shelf("Trending anime", home.trending.media, posters, open) }
-            item("seasonal", contentType = "shelf") { Shelf("This season", home.seasonal.media, posters, open) }
+            if (continueItems.isNotEmpty()) {
+                item("continue-watching", contentType = "continue-shelf") {
+                    ContinueWatchingShelf(
+                        items = continueItems,
+                        onResume = { entry ->
+                            val id = entry.animeId ?: return@ContinueWatchingShelf
+                            val ep = parseEpisodeNumber(entry.episodeKey, id)
+                            watch(id.toUInt(), ep)
+                        },
+                        onDetails = { entry ->
+                            entry.animeId?.let { open(it.toUInt()) }
+                        },
+                    )
+                }
+            }
+            if (watchlistItems.isNotEmpty()) {
+                item("watchlist", contentType = "watchlist-shelf") {
+                    WatchlistShelf(
+                        entries = watchlistItems,
+                        open = open,
+                    )
+                }
+            }
+            if (home == null) {
+                if (error) {
+                    item("error", contentType = "status") { Loading(error = true, retry = retry) }
+                } else {
+                    item("skeleton-trending", contentType = "skeleton") { ShelfSkeleton("Trending anime") }
+                    item("skeleton-seasonal", contentType = "skeleton") { ShelfSkeleton("This season") }
+                }
+            } else {
+                item("trending", contentType = "shelf") {
+                    Shelf("Trending anime", home.trending.media, posters, open)
+                }
+                item("seasonal", contentType = "shelf") {
+                    Shelf("This season", home.seasonal.media, posters, open)
+                }
+            }
         }
     }
 }
 
 @Composable
-private fun HomeHeroCarousel(
+private fun HomeHeroShowcase(
     featuredList: List<AnimeSummary>,
+    loading: Boolean,
     token: String,
+    cacheClearEpoch: Long,
     progressVersion: Long,
+    onRefresh: () -> Unit,
     watch: (UInt, Int?) -> Unit,
     open: (UInt) -> Unit,
 ) {
     val context = LocalContext.current
+    val palette = LocalStillPalette.current
+    val haptics = LocalHapticFeedback.current
+    val hapticsEnabled = LocalStillHapticsEnabled.current
+    val effectiveMotion = LocalStillMotionEnabled.current
     val screen = LocalConfiguration.current
     val isLandscape = screen.screenWidthDp > screen.screenHeightDp
-    val heroHeight = if (isLandscape) {
-        (screen.screenHeightDp * 0.72f).dp.coerceIn(220.dp, 320.dp)
+    val artworkHeight = if (isLandscape) {
+        (screen.screenHeightDp * 0.44f).dp.coerceIn(170.dp, 240.dp)
     } else {
-        (screen.screenHeightDp * 0.55f).dp.coerceIn(380.dp, 540.dp)
+        (screen.screenHeightDp * 0.37f).dp.coerceIn(240.dp, 360.dp)
     }
-    val effectiveMotion = LocalStillMotionEnabled.current
-    val enhancements = remember(token) { mutableStateMapOf<UInt, Artwork>() }
-    val failedBanners = remember(featuredList) { mutableStateMapOf<UInt, Boolean>() }
+
+    val enhancements = remember(token, cacheClearEpoch) { mutableStateMapOf<UInt, Artwork>() }
+    val failedBanners = remember(featuredList, cacheClearEpoch) { mutableStateMapOf<UInt, Boolean>() }
+    var activeIndex by rememberSaveable(featuredList.size) { mutableIntStateOf(0) }
 
     if (featuredList.isEmpty()) {
-        Box(
-            Modifier
-                .fillMaxWidth()
-                .height(heroHeight),
-        ) {
+        Column(Modifier.fillMaxWidth()) {
             Box(
                 Modifier
-                    .matchParentSize()
+                    .fillMaxWidth()
+                    .height(artworkHeight)
                     .background(
                         Brush.verticalGradient(
-                            0f to Color(0xA60D1417),
-                            0.45f to Color(0xFF172125),
-                            1f to background,
+                            0f to palette.surfaceHigh,
+                            0.7f to palette.surface,
+                            1f to palette.background,
                         ),
                     ),
-            )
-            HomeBrandHeader(
-                Modifier
-                    .fillMaxWidth()
-                    .statusBarsPadding()
-                    .displayCutoutPadding()
-                    .padding(start = 20.dp, end = 20.dp, top = 8.dp)
-                    .align(Alignment.TopStart),
-            )
+            ) {
+                HomeBrandHeader(
+                    refreshing = loading,
+                    onRefresh = onRefresh,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .statusBarsPadding()
+                        .displayCutoutPadding()
+                        .padding(start = 20.dp, end = 12.dp, top = 8.dp)
+                        .align(Alignment.TopStart),
+                )
+            }
         }
         return
     }
 
-    val pagerState = rememberPagerState(pageCount = { featuredList.size })
-    val activeFeatured = featuredList[pagerState.currentPage.coerceIn(0, featuredList.lastIndex)]
+    val safeIndex = activeIndex.coerceIn(0, featuredList.lastIndex)
+    val activeFeatured = featuredList[safeIndex]
     var activeResume by remember(activeFeatured.id) { mutableStateOf<EpisodeProgress?>(null) }
 
     LaunchedEffect(activeFeatured.id, progressVersion) {
@@ -647,9 +842,9 @@ private fun HomeHeroCarousel(
         }
     }
 
-    LaunchedEffect(activeFeatured.id, token) {
+    LaunchedEffect(activeFeatured.id, token, cacheClearEpoch) {
         if (token.isBlank() || enhancements.containsKey(activeFeatured.id)) return@LaunchedEffect
-        delay(250)
+        delay(220)
         catalogCall { loadArtwork(loadAnime(activeFeatured.id), token) }?.let { artwork ->
             enhancements[activeFeatured.id] = artwork
         }
@@ -664,76 +859,144 @@ private fun HomeHeroCarousel(
         else -> "Watch"
     }
 
-    Box(
-        Modifier
-            .fillMaxWidth()
-            .height(heroHeight),
-    ) {
-        // Layer 1: HorizontalPager containing artwork only with subtle parallax & crossfade.
-        HorizontalPager(
-            state = pagerState,
-            modifier = Modifier.matchParentSize(),
-            beyondViewportPageCount = 1,
-            key = { featuredList[it].id.toLong() },
-        ) { page ->
-            val item = featuredList[page]
-            val bannerFailed = failedBanners[item.id] == true
-            val safeBanner = item.bannerImage?.takeIf { !bannerFailed && it.startsWith("https://") }
-            val cover = item.coverImage?.best()
-            val pageOffset = ((pagerState.currentPage - page) + pagerState.currentPageOffsetFraction)
-                .coerceIn(-1f, 1f)
-            Box(Modifier.fillMaxSize().clipToBounds()) {
-                LayeredArtwork(
-                    base = safeBanner ?: cover,
-                    enhancement = enhancements[item.id]?.backdrop,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .graphicsLayer {
-                            scaleX = 1.12f
-                            scaleY = 1.12f
-                            translationX = pageOffset * size.width * 0.08f
-                            alpha = (1f - abs(pageOffset) * 0.25f).coerceIn(0.45f, 1f)
-                        },
-                    baseScale = ContentScale.Crop,
-                    baseAlignment = Alignment.TopCenter,
-                    onBaseError = {
-                        if (safeBanner != null) failedBanners[item.id] = true
-                    },
-                )
+    fun stepFeatured(delta: Int) {
+        if (featuredList.size <= 1) return
+        val next = (safeIndex + delta + featuredList.size) % featuredList.size
+        if (next != safeIndex) {
+            if (hapticsEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            activeIndex = next
+        }
+    }
+
+    val swipeModifier = if (featuredList.size > 1) {
+        Modifier.pointerInput(featuredList.size, safeIndex) {
+            val touchSlop = viewConfiguration.touchSlop
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                var totalDx = 0f
+                var totalDy = 0f
+                var horizontalLocked = false
+                while (true) {
+                    val event = awaitPointerEvent()
+                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                    if (!change.pressed) {
+                        if (horizontalLocked && abs(totalDx) > 48.dp.toPx()) {
+                            stepFeatured(if (totalDx < 0f) 1 else -1)
+                        }
+                        break
+                    }
+                    totalDx = change.position.x - down.position.x
+                    totalDy = change.position.y - down.position.y
+                    if (!horizontalLocked) {
+                        if (abs(totalDy) > touchSlop && abs(totalDy) >= abs(totalDx)) {
+                            // Yield immediately to vertical Home LazyColumn scrolling.
+                            break
+                        }
+                        if (abs(totalDx) > touchSlop && abs(totalDx) > abs(totalDy) * 1.25f) {
+                            horizontalLocked = true
+                        }
+                    }
+                    if (horizontalLocked) {
+                        change.consume()
+                    }
+                }
             }
         }
+    } else {
+        Modifier
+    }
 
-        // Layer 2: Stationary gradient scrims (status bar protection + bottom background blend).
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(swipeModifier),
+    ) {
+        // Layer A & B & C: Single-active-artwork stage with stationary brand header & vertical fade into background.
         Box(
             Modifier
-                .matchParentSize()
-                .background(
-                    Brush.verticalGradient(
-                        0f to Color(0xA60D1417),
-                        0.28f to Color(0x1A0D1417),
-                        0.56f to Color(0x5812181B),
-                        0.84f to Color(0xE012181B),
-                        1f to background,
+                .fillMaxWidth()
+                .height(artworkHeight),
+        ) {
+            AnimatedContent(
+                targetState = activeFeatured,
+                transitionSpec = {
+                    if (effectiveMotion) {
+                        (
+                            fadeIn(tween(340)) + scaleIn(
+                                initialScale = 1.04f,
+                                animationSpec = tween(420),
+                            )
+                            ) togetherWith fadeOut(tween(240))
+                    } else {
+                        EnterTransition.None togetherWith ExitTransition.None
+                    }
+                },
+                label = "Home hero artwork crossfade",
+            ) { item ->
+                val bannerFailed = failedBanners[item.id] == true
+                val safeBanner = item.bannerImage?.takeIf { !bannerFailed && it.startsWith("https://") }
+                val cover = item.coverImage?.best()
+                val backdrop = enhancements[item.id]?.backdrop
+                if (safeBanner == null && cover == null && backdrop == null) {
+                    Box(
+                        Modifier
+                            .fillMaxSize()
+                            .background(
+                                Brush.verticalGradient(
+                                    0f to palette.surfaceHighest,
+                                    1f to palette.background,
+                                ),
+                            ),
+                    )
+                } else {
+                    LayeredArtwork(
+                        base = safeBanner ?: cover,
+                        enhancement = backdrop,
+                        modifier = Modifier.fillMaxSize(),
+                        baseScale = ContentScale.Crop,
+                        baseAlignment = Alignment.TopCenter,
+                        onBaseError = {
+                            if (safeBanner != null) failedBanners[item.id] = true
+                        },
+                    )
+                }
+            }
+
+            // Top status bar scrim + clean vertical dissolve into palette.background.
+            Box(
+                Modifier
+                    .matchParentSize()
+                    .background(
+                        Brush.verticalGradient(
+                            0f to Color(0x990B1012),
+                            0.28f to Color.Transparent,
+                            0.62f to palette.background.copy(alpha = 0.55f),
+                            0.88f to palette.background.copy(alpha = 0.92f),
+                            1f to palette.background,
+                        ),
                     ),
-                ),
-        )
+            )
 
-        // Layer 3: Stationary foreground (fixed brand bar + animated active title/metadata + anchored actions).
-        HomeBrandHeader(
-            Modifier
-                .fillMaxWidth()
-                .statusBarsPadding()
-                .displayCutoutPadding()
-                .padding(start = 20.dp, end = 20.dp, top = 8.dp)
-                .align(Alignment.TopStart),
-        )
+            // A: Stationary brand bar — never moves horizontally.
+            HomeBrandHeader(
+                refreshing = loading,
+                onRefresh = onRefresh,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .statusBarsPadding()
+                    .displayCutoutPadding()
+                    .padding(start = 20.dp, end = 12.dp, top = 8.dp)
+                    .align(Alignment.TopStart),
+            )
+        }
 
+        // D & E & F: Separate title, metadata, actions BELOW the artwork (never overlaid on top of artwork).
         Column(
-            Modifier
+            modifier = Modifier
                 .fillMaxWidth()
-                .align(Alignment.BottomStart)
-                .padding(start = 20.dp, end = 20.dp, bottom = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+                .background(palette.background)
+                .padding(start = 20.dp, end = 20.dp, top = 4.dp, bottom = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             AnimatedContent(
                 targetState = activeFeatured,
@@ -759,9 +1022,18 @@ private fun HomeHeroCarousel(
                     genres = featured.genres,
                 )
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Box(Modifier.fillMaxWidth().heightIn(min = if (logo == null) 0.dp else 60.dp)) {
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = if (logo == null) 0.dp else 56.dp),
+                    ) {
                         if (!logoLoaded) {
-                            Label(featured.title.display(), size = 30, maxLines = 2, weight = FontWeight.SemiBold)
+                            Label(
+                                text = featured.title.display(),
+                                size = if (isLandscape) 24 else 28,
+                                maxLines = 2,
+                                weight = FontWeight.SemiBold,
+                            )
                         }
                         if (logo != null) AsyncImage(
                             model = ImageRequest.Builder(LocalContext.current)
@@ -771,64 +1043,82 @@ private fun HomeHeroCarousel(
                                 .crossfade(160)
                                 .build(),
                             contentDescription = if (logoLoaded) featured.title.display() else null,
-                            modifier = Modifier.fillMaxWidth(.78f).height(60.dp).graphicsLayer {
-                                alpha = if (logoLoaded) 1f else 0f
-                            },
+                            modifier = Modifier
+                                .fillMaxWidth(.76f)
+                                .height(56.dp)
+                                .graphicsLayer { alpha = if (logoLoaded) 1f else 0f },
                             contentScale = ContentScale.Fit,
                             alignment = Alignment.BottomStart,
                             onSuccess = { logoLoaded = true },
                             onError = { logoLoaded = false },
                         )
                     }
-                    if (metadata.isNotEmpty()) Label(metadata, size = 13, muted = true)
+                    if (metadata.isNotEmpty()) {
+                        Label(metadata, size = 13, muted = true, maxLines = 1)
+                    }
                 }
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                val canWatch = (activeFeatured.episodes ?: 0u) > 0u
-                if (canWatch) {
+            // Actions BELOW artwork — decoupled from anime.episodes != null.
+            val canWatch = activeFeatured.status?.equals("NOT_YET_RELEASED", ignoreCase = true) != true
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (canWatch) {
+                        StillSplitButton(
+                            text = activeWatchLabel,
+                            glyph = AlphaIcon.Play,
+                            primary = true,
+                            solo = false,
+                            onClick = { watch(activeFeatured.id, activeResumeEpisode) },
+                        )
+                    }
                     StillSplitButton(
-                        text = activeWatchLabel,
-                        glyph = AlphaIcon.Play,
-                        primary = true,
-                        solo = false,
-                        onClick = { watch(activeFeatured.id, activeResumeEpisode) },
+                        text = "Details",
+                        glyph = AlphaIcon.Right,
+                        primary = !canWatch,
+                        solo = !canWatch,
+                        trailingIcon = true,
+                        onClick = { open(activeFeatured.id) },
                     )
                 }
-                StillSplitButton(
-                    text = "Details",
-                    glyph = AlphaIcon.Right,
-                    primary = !canWatch,
-                    solo = !canWatch,
-                    trailingIcon = true,
-                    onClick = { open(activeFeatured.id) },
-                )
-            }
 
-            // Layer 4: Independent capsule dot/pill indicators positioned cleanly below actions.
-            if (featuredList.size > 1) {
-                Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(percent = 50))
-                        .background(Color(0x660E1518))
-                        .padding(horizontal = 9.dp, vertical = 5.dp),
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    repeat(featuredList.size) { index ->
-                        val active = pagerState.currentPage == index
-                        val dotWidth by animateDpAsState(
-                            targetValue = if (active) 18.dp else 6.dp,
-                            animationSpec = if (effectiveMotion) StillMotion.dpSpatial else tween(0),
-                            label = "Hero indicator width",
-                        )
-                        Box(
-                            Modifier
-                                .height(6.dp)
-                                .width(dotWidth)
-                                .clip(CircleShape)
-                                .background(if (active) StillColors.accent else Color(0x66F2F4F1)),
-                        )
+                if (featuredList.size > 1) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(percent = 50))
+                            .background(palette.surfaceHigh)
+                            .border(1.dp, palette.border, RoundedCornerShape(percent = 50))
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        repeat(featuredList.size) { index ->
+                            val active = safeIndex == index
+                            val dotWidth by animateDpAsState(
+                                targetValue = if (active) 18.dp else 6.dp,
+                                animationSpec = if (effectiveMotion) StillMotion.dpSpatial else tween(0),
+                                label = "Hero indicator width",
+                            )
+                            Box(
+                                Modifier
+                                    .height(6.dp)
+                                    .width(dotWidth)
+                                    .clip(CircleShape)
+                                    .background(if (active) palette.accent else palette.subtle.copy(alpha = 0.55f))
+                                    .clickable(role = Role.Tab) {
+                                        if (safeIndex != index) {
+                                            if (hapticsEnabled) {
+                                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            }
+                                            activeIndex = index
+                                        }
+                                    },
+                            )
+                        }
                     }
                 }
             }
@@ -836,15 +1126,46 @@ private fun HomeHeroCarousel(
     }
 }
 
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-private fun HomeBrandHeader(modifier: Modifier = Modifier) {
+private fun HomeBrandHeader(
+    refreshing: Boolean,
+    onRefresh: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val palette = LocalStillPalette.current
     Row(
         modifier = modifier.heightIn(min = 48.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(7.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
     ) {
-        StillIcon(AlphaIcon.Brand, alphaAccent, Modifier.size(24.dp))
-        Label("still.", size = 24, weight = FontWeight.SemiBold)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
+        ) {
+            StillIcon(AlphaIcon.Brand, palette.accent, Modifier.size(24.dp))
+            BasicText(
+                text = "still.",
+                style = TextStyle(
+                    color = Color(0xFFF2F4F1),
+                    fontSize = 24.sp,
+                    fontWeight = FontWeight.SemiBold,
+                ),
+            )
+        }
+        StillIconButton(
+            description = "Refresh home",
+            onClick = onRefresh,
+            size = 38.dp,
+            containerColor = palette.surface.copy(alpha = 0.72f),
+            haptic = true,
+        ) {
+            if (refreshing) {
+                LoadingIndicator(modifier = Modifier.size(18.dp), color = palette.accent)
+            } else {
+                StillIcon(AlphaIcon.Refresh, palette.ink, Modifier.size(18.dp))
+            }
+        }
     }
 }
 
@@ -854,6 +1175,7 @@ private fun ContinueWatchingShelf(
     onResume: (EpisodeProgress) -> Unit,
     onDetails: (EpisodeProgress) -> Unit,
 ) {
+    val palette = LocalStillPalette.current
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         StillSectionHeader("Continue watching", Modifier.padding(horizontal = 20.dp))
         LazyRow(
@@ -863,7 +1185,9 @@ private fun ContinueWatchingShelf(
             items(items, key = { it.episodeKey }, contentType = { "continue" }) { entry ->
                 val progress = if (entry.durationMs > 0L) {
                     (entry.positionMs.toFloat() / entry.durationMs.toFloat()).coerceIn(0f, 1f)
-                } else 0f
+                } else {
+                    0f
+                }
                 val episodeNum = entry.animeId?.let { parseEpisodeNumber(entry.episodeKey, it) }
                 val timeLabel = if (entry.durationMs > 0L) {
                     val left = formatPlayerTime((entry.durationMs - entry.positionMs).coerceAtLeast(0L))
@@ -872,14 +1196,22 @@ private fun ContinueWatchingShelf(
                     "Resume from ${formatPlayerTime(entry.positionMs)}"
                 }
                 val sub = if (episodeNum != null) "E$episodeNum · $timeLabel" else timeLabel
+                val interaction = remember { MutableInteractionSource() }
                 Column(
                     Modifier
-                        .width(232.dp)
+                        .width(236.dp)
+                        .stillSpringPress(interaction, pressedScale = 0.97f)
                         .clip(RoundedCornerShape(14.dp))
-                        .background(StillColors.surfaceHigh)
-                        .clickable(enabled = entry.animeId != null, role = Role.Button) { onResume(entry) }
+                        .background(palette.surfaceHigh)
+                        .border(1.dp, palette.border, RoundedCornerShape(14.dp))
+                        .clickable(
+                            enabled = entry.animeId != null,
+                            interactionSource = interaction,
+                            indication = null,
+                            role = Role.Button,
+                        ) { onResume(entry) }
                         .padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(7.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -898,25 +1230,79 @@ private fun ContinueWatchingShelf(
                                     .semantics { contentDescription = "Details" },
                                 contentAlignment = Alignment.Center,
                             ) {
-                                StillIcon(AlphaIcon.Info, StillColors.muted, Modifier.size(16.dp))
+                                StillIcon(AlphaIcon.Info, palette.muted, Modifier.size(16.dp))
                             }
                         }
                         Box(
-                            Modifier.size(32.dp).clip(CircleShape).background(StillColors.surfaceHighest),
+                            Modifier
+                                .size(32.dp)
+                                .clip(CircleShape)
+                                .background(palette.accentDim),
                             contentAlignment = Alignment.Center,
                         ) {
-                            StillIcon(AlphaIcon.Play, StillColors.accent, Modifier.size(15.dp))
+                            StillIcon(AlphaIcon.Play, palette.accent, Modifier.size(15.dp))
                         }
                     }
                     if (progress > 0f) {
                         Box(
-                            Modifier.fillMaxWidth().height(3.dp).clip(RoundedCornerShape(2.dp)).background(Color(0x33D5EFE9)),
+                            Modifier
+                                .fillMaxWidth()
+                                .height(3.dp)
+                                .clip(RoundedCornerShape(2.dp))
+                                .background(palette.accentDim),
                         ) {
                             Box(
-                                Modifier.fillMaxWidth(progress).height(3.dp).clip(RoundedCornerShape(2.dp)).background(StillColors.accent),
+                                Modifier
+                                    .fillMaxWidth(progress)
+                                    .height(3.dp)
+                                    .clip(RoundedCornerShape(2.dp))
+                                    .background(palette.accent),
                             )
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun WatchlistShelf(
+    entries: List<WatchlistEntry>,
+    open: (UInt) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        StillSectionHeader("Watchlist", Modifier.padding(horizontal = 20.dp))
+        LazyRow(
+            horizontalArrangement = Arrangement.spacedBy(11.dp),
+            contentPadding = PaddingValues(horizontal = 20.dp),
+        ) {
+            items(entries, key = { "wl-${it.animeId}" }, contentType = { "watchlist-poster" }) { item ->
+                val interaction = remember { MutableInteractionSource() }
+                Column(
+                    Modifier
+                        .width(116.dp)
+                        .stillSpringPress(interaction, pressedScale = 0.96f)
+                        .clickable(
+                            interactionSource = interaction,
+                            indication = null,
+                            role = Role.Button,
+                        ) { open(item.animeId.toUInt()) },
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Poster(
+                        url = item.coverUrl,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(164.dp)
+                            .stillSharedPosterBounds("poster-${item.animeId}"),
+                    )
+                    Label(item.title, maxLines = 1, weight = FontWeight.SemiBold)
+                    val meta = listOfNotNull(
+                        item.year?.toString(),
+                        item.format?.replace('_', ' '),
+                    ).joinToString(" · ")
+                    if (meta.isNotEmpty()) Label(meta, size = 12, muted = true, maxLines = 1)
                 }
             }
         }
@@ -970,20 +1356,35 @@ private fun Shelf(
                 }
             }
     }
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Label(name, Modifier.padding(horizontal = 20.dp), size = 20, weight = FontWeight.SemiBold)
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        StillSectionHeader(name, Modifier.padding(horizontal = 20.dp))
         if (entries.isEmpty()) Label("No titles available", Modifier.padding(horizontal = 20.dp), muted = true)
         LazyRow(
             state = list,
             horizontalArrangement = Arrangement.spacedBy(11.dp),
-            contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 20.dp),
+            contentPadding = PaddingValues(horizontal = 20.dp),
         ) {
             items(unique, key = { it.id.toLong() }, contentType = { "poster" }) { anime ->
+                val interaction = remember { MutableInteractionSource() }
                 Column(
-                    Modifier.width(116.dp).clickable(role = Role.Button) { open(anime.id) },
+                    Modifier
+                        .width(116.dp)
+                        .stillSpringPress(interaction, pressedScale = 0.96f)
+                        .clickable(
+                            interactionSource = interaction,
+                            indication = null,
+                            role = Role.Button,
+                        ) { open(anime.id) },
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Poster(anime.coverImage?.forWidth(width), Modifier.fillMaxWidth().height(164.dp), posters.visible(anime))
+                    Poster(
+                        url = anime.coverImage?.forWidth(width),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(164.dp)
+                            .stillSharedPosterBounds("poster-${anime.id}"),
+                        enhancement = posters.visible(anime),
+                    )
                     Label(anime.title.display(), maxLines = 1, weight = FontWeight.SemiBold)
                     val meta = listOfNotNull(
                         anime.seasonYear?.toString(),
@@ -996,14 +1397,77 @@ private fun Shelf(
     }
 }
 
-private class CatalogSearch(val query: String) {
+@Composable
+private fun ShelfSkeleton(name: String) {
+    val palette = LocalStillPalette.current
+    val motion = LocalStillMotionEnabled.current
+    val pulseAlpha = if (motion) {
+        val transition = rememberInfiniteTransition(label = "Shelf skeleton pulse")
+        transition.animateFloat(
+            initialValue = 0.45f,
+            targetValue = 0.85f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 850),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "Skeleton alpha",
+        ).value
+    } else {
+        0.65f
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        StillSectionHeader(name, Modifier.padding(horizontal = 20.dp))
+        LazyRow(
+            horizontalArrangement = Arrangement.spacedBy(11.dp),
+            contentPadding = PaddingValues(horizontal = 20.dp),
+            userScrollEnabled = false,
+        ) {
+            items(4) {
+                Column(
+                    Modifier
+                        .width(116.dp)
+                        .graphicsLayer { alpha = pulseAlpha },
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .height(164.dp)
+                            .clip(RoundedCornerShape(StillSpacing.posterRadius))
+                            .background(palette.surfaceHigh),
+                    )
+                    Box(
+                        Modifier
+                            .fillMaxWidth(0.82f)
+                            .height(13.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(palette.surfaceHigh),
+                    )
+                    Box(
+                        Modifier
+                            .fillMaxWidth(0.54f)
+                            .height(11.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(palette.surface),
+                    )
+                }
+            }
+        }
+    }
+}
+
+private class CatalogSearch {
+    var activeTerm by mutableStateOf("")
     var rows by mutableStateOf<List<AnimeSummary>>(emptyList())
     var page by mutableIntStateOf(1)
-    var completed by mutableIntStateOf(0)
+    var completedPage by mutableIntStateOf(0)
     var retry by mutableIntStateOf(0)
     var hasMore by mutableStateOf(false)
-    var loading by mutableStateOf(query.isNotBlank())
+    var loading by mutableStateOf(false)
+    var appending by mutableStateOf(false)
     var failed by mutableStateOf(false)
+    var appendFailed by mutableStateOf(false)
 }
 
 @Composable
@@ -1014,28 +1478,15 @@ private fun SearchScreen(
     exploration: List<AnimeSummary>,
     posters: VisiblePosters,
     list: LazyListState,
+    blur: Boolean,
     open: (UInt) -> Unit,
 ) {
-    val page = search.page
-    LaunchedEffect(search, page, search.retry) {
-        val term = search.query.trim()
-        if (term.isEmpty() || search.completed == page) return@LaunchedEffect
-        search.failed = false
-        search.loading = true
-        if (page == 1) delay(300)
-        val result = catalogCall { searchAnime(term, page.toUInt()) }
-        if (result == null) {
-            search.failed = true
-        } else {
-            search.rows = (search.rows + result.media).distinctBy { it.id }
-            search.hasMore = result.pageInfo.hasNextPage
-            search.completed = page
-        }
-        search.loading = false
-    }
-
+    val palette = LocalStillPalette.current
+    val themeConfig = LocalStillThemeConfig.current
     val context = LocalContext.current
     val density = LocalDensity.current
+    val focusManager = LocalFocusManager.current
+
     val historyPrefs = remember(context.applicationContext) {
         context.applicationContext.getSharedPreferences("search_history", Context.MODE_PRIVATE)
     }
@@ -1054,17 +1505,88 @@ private fun SearchScreen(
         recentSearches = next
         historyPrefs.edit().putString("queries", next.joinToString("\u001F")).apply()
     }
+
+    val cleanTerm = query.trim()
+
+    // Stably debounced search for page 1; clears cleanly on blank/whitespace-only input.
+    LaunchedEffect(cleanTerm, search.retry) {
+        if (cleanTerm.isEmpty()) {
+            search.activeTerm = ""
+            search.rows = emptyList()
+            search.page = 1
+            search.completedPage = 0
+            search.hasMore = false
+            search.loading = false
+            search.appending = false
+            search.failed = false
+            search.appendFailed = false
+            return@LaunchedEffect
+        }
+        val termChanged = cleanTerm != search.activeTerm
+        if (!termChanged && search.completedPage >= 1 && !search.failed) {
+            return@LaunchedEffect
+        }
+        if (termChanged) {
+            search.activeTerm = cleanTerm
+            search.rows = emptyList()
+            search.page = 1
+            search.completedPage = 0
+            search.hasMore = false
+            search.appendFailed = false
+        }
+        search.failed = false
+        search.loading = true
+        delay(300)
+        val result = catalogCall { searchAnime(cleanTerm, 1u) }
+        if (result == null) {
+            search.failed = true
+        } else {
+            search.rows = result.media.distinctBy { it.id }
+            search.hasMore = result.pageInfo.hasNextPage
+            search.completedPage = 1
+        }
+        search.loading = false
+    }
+
+    // Pagination effect for page > 1 with isolated append error state.
+    val requestedPage = search.page
+    LaunchedEffect(cleanTerm, requestedPage, search.retry) {
+        if (cleanTerm.isEmpty() || requestedPage <= 1 || search.completedPage >= requestedPage) {
+            return@LaunchedEffect
+        }
+        search.appendFailed = false
+        search.appending = true
+        val result = catalogCall { searchAnime(cleanTerm, requestedPage.toUInt()) }
+        if (result == null) {
+            search.appendFailed = true
+        } else {
+            search.rows = (search.rows + result.media).distinctBy { it.id }
+            search.hasMore = result.pageInfo.hasNextPage
+            search.completedPage = requestedPage
+        }
+        search.appending = false
+    }
+
     HintDuringScroll(list)
     val thumbPx = with(density) { 60.dp.roundToPx() }
-    val exploring = query.isBlank()
+    val exploring = cleanTerm.isEmpty()
     val entries = if (exploring) remember(exploration) { exploration.distinctBy { it.id } } else search.rows
     var solidHeaderHeightPx by remember { mutableIntStateOf(0) }
     val headerBottomInset = with(density) { solidHeaderHeightPx.toDp() } + 8.dp
+    val searchHazeState = rememberHazeState()
+    val blurStyle = rememberStillSurfaceBlurStyle(
+        blurSupported = isHazeBlurSupported(blur && themeConfig.blurEnabled),
+        palette = palette,
+        intensity = themeConfig.blurIntensity,
+    )
 
     Box(Modifier.fillMaxSize()) {
         LazyColumn(
             state = list,
-            modifier = Modifier.fillMaxSize().displayCutoutPadding(),
+            modifier = Modifier
+                .fillMaxSize()
+                .hazeSource(state = searchHazeState)
+                .displayCutoutPadding(),
             contentPadding = PaddingValues(top = headerBottomInset, bottom = LocalCatalogBottomPadding.current),
         ) {
             item("heading") {
@@ -1074,25 +1596,40 @@ private fun SearchScreen(
                 )
             }
             items(entries, key = { it.id.toLong() }, contentType = { "result" }) { entry ->
+                val interaction = remember { MutableInteractionSource() }
                 Row(
-                    Modifier.fillMaxWidth().clickable(role = Role.Button) {
-                        if (!exploring) rememberQuery(query)
-                        open(entry.id)
-                    }
+                    Modifier
+                        .fillMaxWidth()
+                        .stillSpringPress(interaction, pressedScale = 0.985f)
+                        .clickable(
+                            interactionSource = interaction,
+                            indication = null,
+                            role = Role.Button,
+                        ) {
+                            if (!exploring) rememberQuery(cleanTerm)
+                            open(entry.id)
+                        }
                         .padding(horizontal = 20.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
-                    Poster(entry.coverImage?.forWidth(thumbPx), Modifier.size(60.dp, 85.dp), posters.visible(entry))
+                    Poster(
+                        url = entry.coverImage?.forWidth(thumbPx),
+                        modifier = Modifier
+                            .size(60.dp, 85.dp)
+                            .stillSharedPosterBounds("poster-${entry.id}"),
+                        enhancement = posters.visible(entry),
+                    )
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Label(entry.title.display(), weight = FontWeight.SemiBold)
+                        Label(entry.title.display(), weight = FontWeight.SemiBold, maxLines = 2)
                         val meta = listOfNotNull(
                             entry.seasonYear?.toString(),
+                            entry.format?.replace('_', ' '),
                             entry.genres.take(2).takeIf { it.isNotEmpty() }?.joinToString(" / "),
                         ).joinToString(" · ")
                         if (meta.isNotEmpty()) Label(meta, size = 13, muted = true, maxLines = 1)
                     }
-                    StillIcon(AlphaIcon.Right, secondary, Modifier.size(18.dp))
+                    StillIcon(AlphaIcon.Right, palette.muted, Modifier.size(18.dp))
                 }
             }
             item("search-status", contentType = "status") {
@@ -1107,10 +1644,20 @@ private fun SearchScreen(
                             isError = true,
                         )
                     }
+                    search.appending -> StillLoadingView("Loading more…")
+                    search.appendFailed -> Box(Modifier.padding(20.dp)) {
+                        StillStatusCard(
+                            title = "Could not load more results",
+                            subtitle = "Tap retry to fetch the next page.",
+                            actionLabel = "Retry",
+                            onAction = { search.retry++ },
+                            isError = true,
+                        )
+                    }
                     search.hasMore -> Box(Modifier.padding(horizontal = 20.dp, vertical = 10.dp)) {
                         StillChip(label = "Load more results", selected = false, onClick = { search.page++ })
                     }
-                    query.isNotBlank() && search.rows.isEmpty() -> Box(Modifier.padding(20.dp)) {
+                    !exploring && search.completedPage > 0 && search.rows.isEmpty() -> Box(Modifier.padding(20.dp)) {
                         StillStatusCard(
                             title = "No matches found",
                             subtitle = "Try a shorter title or romaji spelling.",
@@ -1128,22 +1675,48 @@ private fun SearchScreen(
             Column(
                 Modifier
                     .fillMaxWidth()
-                    .background(background)
+                    .stillBackdropBlur(
+                        hazeState = searchHazeState,
+                        blurEnabled = blur && themeConfig.blurEnabled,
+                        blurStyle = blurStyle,
+                        fallbackColor = palette.background.copy(alpha = 0.96f),
+                        shape = RoundedCornerShape(0.dp),
+                    )
                     .onSizeChanged { solidHeaderHeightPx = it.height }
                     .statusBarsPadding()
                     .displayCutoutPadding()
-                    .padding(bottom = 6.dp),
+                    .padding(bottom = 8.dp),
             ) {
-                Label("Search", Modifier.padding(horizontal = 20.dp, vertical = 14.dp), size = 32, weight = FontWeight.SemiBold)
-                SearchField(query, onQuery)
+                Label(
+                    "Search",
+                    Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
+                    size = 32,
+                    weight = FontWeight.SemiBold,
+                )
+                SearchField(
+                    value = query,
+                    change = onQuery,
+                    onSubmit = {
+                        rememberQuery(cleanTerm)
+                        focusManager.clearFocus()
+                    },
+                )
                 if (exploring && recentSearches.isNotEmpty()) {
                     Row(
-                        Modifier.fillMaxWidth().padding(start = 20.dp, end = 12.dp, top = 8.dp),
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(start = 20.dp, end = 12.dp, top = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        Label("Recent searches", size = 13, muted = true, weight = FontWeight.Medium)
-                        Action("Clear") {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            StillIcon(AlphaIcon.History, palette.muted, Modifier.size(15.dp))
+                            Label("Recent searches", size = 13, muted = true, weight = FontWeight.Medium)
+                        }
+                        Action("Clear all") {
                             recentSearches = emptyList()
                             historyPrefs.edit().remove("queries").apply()
                         }
@@ -1161,11 +1734,10 @@ private fun SearchScreen(
             Box(
                 Modifier
                     .fillMaxWidth()
-                    .height(16.dp)
+                    .height(12.dp)
                     .background(
                         Brush.verticalGradient(
-                            0f to background,
-                            0.55f to background.copy(alpha = 0.72f),
+                            0f to palette.background.copy(alpha = 0.65f),
                             1f to Color.Transparent,
                         ),
                     ),
@@ -1175,21 +1747,38 @@ private fun SearchScreen(
 }
 
 @Composable
-private fun SearchField(value: String, change: (String) -> Unit) {
-    val focus = remember { androidx.compose.ui.focus.FocusRequester() }
+private fun SearchField(
+    value: String,
+    change: (String) -> Unit,
+    onSubmit: () -> Unit,
+) {
+    val palette = LocalStillPalette.current
+    val focus = remember { FocusRequester() }
+    val shape = RoundedCornerShape(27.dp)
     Row(
-        Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 6.dp)
-            .heightIn(min = 54.dp).background(panel, RoundedCornerShape(27.dp)).padding(start = 17.dp, end = 6.dp),
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp, vertical = 4.dp)
+            .heightIn(min = 52.dp)
+            .clip(shape)
+            .background(palette.surfaceHigh)
+            .border(1.dp, palette.border, shape)
+            .padding(start = 17.dp, end = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        AlphaGlyph(AlphaIcon.Search, secondary, Modifier.size(20.dp))
+        StillIcon(AlphaIcon.Search, palette.muted, Modifier.size(20.dp))
         BasicTextField(
             value = value,
             onValueChange = change,
-            modifier = Modifier.weight(1f).padding(horizontal = 12.dp, vertical = 10.dp).focusRequester(focus),
+            modifier = Modifier
+                .weight(1f)
+                .padding(horizontal = 12.dp, vertical = 10.dp)
+                .focusRequester(focus),
             singleLine = true,
-            textStyle = TextStyle(color = foreground, fontSize = 16.sp),
-            cursorBrush = SolidColor(alphaAccent),
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+            keyboardActions = KeyboardActions(onSearch = { onSubmit() }),
+            textStyle = TextStyle(color = palette.ink, fontSize = 16.sp),
+            cursorBrush = SolidColor(palette.accent),
             decorationBox = { field ->
                 Box {
                     if (value.isEmpty()) Label("Search anime", muted = true)
@@ -1197,13 +1786,16 @@ private fun SearchField(value: String, change: (String) -> Unit) {
                 }
             },
         )
-        if (value.isNotEmpty()) AlphaAction(AlphaIcon.Close, "Clear search") {
-            change("")
-            focus.requestFocus()
+        if (value.isNotEmpty()) {
+            AlphaAction(AlphaIcon.Close, "Clear search") {
+                change("")
+                focus.requestFocus()
+            }
         }
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun DetailsScreen(
     id: UInt,
@@ -1213,34 +1805,73 @@ private fun DetailsScreen(
     initialEpisode: Int?,
     back: () -> Unit,
     blur: Boolean,
+    cacheClearEpoch: Long,
     open: (UInt) -> Unit,
+    launchPlayback: (PlaybackSessionRequest) -> Unit,
     rememberPoster: (UInt, String) -> Unit,
 ) {
+    val context = LocalContext.current
+    val palette = LocalStillPalette.current
+    val playbackPrefs = LocalStillPlaybackPreferences.current
+    val hapticsEnabled = LocalStillHapticsEnabled.current
+    val haptics = LocalHapticFeedback.current
+    val uriHandler = LocalUriHandler.current
+    val scope = rememberCoroutineScope()
+
     var details by remember(id) { mutableStateOf<Details?>(null) }
     var retry by remember(id) { mutableIntStateOf(0) }
     var error by remember(id) { mutableStateOf(false) }
-    var artwork by remember(id, token) { mutableStateOf<Artwork?>(null) }
+    var artwork by remember(id, token, cacheClearEpoch) { mutableStateOf<Artwork?>(null) }
     var expanded by rememberSaveable(id.toLong()) { mutableStateOf(false) }
+    var selectedSegmentName by rememberSaveable(id.toLong()) { mutableStateOf(DetailsSegment.Overview.name) }
+    val selectedSegment = DetailsSegment.valueOf(selectedSegmentName)
+
+    var providerRetry by remember(id) { mutableIntStateOf(0) }
+    var availability by remember(id) {
+        mutableStateOf(
+            ProviderAnimeAvailability(
+                status = PlaybackAvailabilityStatus.Loading,
+                statusMessage = "Checking episode availability…",
+            ),
+        )
+    }
+
     LaunchedEffect(id, retry) {
         error = false
         details = catalogCall { loadAnime(id) }
         error = details == null
     }
-    LaunchedEffect(details, token) {
+
+    LaunchedEffect(details, token, cacheClearEpoch) {
         val anime = details ?: return@LaunchedEffect
         if (token.isBlank()) return@LaunchedEffect
         artwork = try {
             withContext(Dispatchers.IO) { loadArtwork(anime, token) }
-        } catch (error: CatalogException) {
-            onArtworkError(error)
+        } catch (err: CatalogException) {
+            onArtworkError(err)
             null
         }
         artwork?.poster?.let { rememberPoster(id, it) }
     }
 
+    LaunchedEffect(details, providerRetry) {
+        val anime = details ?: return@LaunchedEffect
+        availability = ProviderAnimeAvailability(
+            status = PlaybackAvailabilityStatus.Loading,
+            statusMessage = "Checking episode availability…",
+        )
+        availability = ProviderCatalog.loadAnimeAvailability(anime)
+    }
+
     val anime = details
     if (anime == null) {
-        Column(Modifier.fillMaxSize().statusBarsPadding().displayCutoutPadding()) {
+        Column(
+            Modifier
+                .fillMaxSize()
+                .background(palette.background)
+                .statusBarsPadding()
+                .displayCutoutPadding(),
+        ) {
             Box(Modifier.padding(start = 16.dp, top = 8.dp)) {
                 AlphaAction(AlphaIcon.Back, "Back", back)
             }
@@ -1248,17 +1879,25 @@ private fun DetailsScreen(
         }
         return
     }
-    val context = LocalContext.current
+
     val progressVersion by StillDatabase.progressVersion.collectAsState()
+    val watchlistVersion by StillDatabase.watchlistVersion.collectAsState()
     var savedProgress by remember(id) { mutableStateOf<Map<String, EpisodeProgress>>(emptyMap()) }
     var latestResume by remember(id) { mutableStateOf<EpisodeProgress?>(null) }
     var resumeLoaded by remember(id) { mutableStateOf(false) }
+    var inWatchlist by remember(id) { mutableStateOf(false) }
+
     LaunchedEffect(id, progressVersion) {
         val db = StillDatabase.get(context)
         savedProgress = withContext(Dispatchers.IO) { db.progressForAnime(id.toLong()) }
         latestResume = withContext(Dispatchers.IO) { db.latestEpisodeForAnime(id.toLong()) }
         resumeLoaded = true
     }
+    LaunchedEffect(id, watchlistVersion) {
+        val db = StillDatabase.get(context)
+        inWatchlist = withContext(Dispatchers.IO) { db.isInWatchlist(id.toLong()) }
+    }
+
     val resumeEpisodeNumber = remember(latestResume, id) {
         latestResume?.let { parseEpisodeNumber(it.episodeKey, id.toLong()) }
     }
@@ -1266,197 +1905,999 @@ private fun DetailsScreen(
     val synopsis = remember(anime.description) {
         anime.description?.let { Html.fromHtml(it, Html.FROM_HTML_MODE_LEGACY).toString().trim() }
     }
-    val list = rememberLazyListState()
-    HintDuringScroll(list)
-    val scope = rememberCoroutineScope()
-    val episodeCount = anime.episodes?.toInt()?.coerceAtLeast(0) ?: 0
-    val ranges = remember(episodeCount) { buildEpisodeRanges(episodeCount) }
-    var selectedRange by rememberSaveable(id.toLong()) { mutableIntStateOf(0) }
-    var descending by rememberSaveable(id.toLong()) { mutableStateOf(false) }
-    var autoOpened by rememberSaveable(id.toLong(), startWatching, initialEpisode) { mutableStateOf(false) }
-    var watchEpisode by rememberSaveable(id.toLong()) {
-        mutableStateOf<Int?>(
-            if (startWatching && episodeCount > 0 && initialEpisode != null) {
-                initialEpisode.coerceIn(1, episodeCount)
-            } else {
-                null
-            },
+
+    val playableEpisodes = remember(anime, availability, playbackPrefs.preferredAudio) {
+        ProviderCatalog.toPlayableEpisodes(anime, availability, playbackPrefs.preferredAudio)
+    }
+
+    fun launchEpisodePlayback(targetNumber: Int?) {
+        if (playableEpisodes.isEmpty()) return
+        val targetIndex = if (targetNumber != null) {
+            playableEpisodes.indexOfFirst { it.number == targetNumber }.takeIf { it >= 0 } ?: 0
+        } else {
+            0
+        }
+        launchPlayback(
+            PlaybackSessionRequest(
+                animeId = anime.id.toLong(),
+                animeTitle = anime.title.display(),
+                episodes = playableEpisodes,
+                initialIndex = targetIndex,
+                enginePreference = playbackPrefs.enginePreference,
+            ),
         )
     }
-    LaunchedEffect(startWatching, initialEpisode, episodeCount, resumeLoaded, resumeEpisodeNumber) {
-        if (startWatching && !autoOpened && episodeCount > 0 && (initialEpisode != null || resumeLoaded)) {
-            watchEpisode = (initialEpisode ?: resumeEpisodeNumber ?: 1).coerceIn(1, episodeCount)
-            autoOpened = true
-        }
-    }
-    val visibleNumbers = remember(episodeCount, ranges, selectedRange, descending) {
-        val base = if (ranges.isNotEmpty()) {
-            val safe = selectedRange.coerceIn(0, ranges.lastIndex)
-            ranges[safe].toList()
-        } else {
-            (1..episodeCount).toList()
-        }
-        if (descending) base.asReversed() else base
-    }
-    val hasSynopsisSection = !synopsis.isNullOrBlank() || anime.genres.isNotEmpty()
-    val episodeAnchor = 1 + (if (hasSynopsisSection) 1 else 0) +
-        (if (anime.related.isNotEmpty()) 1 else 0) + (if (anime.nextAiringEpisode != null) 1 else 0)
 
-    LazyColumn(
-        state = list,
-        contentPadding = PaddingValues(bottom = LocalCatalogBottomPadding.current + 12.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+    var autoOpened by rememberSaveable(id.toLong(), startWatching, initialEpisode) { mutableStateOf(false) }
+    LaunchedEffect(
+        startWatching,
+        initialEpisode,
+        availability.status,
+        playableEpisodes,
+        resumeLoaded,
+        resumeEpisodeNumber,
     ) {
-        item("hero", contentType = "hero") {
-            AlphaHero(
-                title = anime.title.display(),
-                metadata = titleMetadata(anime.averageScore?.toInt(), anime.startDate.year?.toInt(), anime.episodes?.toInt()),
-                banner = anime.bannerImage,
-                cover = anime.coverImage?.best(),
-                backdrop = artwork?.backdrop,
-                logo = artwork?.logo,
-                watchLabel = if (resumeEpisodeNumber != null) "Resume E$resumeEpisodeNumber" else "Watch",
-                back = back,
-                onWatch = if (episodeCount > 0) ({ watchEpisode = resumeEpisodeNumber ?: 1 }) else null,
-                onEpisodes = if (episodeCount > 0) ({ scope.launch { list.animateScrollToItem(episodeAnchor) } }) else null,
-            )
-        }
-        anime.nextAiringEpisode?.let { next ->
-            item("airing", contentType = "metadata") {
-                val date = Instant.ofEpochSecond(next.airingAt).atZone(ZoneId.systemDefault())
-                    .format(DateTimeFormatter.ofPattern("MMM d, HH:mm"))
-                Box(
-                    Modifier
-                        .padding(horizontal = 20.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(StillColors.surfaceHigh)
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                ) {
-                    Label("Episode ${next.episode} airs $date", size = 13, muted = true)
-                }
+        if (startWatching && !autoOpened && availability.status != PlaybackAvailabilityStatus.Loading && resumeLoaded) {
+            autoOpened = true
+            if (playableEpisodes.isNotEmpty()) {
+                launchEpisodePlayback(initialEpisode ?: resumeEpisodeNumber)
+            } else {
+                selectedSegmentName = DetailsSegment.Episodes.name
             }
         }
-        if (hasSynopsisSection) {
-            item("synopsis", contentType = "synopsis") {
-                Column(
-                    Modifier
-                        .padding(horizontal = 20.dp)
-                        .animateContentSize(),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
+    }
+
+    val browserItems = remember(availability.episodes, savedProgress, episodeImages, resumeEpisodeNumber, anime) {
+        val fallbackDurationMs = anime.duration?.toLong()?.takeIf { it > 0L }?.times(60_000L) ?: 0L
+        availability.episodes.map { ep ->
+            val progress = savedProgress[ep.key]
+            BrowserEpisodeItem(
+                key = ep.key,
+                number = ep.number,
+                title = ep.title,
+                jpTitle = ep.jpTitle,
+                thumbnailUrl = ep.thumbnailUrl ?: episodeImages[ep.number.toUInt()],
+                positionMs = progress?.positionMs ?: 0L,
+                durationMs = (progress?.durationMs ?: 0L).takeIf { it > 0L } ?: ep.durationMs ?: fallbackDurationMs,
+                completed = progress?.completed == true,
+                isCurrent = resumeEpisodeNumber == ep.number,
+                releaseLabel = ep.releaseLabel,
+                hasSub = ep.hasSub,
+                hasDub = ep.hasDub,
+            )
+        }
+    }
+
+    val ranges = remember(browserItems.size) { buildEpisodeRanges(browserItems.size) }
+    var selectedRange by rememberSaveable(id.toLong()) { mutableIntStateOf(0) }
+    var descending by rememberSaveable(id.toLong()) { mutableStateOf(false) }
+
+    val visibleEpisodes = remember(browserItems, ranges, selectedRange, descending) {
+        val ordered = if (descending) browserItems.asReversed() else browserItems
+        if (ranges.isNotEmpty()) {
+            val safe = selectedRange.coerceIn(0, ranges.lastIndex)
+            val range = ranges[safe]
+            ordered.filter { it.number in range }
+        } else {
+            ordered
+        }
+    }
+
+    val list = rememberLazyListState()
+    HintDuringScroll(list)
+    var actionTargetEpisode by remember { mutableStateOf<BrowserEpisodeItem?>(null) }
+
+    val trailerUrl = remember(anime.trailer) { resolveTrailerUrl(anime.trailer) }
+
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(palette.background),
+    ) {
+        LazyColumn(
+            state = list,
+            contentPadding = PaddingValues(bottom = LocalCatalogBottomPadding.current + 16.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            // 1. Landscape backdrop header + balanced Poster + Title/Metadata composition.
+            item("header", contentType = "details-header") {
+                DetailsHeroHeader(
+                    anime = anime,
+                    artwork = artwork,
+                    inWatchlist = inWatchlist,
+                    onBack = back,
+                    onToggleWatchlist = {
+                        if (hapticsEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        scope.launch(Dispatchers.IO) {
+                            StillDatabase.get(context).toggleWatchlist(
+                                animeId = anime.id.toLong(),
+                                title = anime.title.display(),
+                                coverUrl = anime.coverImage?.best(),
+                                format = anime.format,
+                                year = anime.seasonYear?.toInt() ?: anime.startDate.year?.toInt(),
+                            )
+                        }
+                    },
+                )
+            }
+
+            // 2. Clearly separated Action Dock (Watch/Status + Watchlist + Trailer).
+            item("action-dock", contentType = "action-dock") {
+                DetailsActionDock(
+                    availability = availability,
+                    playableCount = playableEpisodes.size,
+                    resumeEpisodeNumber = resumeEpisodeNumber,
+                    inWatchlist = inWatchlist,
+                    trailerUrl = trailerUrl,
+                    onWatch = { launchEpisodePlayback(resumeEpisodeNumber ?: playableEpisodes.firstOrNull()?.number) },
+                    onJumpToEpisodes = { selectedSegmentName = DetailsSegment.Episodes.name },
+                    onRetryAvailability = { providerRetry++ },
+                    onToggleWatchlist = {
+                        if (hapticsEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        scope.launch(Dispatchers.IO) {
+                            StillDatabase.get(context).toggleWatchlist(
+                                animeId = anime.id.toLong(),
+                                title = anime.title.display(),
+                                coverUrl = anime.coverImage?.best(),
+                                format = anime.format,
+                                year = anime.seasonYear?.toInt() ?: anime.startDate.year?.toInt(),
+                            )
+                        }
+                    },
+                    onOpenTrailer = { url ->
+                        try {
+                            uriHandler.openUri(url)
+                        } catch (_: Exception) {
+                        }
+                    },
+                )
+            }
+
+            // 3. Coherent segmented navigation (Overview | Episodes | Related).
+            item("segments", contentType = "segments") {
+                StillSegmentedGroup(
+                    options = DetailsSegment.entries,
+                    selected = selectedSegment,
+                    labelOf = { seg ->
+                        when (seg) {
+                            DetailsSegment.Overview -> "Overview"
+                            DetailsSegment.Episodes -> {
+                                val count = browserItems.size.takeIf { it > 0 } ?: anime.episodes?.toInt()
+                                if (count != null && count > 0) "Episodes ($count)" else "Episodes"
+                            }
+                            DetailsSegment.Related -> {
+                                if (anime.related.isNotEmpty()) "Related (${anime.related.size})" else "Related"
+                            }
+                        }
+                    },
+                    onSelect = { selectedSegmentName = it.name },
+                    modifier = Modifier.padding(horizontal = 20.dp),
+                )
+            }
+
+            // 4. Active Segment Content.
+            when (selectedSegment) {
+                DetailsSegment.Overview -> {
+                    anime.nextAiringEpisode?.let { next ->
+                        item("airing-banner", contentType = "airing-banner") {
+                            AiringCountdownBanner(
+                                episodeNumber = next.episode.toInt(),
+                                airingAtSeconds = next.airingAt,
+                                modifier = Modifier.padding(horizontal = 20.dp),
+                            )
+                        }
+                    }
+
                     if (anime.genres.isNotEmpty()) {
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            items(anime.genres.take(5), key = { it }) { genre ->
-                                Box(
-                                    Modifier
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .background(StillColors.surfaceHigh)
-                                        .padding(horizontal = 10.dp, vertical = 5.dp),
-                                ) {
-                                    Label(genre, size = 12, muted = true)
+                        item("genres", contentType = "genres") {
+                            FlowRow(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 20.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                anime.genres.forEach { genre ->
+                                    Box(
+                                        Modifier
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(palette.surfaceHigh)
+                                            .border(1.dp, palette.border, RoundedCornerShape(10.dp))
+                                            .padding(horizontal = 11.dp, vertical = 6.dp),
+                                    ) {
+                                        Label(genre, size = 12.5f.toInt(), muted = false)
+                                    }
                                 }
                             }
                         }
                     }
+
                     if (!synopsis.isNullOrBlank()) {
-                        Label(synopsis, maxLines = if (expanded) Int.MAX_VALUE else 4, size = 14)
-                        if (synopsis.length > 180 || expanded) {
-                            StillChip(
-                                label = if (expanded) "Show less" else "Read more",
-                                selected = false,
-                                onClick = { expanded = !expanded },
+                        item("synopsis", contentType = "synopsis") {
+                            Column(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 20.dp)
+                                    .animateContentSize(),
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                                horizontalAlignment = Alignment.Start,
+                            ) {
+                                BasicText(
+                                    text = synopsis,
+                                    style = TextStyle(
+                                        color = palette.ink.copy(alpha = 0.90f),
+                                        fontSize = 14.5.sp,
+                                        lineHeight = 21.sp,
+                                    ),
+                                    maxLines = if (expanded) Int.MAX_VALUE else 5,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                if (synopsis.length > 200 || expanded) {
+                                    StillChip(
+                                        label = if (expanded) "Show less" else "Read more",
+                                        selected = false,
+                                        onClick = { expanded = !expanded },
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    item("info-card", contentType = "info-card") {
+                        DetailsInfoSummaryCard(
+                            anime = anime,
+                            modifier = Modifier.padding(horizontal = 20.dp),
+                        )
+                    }
+                }
+
+                DetailsSegment.Episodes -> {
+                    when (availability.status) {
+                        PlaybackAvailabilityStatus.Loading -> {
+                            item("episodes-loading", contentType = "status") {
+                                StillLoadingView("Loading episodes…")
+                            }
+                        }
+                        PlaybackAvailabilityStatus.RetryableError -> {
+                            item("episodes-error", contentType = "status") {
+                                Box(Modifier.padding(horizontal = 20.dp)) {
+                                    StillStatusCard(
+                                        title = "Could not load episodes",
+                                        subtitle = availability.statusMessage,
+                                        actionLabel = "Retry",
+                                        onAction = { providerRetry++ },
+                                        isError = true,
+                                    )
+                                }
+                            }
+                        }
+                        PlaybackAvailabilityStatus.NotYetAired -> {
+                            item("episodes-not-aired", contentType = "status") {
+                                Box(Modifier.padding(horizontal = 20.dp)) {
+                                    StillStatusCard(
+                                        title = "Not yet aired",
+                                        subtitle = availability.statusMessage,
+                                    )
+                                }
+                            }
+                        }
+                        PlaybackAvailabilityStatus.Unavailable if browserItems.isEmpty() -> {
+                            item("episodes-unavailable", contentType = "status") {
+                                Box(Modifier.padding(horizontal = 20.dp)) {
+                                    StillStatusCard(
+                                        title = "Episodes unavailable",
+                                        subtitle = availability.statusMessage,
+                                        actionLabel = "Retry",
+                                        onAction = { providerRetry++ },
+                                    )
+                                }
+                            }
+                        }
+                        else -> {
+                            if (availability.status == PlaybackAvailabilityStatus.EmbedOnlyBlocked ||
+                                availability.status == PlaybackAvailabilityStatus.Unavailable
+                            ) {
+                                item("episodes-notice", contentType = "status") {
+                                    Box(Modifier.padding(horizontal = 20.dp)) {
+                                        StillStatusCard(
+                                            title = if (availability.status == PlaybackAvailabilityStatus.EmbedOnlyBlocked) {
+                                                "Direct native playback unavailable"
+                                            } else {
+                                                "Playback currently unavailable"
+                                            },
+                                            subtitle = availability.statusMessage,
+                                        )
+                                    }
+                                }
+                            }
+                            if (browserItems.isNotEmpty()) {
+                                item("episode-toolbar", contentType = "episode-toolbar") {
+                                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        EpisodeBrowserToolbar(
+                                            episodeCount = browserItems.size,
+                                            descending = descending,
+                                            onToggleSort = { descending = !descending },
+                                            currentEpisodeNumber = resumeEpisodeNumber,
+                                            onJumpToCurrent = {
+                                                val target = resumeEpisodeNumber ?: return@EpisodeBrowserToolbar
+                                                var rangeChanged = false
+                                                var effectiveRangeIdx = selectedRange
+                                                if (ranges.isNotEmpty()) {
+                                                    val rangeIdx = ranges.indexOfFirst { target in it }
+                                                    if (rangeIdx >= 0 && rangeIdx != selectedRange) {
+                                                        effectiveRangeIdx = rangeIdx
+                                                        selectedRange = rangeIdx
+                                                        rangeChanged = true
+                                                    }
+                                                }
+                                                val ordered = if (descending) browserItems.asReversed() else browserItems
+                                                val targetIdxInVisible = if (ranges.isNotEmpty()) {
+                                                    val range = ranges[effectiveRangeIdx.coerceIn(0, ranges.lastIndex)]
+                                                    ordered.filter { it.number in range }.indexOfFirst { it.number == target }
+                                                } else {
+                                                    ordered.indexOfFirst { it.number == target }
+                                                }
+                                                if (targetIdxInVisible >= 0) {
+                                                    val noticeOffset = if (
+                                                        availability.status == PlaybackAvailabilityStatus.EmbedOnlyBlocked ||
+                                                        availability.status == PlaybackAvailabilityStatus.Unavailable
+                                                    ) {
+                                                        1
+                                                    } else {
+                                                        0
+                                                    }
+                                                    scope.launch {
+                                                        if (rangeChanged) delay(32)
+                                                        list.animateScrollToItem(4 + noticeOffset + targetIdxInVisible)
+                                                    }
+                                                }
+                                            },
+                                            modifier = Modifier.padding(horizontal = 20.dp),
+                                        )
+                                        if (ranges.isNotEmpty()) {
+                                            EpisodeRangeSelector(
+                                                ranges = ranges,
+                                                selectedIndex = selectedRange.coerceIn(0, ranges.lastIndex),
+                                                onSelect = { selectedRange = it },
+                                            )
+                                        }
+                                    }
+                                }
+                                items(visibleEpisodes, key = { it.key }, contentType = { "episode" }) { item ->
+                                    val isPlayable = playableEpisodes.any { it.key == item.key }
+                                    Box(Modifier.padding(horizontal = 20.dp)) {
+                                        EpisodeBrowserRow(
+                                            item = item,
+                                            onClick = {
+                                                if (isPlayable) {
+                                                    launchEpisodePlayback(item.number)
+                                                } else {
+                                                    actionTargetEpisode = item
+                                                }
+                                            },
+                                            onLongPress = { actionTargetEpisode = item },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                DetailsSegment.Related -> {
+                    if (anime.related.isEmpty()) {
+                        item("related-empty", contentType = "status") {
+                            Box(Modifier.padding(horizontal = 20.dp)) {
+                                StillStatusCard(
+                                    title = "No related titles",
+                                    subtitle = "No sequels, prequels, or side stories listed on AniList.",
+                                )
+                            }
+                        }
+                    } else {
+                        items(anime.related, key = { it.id.toLong() }, contentType = { "related-card" }) { related ->
+                            RelatedAnimeCard(
+                                related = related,
+                                onClick = { open(related.id) },
+                                modifier = Modifier.padding(horizontal = 20.dp),
                             )
                         }
                     }
                 }
             }
         }
-        if (anime.related.isNotEmpty()) {
-            item("seasons", contentType = "seasons") {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    StillSectionHeader("Seasons and related titles", Modifier.padding(horizontal = 20.dp))
-                    LazyRow(
-                        contentPadding = PaddingValues(horizontal = 20.dp),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        items(anime.related, key = { it.id.toLong() }, contentType = { "season" }) { related ->
-                            Row(
-                                Modifier
-                                    .width(196.dp)
-                                    .height(78.dp)
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .background(StillColors.surfaceHigh)
-                                    .clickable(role = Role.Button) { open(related.id) }
-                                    .padding(8.dp),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Poster(related.coverImage?.forWidth(120), Modifier.size(42.dp, 62.dp))
-                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                                    Label(related.title.display(), maxLines = 2, size = 13, weight = FontWeight.SemiBold)
-                                    val meta = listOfNotNull(
-                                        related.format?.takeIf(String::isNotBlank)?.replace('_', ' '),
-                                        related.startDate.year?.toString(),
-                                    ).joinToString(" · ")
-                                    if (meta.isNotEmpty()) Label(meta, size = 11, muted = true, maxLines = 1)
-                                }
-                            }
+    }
+
+    val sheetTarget = actionTargetEpisode
+    if (sheetTarget != null) {
+        val playableMatch = playableEpisodes.any { it.key == sheetTarget.key }
+        EpisodeActionsSheet(
+            item = sheetTarget,
+            blur = blur,
+            onDismiss = { actionTargetEpisode = null },
+            onResume = if (playableMatch && sheetTarget.positionMs > 0L && !sheetTarget.completed) {
+                { launchEpisodePlayback(sheetTarget.number) }
+            } else null,
+            onPlayFromStart = if (playableMatch) {
+                {
+                    scope.launch {
+                        withContext(Dispatchers.IO) {
+                            StillDatabase.get(context).saveProgress(
+                                episodeKey = sheetTarget.key,
+                                positionMs = 0L,
+                                durationMs = sheetTarget.durationMs,
+                                animeId = anime.id.toLong(),
+                                title = anime.title.display(),
+                                completed = false,
+                            )
                         }
+                        launchEpisodePlayback(sheetTarget.number)
                     }
+                }
+            } else null,
+            onToggleWatched = {
+                scope.launch(Dispatchers.IO) {
+                    StillDatabase.get(context).markEpisodeCompleted(
+                        episodeKey = sheetTarget.key,
+                        animeId = anime.id.toLong(),
+                        title = anime.title.display(),
+                        durationMs = sheetTarget.durationMs,
+                        completed = !sheetTarget.completed,
+                    )
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun DetailsHeroHeader(
+    anime: Details,
+    artwork: Artwork?,
+    inWatchlist: Boolean,
+    onBack: () -> Unit,
+    onToggleWatchlist: () -> Unit,
+) {
+    val palette = LocalStillPalette.current
+    val screen = LocalConfiguration.current
+    val isLandscape = screen.screenWidthDp > screen.screenHeightDp
+    val backdropHeight = if (isLandscape) 170.dp else 220.dp
+
+    var bannerFailed by remember(anime.bannerImage) { mutableStateOf(false) }
+    val safeBanner = anime.bannerImage?.takeIf { !bannerFailed && it.startsWith("https://") }
+    val coverUrl = anime.coverImage?.best()
+    val backdropUrl = artwork?.backdrop ?: safeBanner ?: coverUrl
+    val logoUrl = artwork?.logo
+    var logoLoaded by remember(logoUrl) { mutableStateOf(false) }
+
+    Column(Modifier.fillMaxWidth()) {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .height(backdropHeight),
+        ) {
+            if (backdropUrl != null) {
+                LayeredArtwork(
+                    base = safeBanner ?: coverUrl,
+                    enhancement = artwork?.backdrop,
+                    modifier = Modifier.fillMaxSize(),
+                    baseScale = ContentScale.Crop,
+                    baseAlignment = Alignment.TopCenter,
+                    onBaseError = { if (safeBanner != null) bannerFailed = true },
+                )
+            } else {
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .background(
+                            Brush.verticalGradient(
+                                0f to palette.surfaceHighest,
+                                1f to palette.background,
+                            ),
+                        ),
+                )
+            }
+            Box(
+                Modifier
+                    .matchParentSize()
+                    .background(
+                        Brush.verticalGradient(
+                            0f to Color(0x990B1012),
+                            0.35f to Color(0x1A0B1012),
+                            0.72f to palette.background.copy(alpha = 0.72f),
+                            1f to palette.background,
+                        ),
+                    ),
+            )
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .statusBarsPadding()
+                    .displayCutoutPadding()
+                    .padding(horizontal = 16.dp, vertical = 8.dp)
+                    .align(Alignment.TopCenter),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                AlphaAction(AlphaIcon.Back, "Back", onBack)
+                StillIconButton(
+                    description = if (inWatchlist) "Remove from watchlist" else "Add to watchlist",
+                    onClick = onToggleWatchlist,
+                    containerColor = if (inWatchlist) palette.accent else palette.surfaceHigh.copy(alpha = 0.85f),
+                    haptic = true,
+                ) {
+                    StillIcon(
+                        icon = if (inWatchlist) AlphaIcon.Bookmark else AlphaIcon.BookmarkBorder,
+                        tint = if (inWatchlist) palette.onAccent else palette.ink,
+                        filled = inWatchlist,
+                        modifier = Modifier.size(20.dp),
+                    )
                 }
             }
         }
-        if (episodeCount > 0) {
-            item("episode-heading", contentType = "episode-heading") {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    StillSectionHeader(
-                        title = "Episodes",
-                        trailing = if (descending) "Newest first" else "Oldest first",
-                        onTrailingClick = { descending = !descending },
-                        modifier = Modifier.padding(horizontal = 20.dp),
+
+        // Balanced Poster + Title & Metadata Row overlapping the lower backdrop dissolve cleanly.
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .offset(y = (-36).dp)
+                .padding(horizontal = 20.dp),
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+            verticalAlignment = Alignment.Bottom,
+        ) {
+            Poster(
+                url = coverUrl,
+                modifier = Modifier
+                    .width(if (isLandscape) 94.dp else 108.dp)
+                    .aspectRatio(2f / 3f)
+                    .border(1.dp, palette.borderStrong, RoundedCornerShape(StillSpacing.posterRadius))
+                    .stillSharedPosterBounds("poster-${anime.id}"),
+                enhancement = artwork?.poster,
+            )
+
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(top = 38.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (!logoLoaded) {
+                    BasicText(
+                        text = anime.title.display(),
+                        style = TextStyle(
+                            color = palette.ink,
+                            fontSize = if (isLandscape) 20.sp else 22.sp,
+                            lineHeight = 26.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        ),
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
                     )
-                    if (ranges.isNotEmpty()) {
-                        EpisodeRangeSelector(
-                            ranges = ranges,
-                            selectedIndex = selectedRange.coerceIn(0, ranges.lastIndex),
-                            onSelect = { selectedRange = it },
+                }
+                if (logoUrl != null) {
+                    AsyncImage(
+                        model = ImageRequest.Builder(LocalContext.current)
+                            .data(logoUrl)
+                            .memoryCacheKey(logoUrl)
+                            .diskCacheKey(logoUrl)
+                            .crossfade(160)
+                            .build(),
+                        contentDescription = if (logoLoaded) anime.title.display() else null,
+                        modifier = Modifier
+                            .fillMaxWidth(0.88f)
+                            .height(48.dp)
+                            .graphicsLayer { alpha = if (logoLoaded) 1f else 0f },
+                        contentScale = ContentScale.Fit,
+                        alignment = Alignment.BottomStart,
+                        onSuccess = { logoLoaded = true },
+                        onError = { logoLoaded = false },
+                    )
+                }
+
+                val metaParts = listOfNotNull(
+                    anime.seasonYear?.toString() ?: anime.startDate.year?.toString(),
+                    formatDisplayFormat(anime.format),
+                    formatDisplayStatus(anime.status),
+                    anime.episodes?.let { if (it == 1u) "1 ep" else "$it eps" },
+                    anime.duration?.let { "${it}m" },
+                )
+                if (metaParts.isNotEmpty()) {
+                    BasicText(
+                        text = metaParts.joinToString(" · "),
+                        style = TextStyle(color = palette.muted, fontSize = 12.5.sp, lineHeight = 17.sp),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    anime.averageScore?.let { score ->
+                        Box(
+                            Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(palette.accentDim)
+                                .padding(horizontal = 8.dp, vertical = 3.dp),
+                        ) {
+                            BasicText(
+                                text = "${score.toInt()}% score",
+                                style = TextStyle(
+                                    color = palette.accent,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                ),
+                            )
+                        }
+                    }
+                    val studioText = anime.studios.filter { it.isNotBlank() }.take(2).joinToString(", ")
+                    if (studioText.isNotEmpty()) {
+                        BasicText(
+                            text = studioText,
+                            style = TextStyle(color = palette.subtle, fontSize = 12.sp),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
             }
-            items(visibleNumbers, key = { it }, contentType = { "episode" }) { number ->
-                val epKey = "al-${anime.id}-ep-$number"
-                val progress = savedProgress[epKey]
-                Box(Modifier.padding(horizontal = 20.dp)) {
-                    EpisodeBrowserRow(
-                        item = BrowserEpisodeItem(
-                            key = epKey,
-                            number = number,
-                            title = "Episode $number",
-                            thumbnailUrl = episodeImages[number.toUInt()],
-                            positionMs = progress?.positionMs ?: 0L,
-                            durationMs = progress?.durationMs ?: 0L,
-                            completed = progress?.completed == true,
-                            isCurrent = resumeEpisodeNumber == number,
-                        ),
-                        onClick = { watchEpisode = number },
+        }
+    }
+}
+
+@Composable
+private fun DetailsActionDock(
+    availability: ProviderAnimeAvailability,
+    playableCount: Int,
+    resumeEpisodeNumber: Int?,
+    inWatchlist: Boolean,
+    trailerUrl: String?,
+    onWatch: () -> Unit,
+    onJumpToEpisodes: () -> Unit,
+    onRetryAvailability: () -> Unit,
+    onToggleWatchlist: () -> Unit,
+    onOpenTrailer: (String) -> Unit,
+) {
+    val palette = LocalStillPalette.current
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            when (availability.status) {
+                PlaybackAvailabilityStatus.Loading -> {
+                    DockStatusPill(
+                        label = "Loading episodes…",
+                        icon = AlphaIcon.Schedule,
+                        modifier = Modifier.weight(1f),
                     )
+                }
+                PlaybackAvailabilityStatus.Available -> {
+                    val watchLabel = when {
+                        resumeEpisodeNumber != null -> "Resume E$resumeEpisodeNumber"
+                        availability.isMovieOrSingle -> "Watch movie"
+                        playableCount > 0 -> "Watch E1"
+                        else -> "Watch"
+                    }
+                    Box(Modifier.weight(1f)) {
+                        StillSplitButton(
+                            text = watchLabel,
+                            glyph = AlphaIcon.Play,
+                            primary = true,
+                            solo = true,
+                            onClick = onWatch,
+                        )
+                    }
+                }
+                PlaybackAvailabilityStatus.EmbedOnlyBlocked -> {
+                    Box(Modifier.weight(1f)) {
+                        StillSplitButton(
+                            text = "Episodes (${availability.episodes.size})",
+                            glyph = AlphaIcon.List,
+                            primary = false,
+                            solo = true,
+                            onClick = onJumpToEpisodes,
+                        )
+                    }
+                }
+                PlaybackAvailabilityStatus.RetryableError -> {
+                    Box(Modifier.weight(1f)) {
+                        StillSplitButton(
+                            text = "Retry episodes",
+                            glyph = AlphaIcon.Refresh,
+                            primary = false,
+                            solo = true,
+                            onClick = onRetryAvailability,
+                        )
+                    }
+                }
+                PlaybackAvailabilityStatus.NotYetAired -> {
+                    DockStatusPill(
+                        label = "Not yet aired",
+                        icon = AlphaIcon.Schedule,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                PlaybackAvailabilityStatus.Unavailable -> {
+                    DockStatusPill(
+                        label = "Currently unavailable",
+                        icon = AlphaIcon.Info,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+
+            StillChip(
+                label = if (inWatchlist) "Saved" else "Watchlist",
+                selected = inWatchlist,
+                onClick = onToggleWatchlist,
+            )
+
+            if (trailerUrl != null) {
+                StillIconButton(
+                    description = "Watch trailer",
+                    onClick = { onOpenTrailer(trailerUrl) },
+                    containerColor = palette.secondaryButton,
+                    haptic = true,
+                ) {
+                    StillIcon(AlphaIcon.Movie, palette.ink, Modifier.size(19.dp))
                 }
             }
         }
     }
-    val selected = watchEpisode
-    if (selected != null) {
-        AlphaSheet(onDismiss = { watchEpisode = null }, blur = blur) {
-            Label("Episode $selected", size = 22, weight = FontWeight.SemiBold)
-            Label(anime.title.display(), muted = true)
-            StillStatusCard(
-                title = "Playback unavailable",
-                subtitle = "Playback is currently unavailable. Please try again later.",
-                actionLabel = "Close",
-                onAction = { watchEpisode = null },
+}
+
+@Composable
+private fun DockStatusPill(
+    label: String,
+    icon: AlphaIcon,
+    modifier: Modifier = Modifier,
+) {
+    val palette = LocalStillPalette.current
+    val shape = RoundedCornerShape(percent = 50)
+    Row(
+        modifier = modifier
+            .heightIn(min = 44.dp)
+            .clip(shape)
+            .background(palette.surfaceHigh)
+            .border(1.dp, palette.border, shape)
+            .padding(horizontal = 16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+    ) {
+        StillIcon(icon, palette.muted, Modifier.size(17.dp))
+        BasicText(
+            text = label,
+            style = TextStyle(color = palette.muted, fontSize = 13.5.sp, fontWeight = FontWeight.Medium),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun AiringCountdownBanner(
+    episodeNumber: Int,
+    airingAtSeconds: Long,
+    modifier: Modifier = Modifier,
+) {
+    val palette = LocalStillPalette.current
+    val formattedDate = remember(airingAtSeconds) {
+        Instant.ofEpochSecond(airingAtSeconds)
+            .atZone(ZoneId.systemDefault())
+            .format(DateTimeFormatter.ofPattern("EEE, MMM d · HH:mm"))
+    }
+    val relativeCountdown = remember(airingAtSeconds) {
+        val diffSeconds = airingAtSeconds - (System.currentTimeMillis() / 1000L)
+        if (diffSeconds <= 0L) {
+            null
+        } else {
+            val days = diffSeconds / 86_400L
+            val hours = (diffSeconds % 86_400L) / 3_600L
+            val mins = (diffSeconds % 3_600L) / 60L
+            when {
+                days > 0L -> "in ${days}d ${hours}h"
+                hours > 0L -> "in ${hours}h ${mins}m"
+                else -> "in ${mins.coerceAtLeast(1)}m"
+            }
+        }
+    }
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(palette.accentDim)
+            .border(1.dp, palette.accent.copy(alpha = 0.25f), RoundedCornerShape(14.dp))
+            .padding(horizontal = 14.dp, vertical = 11.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        StillIcon(AlphaIcon.Schedule, palette.accent, Modifier.size(19.dp))
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            BasicText(
+                text = if (relativeCountdown != null) {
+                    "Episode $episodeNumber airs $relativeCountdown"
+                } else {
+                    "Episode $episodeNumber airing"
+                },
+                style = TextStyle(color = palette.ink, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold),
+            )
+            BasicText(
+                text = formattedDate,
+                style = TextStyle(color = palette.muted, fontSize = 12.sp),
             )
         }
+    }
+}
+
+@Composable
+private fun DetailsInfoSummaryCard(
+    anime: Details,
+    modifier: Modifier = Modifier,
+) {
+    val palette = LocalStillPalette.current
+    val rows = buildList {
+        formatDisplayFormat(anime.format)?.let { add("Format" to it) }
+        formatDisplayStatus(anime.status)?.let { add("Status" to it) }
+        val seasonLabel = listOfNotNull(
+            anime.season?.name?.lowercase(Locale.US)?.replaceFirstChar { it.uppercase() },
+            anime.seasonYear?.toString(),
+        ).joinToString(" ")
+        if (seasonLabel.isNotBlank()) add("Season" to seasonLabel)
+        anime.episodes?.let { add("Episodes" to it.toString()) }
+        anime.duration?.let { add("Episode length" to "$it min") }
+        val studios = anime.studios.filter { it.isNotBlank() }.joinToString(", ")
+        if (studios.isNotEmpty()) add("Studios" to studios)
+    }
+    if (rows.isEmpty()) return
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(StillSpacing.cardRadius))
+            .background(palette.surfaceHigh)
+            .border(1.dp, palette.border, RoundedCornerShape(StillSpacing.cardRadius))
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        rows.forEach { (key, value) ->
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.Top,
+            ) {
+                BasicText(
+                    text = key,
+                    style = TextStyle(color = palette.muted, fontSize = 13.sp),
+                )
+                Spacer(Modifier.width(16.dp))
+                BasicText(
+                    text = value,
+                    style = TextStyle(color = palette.ink, fontSize = 13.sp, fontWeight = FontWeight.Medium),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun RelatedAnimeCard(
+    related: RelatedAnime,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val palette = LocalStillPalette.current
+    val interaction = remember { MutableInteractionSource() }
+    val relationLabel = formatRelationLabel(related.relationType, related.format)
+    val isCoreRelation = related.relationType == "SEQUEL" || related.relationType == "PREQUEL"
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .stillSpringPress(interaction, pressedScale = 0.98f)
+            .clip(RoundedCornerShape(14.dp))
+            .background(palette.surfaceHigh)
+            .border(1.dp, palette.border, RoundedCornerShape(14.dp))
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                role = Role.Button,
+                onClick = onClick,
+            )
+            .padding(10.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Poster(
+            url = related.coverImage?.forWidth(140),
+            modifier = Modifier
+                .size(54.dp, 78.dp)
+                .stillSharedPosterBounds("poster-${related.id}"),
+        )
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+            if (relationLabel != null) {
+                Box(
+                    Modifier
+                        .clip(RoundedCornerShape(7.dp))
+                        .background(if (isCoreRelation) palette.accentDim else palette.surfaceHighest)
+                        .padding(horizontal = 7.dp, vertical = 2.dp),
+                ) {
+                    BasicText(
+                        text = relationLabel,
+                        style = TextStyle(
+                            color = if (isCoreRelation) palette.accent else palette.muted,
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        ),
+                    )
+                }
+            }
+            Label(related.title.display(), maxLines = 2, size = 14, weight = FontWeight.SemiBold)
+            val meta = listOfNotNull(
+                formatDisplayFormat(related.format),
+                related.startDate.year?.toString(),
+            ).joinToString(" · ")
+            if (meta.isNotEmpty()) Label(meta, size = 12, muted = true, maxLines = 1)
+        }
+        StillIcon(AlphaIcon.Right, palette.muted, Modifier.size(18.dp))
+    }
+}
+
+private fun resolveTrailerUrl(trailer: TrailerInfo?): String? {
+    if (trailer == null) return null
+    val id = trailer.id.trim().takeIf { it.isNotEmpty() } ?: return null
+    return when (trailer.site.trim().lowercase(Locale.US)) {
+        "youtube" -> "https://www.youtube.com/watch?v=$id"
+        "dailymotion" -> "https://www.dailymotion.com/video/$id"
+        else -> null
+    }
+}
+
+private fun formatDisplayFormat(raw: String?): String? = when (raw?.trim()?.uppercase(Locale.US)) {
+    null, "" -> null
+    "TV" -> "TV"
+    "TV_SHORT" -> "TV Short"
+    "MOVIE" -> "Movie"
+    "SPECIAL" -> "Special"
+    "OVA" -> "OVA"
+    "ONA" -> "ONA"
+    "MUSIC" -> "Music"
+    else -> raw.replace('_', ' ')
+}
+
+private fun formatDisplayStatus(raw: String?): String? = when (raw?.trim()?.uppercase(Locale.US)) {
+    null, "" -> null
+    "FINISHED" -> "Finished"
+    "RELEASING" -> "Airing"
+    "NOT_YET_RELEASED" -> "Upcoming"
+    "CANCELLED" -> "Cancelled"
+    "HIATUS" -> "Hiatus"
+    else -> raw.replace('_', ' ')
+}
+
+private fun formatRelationLabel(relationType: String?, format: String?): String? {
+    if (format?.equals("MOVIE", ignoreCase = true) == true && relationType != "PREQUEL" && relationType != "SEQUEL") {
+        return "Movie"
+    }
+    if (format?.equals("SPECIAL", ignoreCase = true) == true && relationType != "PREQUEL" && relationType != "SEQUEL") {
+        return "Special"
+    }
+    return when (relationType?.trim()?.uppercase(Locale.US)) {
+        "SEQUEL" -> "Sequel"
+        "PREQUEL" -> "Prequel"
+        "SIDE_STORY" -> "Side Story"
+        "SPIN_OFF" -> "Spin-off"
+        "ALTERNATIVE" -> "Alternative"
+        "SUMMARY" -> "Summary"
+        "PARENT" -> "Parent Story"
+        else -> formatDisplayFormat(format)
     }
 }
 
@@ -1470,129 +2911,15 @@ internal fun heroMetadata(score: Int?, year: Int?, episodeCount: Int?, genres: L
     }
 
 @Composable
-private fun AlphaHero(
-    title: String?,
-    metadata: String,
-    brand: Boolean = false,
-    banner: String? = null,
-    cover: String? = null,
-    backdrop: String? = null,
-    logo: String? = null,
-    watchLabel: String = "Watch",
-    back: (() -> Unit)? = null,
-    onWatch: (() -> Unit)? = null,
-    onEpisodes: (() -> Unit)? = null,
-    onDetails: (() -> Unit)? = null,
-) {
-    val screen = LocalConfiguration.current
-    val isLandscape = screen.screenWidthDp > screen.screenHeightDp
-    val heroHeight = if (isLandscape) {
-        (screen.screenHeightDp * 0.72f).dp.coerceIn(220.dp, 320.dp)
-    } else {
-        (screen.screenHeightDp * 0.55f).dp.coerceIn(320.dp, 480.dp)
-    }
-    val artHeight = (heroHeight * 0.86f).coerceAtLeast(200.dp)
-    var bannerFailed by remember(banner) { mutableStateOf(false) }
-    val safeBanner = banner?.takeIf { !bannerFailed && it.startsWith("https://") }
-    val showArt = safeBanner != null || cover != null || backdrop != null
-    var logoLoaded by remember(logo) { mutableStateOf(false) }
-    Box(Modifier.fillMaxWidth().then(if (showArt) Modifier.heightIn(min = heroHeight) else Modifier)) {
-        if (showArt) {
-            LayeredArtwork(
-                base = safeBanner ?: cover,
-                enhancement = backdrop,
-                modifier = Modifier.fillMaxWidth().height(artHeight),
-                baseScale = ContentScale.Crop,
-                baseAlignment = Alignment.TopCenter,
-                onBaseError = { if (safeBanner != null) bannerFailed = true },
-            )
-            Box(
-                Modifier.fillMaxWidth().height(artHeight).background(
-                    Brush.verticalGradient(
-                        0f to Color(0x990D1417),
-                        0.28f to Color(0x1A0D1417),
-                        0.58f to Color(0x5212181B),
-                        0.84f to Color(0xDC12181B),
-                        1f to background,
-                    ),
-                ),
-            )
-        }
-        Column(
-            Modifier.fillMaxWidth()
-                .statusBarsPadding()
-                .displayCutoutPadding()
-                .padding(start = 20.dp, end = 20.dp, top = 8.dp)
-                .align(Alignment.TopStart),
-        ) {
-            if (brand) {
-                Row(
-                    Modifier.heightIn(min = 48.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(7.dp),
-                ) {
-                    AlphaGlyph(AlphaIcon.Brand, alphaAccent, Modifier.size(24.dp))
-                    Label("still.", size = 24, weight = FontWeight.SemiBold)
-                }
-            } else if (back != null) {
-                AlphaAction(AlphaIcon.Back, "Back", back)
-            }
-        }
-        if (title != null) {
-            Column(
-                Modifier.fillMaxWidth()
-                    .align(Alignment.BottomStart)
-                    .padding(start = 20.dp, end = 20.dp, top = 88.dp, bottom = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(7.dp),
-            ) {
-                Box(Modifier.fillMaxWidth().heightIn(min = if (logo == null) 0.dp else 64.dp)) {
-                    if (!logoLoaded) {
-                        Label(title, size = 30, maxLines = 2, weight = FontWeight.SemiBold)
-                    }
-                    if (logo != null) AsyncImage(
-                        model = ImageRequest.Builder(LocalContext.current)
-                            .data(logo)
-                            .memoryCacheKey(logo)
-                            .diskCacheKey(logo)
-                            .crossfade(160)
-                            .build(),
-                        contentDescription = if (logoLoaded) title else null,
-                        modifier = Modifier.fillMaxWidth(.78f).height(64.dp).graphicsLayer {
-                            alpha = if (logoLoaded) 1f else 0f
-                        },
-                        contentScale = ContentScale.Fit,
-                        alignment = Alignment.BottomStart,
-                        onSuccess = { logoLoaded = true },
-                        onError = { logoLoaded = false },
-                    )
-                }
-                if (metadata.isNotEmpty()) Label(metadata, size = 13, muted = true)
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    val hasPair = listOfNotNull(onWatch, onEpisodes, onDetails).size >= 2
-                    if (onWatch != null) StillSplitButton(watchLabel, AlphaIcon.Play, primary = true, solo = !hasPair, onClick = onWatch)
-                    if (onEpisodes != null) StillSplitButton("Episodes", AlphaIcon.List, primary = false, solo = !hasPair, onClick = onEpisodes)
-                    if (onDetails != null) StillSplitButton(
-                        text = "Details",
-                        glyph = AlphaIcon.Right,
-                        primary = onWatch == null,
-                        solo = !hasPair,
-                        trailingIcon = true,
-                        onClick = onDetails,
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
 private fun AlphaAction(glyph: AlphaIcon, description: String, onClick: () -> Unit) {
+    val palette = LocalStillPalette.current
     StillIconButton(description = description, onClick = onClick) {
-        AlphaGlyph(glyph, foreground, Modifier.size(20.dp))
+        StillIcon(glyph, palette.ink, Modifier.size(20.dp))
     }
 }
 
-private fun CoverImage.best(): String? = listOf(extraLarge, large, medium).firstOrNull { it?.startsWith("https://") == true }
+private fun CoverImage.best(): String? =
+    listOf(extraLarge, large, medium).firstOrNull { it?.startsWith("https://") == true }
 
 private fun CoverImage.forWidth(pixels: Int): String? = when {
     pixels <= 120 -> listOf(medium, large, extraLarge).firstOrNull { it?.startsWith("https://") == true }
@@ -1602,7 +2929,14 @@ private fun CoverImage.forWidth(pixels: Int): String? = when {
 
 @Composable
 private fun Poster(url: String?, modifier: Modifier, enhancement: String? = null) {
-    LayeredArtwork(url, enhancement, modifier.clip(RoundedCornerShape(StillSpacing.posterRadius)).background(panel))
+    val palette = LocalStillPalette.current
+    LayeredArtwork(
+        base = url,
+        enhancement = enhancement,
+        modifier = modifier
+            .clip(RoundedCornerShape(StillSpacing.posterRadius))
+            .background(palette.surfaceHigh),
+    )
 }
 
 @Composable
@@ -1653,9 +2987,9 @@ private fun LayeredArtwork(
         if (enhancementRequest != null) AsyncImage(
             model = enhancementRequest,
             contentDescription = null,
-            modifier = Modifier.matchParentSize().graphicsLayer {
-                alpha = if (enhancedLoaded) 1f else 0f
-            },
+            modifier = Modifier
+                .matchParentSize()
+                .graphicsLayer { alpha = if (enhancedLoaded) 1f else 0f },
             contentScale = ContentScale.Crop,
             alignment = baseAlignment,
             onSuccess = { enhancedLoaded = true },
@@ -1666,11 +3000,16 @@ private fun LayeredArtwork(
 
 @Composable
 private fun Action(text: String, action: () -> Unit) {
-    Label(
-        text,
-        Modifier.clickable(role = Role.Button, onClick = action)
-            .padding(horizontal = 12.dp, vertical = 14.dp),
-        maxLines = 2,
+    val palette = LocalStillPalette.current
+    BasicText(
+        text = text,
+        modifier = Modifier
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(role = Role.Button, onClick = action)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        style = TextStyle(color = palette.accent, fontSize = 13.sp, fontWeight = FontWeight.Medium),
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
     )
 }
 
@@ -1700,10 +3039,15 @@ private fun Label(
     maxLines: Int = Int.MAX_VALUE,
     weight: FontWeight = FontWeight.Normal,
 ) {
+    val palette = LocalStillPalette.current
     BasicText(
         text,
         modifier,
-        style = TextStyle(color = if (muted) secondary else foreground, fontSize = size.sp, fontWeight = weight),
+        style = TextStyle(
+            color = if (muted) palette.muted else palette.ink,
+            fontSize = size.sp,
+            fontWeight = weight,
+        ),
         maxLines = maxLines,
         overflow = TextOverflow.Ellipsis,
     )

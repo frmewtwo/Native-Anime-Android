@@ -50,6 +50,11 @@ internal data class PlayerPlaybackSnapshot(
     val textDisabled: Boolean = false,
     val engine: PlayerEngineKind = PlayerEngineKind.Media3,
     val fallbackAvailable: Boolean = false,
+    val qualityOptions: List<PlayerQualityOption> = emptyList(),
+    val activeQualityLabel: String? = null,
+    val errorKind: PlayerErrorKind = PlayerErrorKind.None,
+    val loadingStage: String? = null,
+    val isFallbackEligible: Boolean = false,
 ) {
     val audioTracks: List<PlayerTrackOption>
         get() = tracks.filter { it.kind == PlayerTrackKind.Audio }
@@ -59,7 +64,7 @@ internal data class PlayerPlaybackSnapshot(
 }
 
 /**
- * Engine-independent playback transport consumed by the shared Alpha 09 player controls.
+ * Engine-independent playback transport consumed by the shared player controls.
  *
  * [positionMs] is intentionally kept separate from [snapshot] so 4 Hz position polling
  * only recomposes the timeline/time readouts instead of the whole player overlay.
@@ -77,6 +82,8 @@ internal interface PlayerTransport {
     fun setSpeed(speed: Float)
     fun selectTrack(option: PlayerTrackOption)
     fun disableTextTracks()
+    fun selectQuality(option: PlayerQualityOption)
+    fun selectAutoQuality()
     fun retry()
 }
 

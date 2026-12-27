@@ -4,9 +4,14 @@ set -eu
 apk=$1
 evidence=${2:-}
 logcat_pid=
+record_pid=
 cleanup() {
+    if [ -n "$record_pid" ]; then kill "$record_pid" 2>/dev/null || true; fi
     if [ -n "$logcat_pid" ]; then kill "$logcat_pid" 2>/dev/null || true; fi
     adb shell settings put system user_rotation 0 2>/dev/null || true
+    adb shell settings put global window_animation_scale 0.0 2>/dev/null || true
+    adb shell settings put global transition_animation_scale 0.0 2>/dev/null || true
+    adb shell settings put global animator_duration_scale 0.0 2>/dev/null || true
 }
 trap cleanup EXIT
 if [ -n "$evidence" ]; then
@@ -23,9 +28,16 @@ adb install -r "$apk"
 adb shell am force-stop "$package"
 adb shell am start -W -n "$package/dev.nativeanime.alpha.MainActivity" --ez nativeSmoke true
 
+set_scales() {
+    scale=$1
+    adb shell settings put global window_animation_scale "$scale" 2>/dev/null || true
+    adb shell settings put global transition_animation_scale "$scale" 2>/dev/null || true
+    adb shell settings put global animator_duration_scale "$scale" 2>/dev/null || true
+}
+
 wait_for_text() {
     expected=$1
-    for attempt in 1 2 3 4 5 6 7 8; do
+    for attempt in 1 2 3 4 5 6 7 8 9 10; do
         if ! adb get-state >/dev/null 2>&1; then
             printf '%s\n' "FAIL: emulator disconnected while waiting for: $expected" >&2
             return 1
@@ -38,7 +50,7 @@ wait_for_text() {
     done
     adb shell cat "$window" 2>/dev/null || true
     adb logcat -d -b crash 2>/dev/null || true
-    adb logcat -d -s NativeAnime:E StillPlayback:W AndroidRuntime:E 2>/dev/null || true
+    adb logcat -d -s NativeAnime:E StillPlayback:W StillMpvJni:E AndroidRuntime:E 2>/dev/null || true
     return 1
 }
 
@@ -63,85 +75,134 @@ else:
     set -- $coords
     adb shell input tap "$1" "$2"
 }
+
 capture() {
     if [ -n "$evidence" ]; then adb exec-out screencap -p > "$evidence/$1.png"; fi
+}
+
+start_recording() {
+    name=$1
+    secs=${2:-6}
+    if [ -n "$evidence" ]; then
+        set_scales 1.0
+        adb shell rm -f "/data/local/tmp/$name.mp4" 2>/dev/null || true
+        adb shell screenrecord --bit-rate 4000000 --time-limit "$secs" "/data/local/tmp/$name.mp4" >/dev/null 2>&1 &
+        record_pid=$!
+    fi
+}
+
+stop_recording() {
+    name=$1
+    if [ -n "$record_pid" ]; then
+        wait "$record_pid" 2>/dev/null || true
+        record_pid=
+        adb pull "/data/local/tmp/$name.mp4" "$evidence/$name.mp4" >/dev/null 2>&1 || true
+        adb shell rm -f "/data/local/tmp/$name.mp4" 2>/dev/null || true
+        set_scales 0.0
+    fi
 }
 
 adb shell am force-stop com.google.android.gms 2>/dev/null || true
 adb shell am force-stop com.google.android.gms.unstable 2>/dev/null || true
 adb shell am force-stop "$package"
+
+start_recording cold-opening-and-home 6
 adb shell am start -W -n "$package/dev.nativeanime.alpha.MainActivity"
 wait_for_text 'text="Trending anime"'
 wait_for_text 'resource-id="anilist_artwork_loaded"'
+stop_recording cold-opening-and-home
 capture home
 printf '%s\n' 'PASS: Home loaded live catalog and rendered default AniList artwork on the emulator.'
 
 set -- $(screen_dims)
 W=$1
 H=$2
-# Swipe hero artwork horizontally, capture mid-swipe/swiped, then scroll vertically starting on hero artwork.
+
+start_recording hero-and-scroll 5
 adb shell input swipe $((W * 4 / 5)) $((H / 4)) $((W / 5)) $((H / 4)) 260
 sleep 1
 capture home-hero-swiped
 adb shell input swipe $((W / 2)) $((H * 3 / 8)) $((W / 2)) $((H / 10)) 320
 sleep 1
+stop_recording hero-and-scroll
 capture home-scrolled
 adb shell input swipe $((W / 2)) $((H / 4)) $((W / 2)) $((H * 3 / 4)) 280
 sleep 1
 
 wait_for_text 'text="Details"'
+start_recording details-and-episodes 6
 tap_text Details
 wait_for_text 'text="Episodes"'
 capture details
+tap_text Episodes
+sleep 1
+capture details-episodes
+stop_recording details-and-episodes
 adb shell input keyevent KEYCODE_BACK
+
 wait_for_text 'text="Search"'
+start_recording nav-blur-and-search 5
 tap_text Search
 wait_for_text 'text="Explore anime"'
 capture search
 adb shell input swipe $((W / 2)) $((H * 3 / 4)) $((W / 2)) $((H / 4)) 320
 sleep 1
+stop_recording nav-blur-and-search
 capture search-scrolled
+
 wait_for_text 'text="Settings"'
 tap_text Settings
 wait_for_text 'text="Watching"'
 capture settings
 
-if adb shell uiautomator dump "$window" >/dev/null 2>&1 && adb shell cat "$window" | grep -Fq 'text="Appearance & artwork"'; then
-    tap_text 'Appearance & artwork'
-    if timeout 10 sh -c "until adb shell uiautomator dump $window >/dev/null 2>&1 && adb shell cat $window | grep -Fq 'TMDB'; do sleep 1; done"; then
-        adb shell cat "$window" | python3 -c '
-import re, sys, xml.etree.ElementTree as ET
-for node in ET.parse(sys.stdin).iter("node"):
-    t = (node.get("text") or "") + " " + (node.get("content-desc") or "")
-    if "TMDB" in t or "Configure" in t:
-        a, b, c, d = map(int, re.findall(r"\d+", node.get("bounds")))
-        if b > 200:
-            print((a + c)//2, (b + d)//2)
-            break
-' | {
-            if read -r tx ty; then
-                adb shell input tap "$tx" "$ty"
-                sleep 1
-                adb shell input tap $((W / 2)) $((H * 2 / 3)) 2>/dev/null || true
-                sleep 1
-                capture settings-tmdb-ime
-                adb shell input keyevent KEYCODE_BACK
-                sleep 0.5
-            fi
-        }
-        adb shell input keyevent KEYCODE_BACK
+if adb shell uiautomator dump "$window" >/dev/null 2>&1 && adb shell cat "$window" | grep -Fq 'text="Appearance"'; then
+    tap_text Appearance
+    wait_for_text 'text="AMOLED"'
+    capture settings-appearance
+    tap_text AMOLED
+    sleep 1
+    capture settings-theme-amoled
+    adb shell input swipe $((W / 2)) $((H * 3 / 4)) $((W / 2)) $((H / 4)) 260
+    sleep 1
+    if adb shell uiautomator dump "$window" >/dev/null 2>&1 && adb shell cat "$window" | grep -Fq 'text="Reset appearance to defaults"'; then
+        tap_text 'Reset appearance to defaults'
+        sleep 1
     fi
+    adb shell input keyevent KEYCODE_BACK
+    sleep 1
+fi
+
+if adb shell uiautomator dump "$window" >/dev/null 2>&1 && adb shell cat "$window" | grep -Fq 'text="Sources & Artwork"'; then
+    tap_text 'Sources & Artwork'
+    wait_for_text 'text="TMDB API read token"'
+    capture settings-sources
+    if adb shell cat "$window" | grep -Fq 'text="Add TMDB token"'; then
+        tap_text 'Add TMDB token'
+    elif adb shell cat "$window" | grep -Fq 'text="Replace TMDB token"'; then
+        tap_text 'Replace TMDB token'
+    fi
+    if wait_for_text 'Paste TMDB v4 read access token'; then
+        tap_text 'Paste TMDB v4 read access token'
+        sleep 1
+        capture settings-tmdb-ime
+        adb shell input keyevent KEYCODE_BACK
+        sleep 0.5
+    fi
+    adb shell input keyevent KEYCODE_BACK
+    sleep 1
 fi
 
 adb shell am force-stop "$package"
+start_recording playback-media3 8
 adb shell am start -W -n "$package/dev.nativeanime.alpha.MainActivity" --ez playbackSmoke true
 wait_for_text 'text="Video ready"'
 wait_for_text 'text="Caption received"'
 capture player
+stop_recording playback-media3
 
 ensure_controls() {
     expected=$1
-    if ! adb shell uiautomator dump "$window" >/dev/null || ! adb shell cat "$window" | grep -Fq "$expected"; then
+    if ! adb shell uiautomator dump "$window" >/dev/null 2>&1 || ! adb shell cat "$window" | grep -Fq "$expected"; then
         set -- $(screen_dims)
         adb shell input tap $(($1 / 2)) $(($2 / 2))
     fi
@@ -152,9 +213,9 @@ ensure_controls 'text="Audio"'
 tap_text Audio
 wait_for_text 'content-desc="Close"'
 tap_text Close
-ensure_controls 'text="Ahead 10s"'
+ensure_controls 'content-desc="Forward 10 seconds"'
 capture player-controls
-tap_text 'Ahead 10s'
+tap_text 'Forward 10 seconds'
 ensure_controls 'text="Next"'
 adb shell cat "$window" | grep -Eq 'content-desc="Playback position 0:(1[0-9]|2[0-4])"'
 
@@ -169,4 +230,24 @@ sleep 1
 tap_text Next
 wait_for_text 'text="Synthetic episode 2"'
 wait_for_text 'text="Caption received"'
-printf '%s\n' 'PASS: Media3 rendered frames and WebVTT cues, exposed audio controls, sought and switched synthetic episodes.'
+capture player-episode2
+printf '%s\n' 'PASS: Media3 rendered frames and WebVTT cues, exposed audio controls, sought and switched episodes.'
+
+ensure_controls 'content-desc="Options"'
+tap_text Options
+wait_for_text 'text="Playback engine"'
+tap_text 'Playback engine'
+wait_for_text 'text="libmpv"'
+capture player-engine-sheet
+start_recording playback-libmpv 7
+tap_text libmpv
+sleep 1
+wait_for_text 'text="Video ready"'
+wait_for_text 'text="Caption received"'
+capture player-libmpv
+stop_recording playback-libmpv
+ensure_controls 'content-desc="Forward 10 seconds"'
+tap_text 'Forward 10 seconds'
+ensure_controls 'text="Next"'
+adb shell cat "$window" | grep -Eq 'content-desc="Playback position 0:(1[0-9]|2[0-4])"'
+printf '%s\n' 'PASS: Native LGPL libmpv rendered frames and subtitles and sought accurately on 16 KiB emulator.'

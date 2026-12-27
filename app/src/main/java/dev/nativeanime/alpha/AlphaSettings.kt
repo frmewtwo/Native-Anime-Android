@@ -1,7 +1,13 @@
 package dev.nativeanime.alpha
 
 import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -9,26 +15,36 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.LoadingIndicator
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -37,24 +53,38 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.onFocusEvent
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.SingletonImageLoader
+import java.io.File
+import java.util.Locale
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import uniffi.native_anime_core.AnikotoHealth
 import uniffi.native_anime_core.CatalogException
+import uniffi.native_anime_core.checkAnikotoHealth
 import uniffi.native_anime_core.clearCatalogCache
 import uniffi.native_anime_core.validateTmdbToken
 
@@ -80,20 +110,354 @@ internal fun artworkFailure(error: CatalogException): ArtworkConnection = when (
     else -> ArtworkConnection.Unavailable
 }
 
-private enum class SettingsPage(
+internal enum class SettingsPage(
+    val group: String,
     val title: String,
     val subtitle: String,
     val icon: AlphaIcon,
-    val tile: Color,
-    val keywords: String,
 ) {
-    Playback("Playback", "Quality, engine, autoplay", AlphaIcon.Play, Color(0xFF2D4349), "engine media3 exoplayer auto next autoplay episode"),
-    Controls("Player controls", "Gestures, seek and screen fit", AlphaIcon.Sliders, Color(0xFF473A30), "fit crop stretch side gestures double tap brightness volume"),
-    Tracks("Audio & subtitles", "Preferred languages and subtitle size", AlphaIcon.Captions, Color(0xFF3E384B), "audio language japanese english subtitles captions size small medium large"),
-    Sources("Sources", "AniList artwork and playback status", AlphaIcon.Layers, Color(0xFF2E433B), "anikoto anilist tmdb token api key artwork enhancement"),
-    Appearance("Appearance", "Motion and blur", AlphaIcon.Palette, Color(0xFF3E384B), "expressive motion reduced animations background blur glass"),
-    Storage("Storage", "Image and metadata cache", AlphaIcon.Storage, Color(0xFF2D4349), "clear cache disk image metadata memory storage"),
-    About("About", "Version, credits and licenses", AlphaIcon.Info, Color(0xFF2D4349), "still version credits licenses anilist tmdb media3"),
+    Watching("Watching", "Watching", "Engine, quality, auto-next, resume", AlphaIcon.Play),
+    Controls("Watching", "Player Controls", "Seek interval, auto-hide, gestures, fit", AlphaIcon.Sliders),
+    Tracks("Watching", "Audio & Subtitles", "Languages, subtitle size, color and edge", AlphaIcon.Captions),
+    Appearance("Customization", "Appearance", "Theme mode, accent, blur, motion, haptics", AlphaIcon.Palette),
+    Sources("Customization", "Sources & Artwork", "AniKoto status, AniList and optional TMDB", AlphaIcon.Layers),
+    Storage("Customization", "Storage", "Artwork cache, metadata cache and history", AlphaIcon.Storage),
+    About("Customization", "About", "Version, credits and open source licenses", AlphaIcon.Info),
+}
+
+internal data class SettingsSearchEntry(
+    val prefKey: String,
+    val category: SettingsPage,
+    val title: String,
+    val subtitle: String,
+    val keywords: String,
+)
+
+internal object StillSettingsIndex {
+    val entries: List<SettingsSearchEntry> = listOf(
+        // Watching
+        SettingsSearchEntry(
+            prefKey = "watching.engine",
+            category = SettingsPage.Watching,
+            title = "Playback engine",
+            subtitle = "Auto, Media3 ExoPlayer, or native libmpv",
+            keywords = "player engine media3 exoplayer libmpv mpv decoder",
+        ),
+        SettingsSearchEntry(
+            prefKey = "watching.quality",
+            category = SettingsPage.Watching,
+            title = "Quality preference",
+            subtitle = "Auto, 1080p, 720p, or 480p",
+            keywords = "resolution video quality 1080p 720p 480p adaptive stream",
+        ),
+        SettingsSearchEntry(
+            prefKey = "watching.auto_next",
+            category = SettingsPage.Watching,
+            title = "Auto-next episode",
+            subtitle = "Automatically advance when an episode finishes",
+            keywords = "autoplay next episode continuous watching",
+        ),
+        SettingsSearchEntry(
+            prefKey = "watching.resume_mode",
+            category = SettingsPage.Watching,
+            title = "Resume behavior",
+            subtitle = "Always resume, ask, or start over",
+            keywords = "resume progress checkpoint position start over",
+        ),
+        // Player Controls
+        SettingsSearchEntry(
+            prefKey = "controls.seek_interval",
+            category = SettingsPage.Controls,
+            title = "Seek interval",
+            subtitle = "Jump 5s, 10s, 15s, or 30s per tap",
+            keywords = "skip forward rewind seek seconds duration",
+        ),
+        SettingsSearchEntry(
+            prefKey = "controls.auto_hide",
+            category = SettingsPage.Controls,
+            title = "Controls auto-hide",
+            subtitle = "Hide player overlay after 2s, 3s, 5s, or never",
+            keywords = "overlay timeout hide controls timer never",
+        ),
+        SettingsSearchEntry(
+            prefKey = "controls.double_tap",
+            category = SettingsPage.Controls,
+            title = "Double-tap seek",
+            subtitle = "Double-tap left or right side to seek",
+            keywords = "double tap gesture seek skip sides",
+        ),
+        SettingsSearchEntry(
+            prefKey = "controls.brightness_gesture",
+            category = SettingsPage.Controls,
+            title = "Brightness gesture",
+            subtitle = "Swipe vertically on left edge to adjust brightness",
+            keywords = "screen brightness swipe gesture left side",
+        ),
+        SettingsSearchEntry(
+            prefKey = "controls.volume_gesture",
+            category = SettingsPage.Controls,
+            title = "Volume gesture",
+            subtitle = "Swipe vertically on right edge to adjust volume",
+            keywords = "audio volume swipe gesture right side",
+        ),
+        SettingsSearchEntry(
+            prefKey = "controls.fit_mode",
+            category = SettingsPage.Controls,
+            title = "Default screen fit",
+            subtitle = "Fit, Crop, or Stretch video framing",
+            keywords = "aspect ratio fit crop stretch zoom video",
+        ),
+        // Audio & Subtitles
+        SettingsSearchEntry(
+            prefKey = "tracks.audio",
+            category = SettingsPage.Tracks,
+            title = "Preferred audio",
+            subtitle = "Auto, Japanese, or English audio track",
+            keywords = "audio language sub dub japanese english track",
+        ),
+        SettingsSearchEntry(
+            prefKey = "tracks.subtitle",
+            category = SettingsPage.Tracks,
+            title = "Preferred subtitles",
+            subtitle = "Auto, English, Japanese, or Off",
+            keywords = "captions subtitle language english japanese off",
+        ),
+        SettingsSearchEntry(
+            prefKey = "tracks.subtitle_size",
+            category = SettingsPage.Tracks,
+            title = "Subtitle size",
+            subtitle = "Small, Medium, or Large text",
+            keywords = "caption font size text scale small medium large",
+        ),
+        SettingsSearchEntry(
+            prefKey = "tracks.subtitle_color",
+            category = SettingsPage.Tracks,
+            title = "Subtitle color",
+            subtitle = "White, Warm Cream, Yellow, or Mint",
+            keywords = "caption color white cream yellow mint tint",
+        ),
+        SettingsSearchEntry(
+            prefKey = "tracks.subtitle_edge",
+            category = SettingsPage.Tracks,
+            title = "Subtitle edge style",
+            subtitle = "Drop shadow, Outline, Background box, or None",
+            keywords = "caption border outline shadow box background",
+        ),
+        // Appearance
+        SettingsSearchEntry(
+            prefKey = "appearance.theme_mode",
+            category = SettingsPage.Appearance,
+            title = "Theme mode",
+            subtitle = "Still Dark, AMOLED Black, Light, or Follow System",
+            keywords = "dark mode amoled light theme system appearance",
+        ),
+        SettingsSearchEntry(
+            prefKey = "appearance.color_source",
+            category = SettingsPage.Appearance,
+            title = "Accent color source",
+            subtitle = "Still Mint, Material You, Presets, or Custom color",
+            keywords = "dynamic color material you mint preset custom accent",
+        ),
+        SettingsSearchEntry(
+            prefKey = "appearance.accent_preset",
+            category = SettingsPage.Appearance,
+            title = "Accent presets",
+            subtitle = "Mint, Lavender, Ocean Blue, Rose, Amber, Neutral",
+            keywords = "color swatch palette lavender ocean rose amber neutral",
+        ),
+        SettingsSearchEntry(
+            prefKey = "appearance.custom_color",
+            category = SettingsPage.Appearance,
+            title = "Custom accent color",
+            subtitle = "Pick a swatch or enter a hex color code",
+            keywords = "hex color custom accent picker rgb",
+        ),
+        SettingsSearchEntry(
+            prefKey = "appearance.blur",
+            category = SettingsPage.Appearance,
+            title = "Background blur",
+            subtitle = "Frosted glass navigation bar and sheets",
+            keywords = "haze glass blur transparency frosted",
+        ),
+        SettingsSearchEntry(
+            prefKey = "appearance.blur_intensity",
+            category = SettingsPage.Appearance,
+            title = "Blur intensity",
+            subtitle = "Adjust glass blur strength from 0.4× to 1.2×",
+            keywords = "blur strength slider radius glass intensity",
+        ),
+        SettingsSearchEntry(
+            prefKey = "appearance.ambient_glow",
+            category = SettingsPage.Appearance,
+            title = "Ambient artwork glow",
+            subtitle = "Subtle atmospheric backdrop tint behind featured cards",
+            keywords = "ambient glow backdrop tint lighting",
+        ),
+        SettingsSearchEntry(
+            prefKey = "appearance.motion",
+            category = SettingsPage.Appearance,
+            title = "Expressive motion",
+            subtitle = "Spring physics and Material 3 expressive transitions",
+            keywords = "animations reduced motion spring expressive",
+        ),
+        SettingsSearchEntry(
+            prefKey = "appearance.haptics",
+            category = SettingsPage.Appearance,
+            title = "Haptic feedback",
+            subtitle = "Subtle tactile confirmation on buttons and switches",
+            keywords = "vibration touch haptics tactile feedback",
+        ),
+        SettingsSearchEntry(
+            prefKey = "appearance.reset",
+            category = SettingsPage.Appearance,
+            title = "Reset appearance",
+            subtitle = "Restore Still Dark, Still Mint, blur and motion defaults",
+            keywords = "reset defaults restore theme appearance",
+        ),
+        // Sources & Artwork
+        SettingsSearchEntry(
+            prefKey = "sources.anikoto",
+            category = SettingsPage.Sources,
+            title = "AniKoto source health",
+            subtitle = "Check provider reachability, catalog count and stream status",
+            keywords = "anikoto provider health stream catalog reachability",
+        ),
+        SettingsSearchEntry(
+            prefKey = "sources.tmdb_enhancement",
+            category = SettingsPage.Sources,
+            title = "TMDB artwork enhancement",
+            subtitle = "Optional backdrop and poster enhancement with verified matches",
+            keywords = "tmdb anilist artwork token api key posters backdrops",
+        ),
+        SettingsSearchEntry(
+            prefKey = "sources.tmdb_token",
+            category = SettingsPage.Sources,
+            title = "TMDB API read token",
+            subtitle = "Add, replace, or remove your encrypted TMDB credential",
+            keywords = "tmdb token key credential encrypted keystore",
+        ),
+        // Storage
+        SettingsSearchEntry(
+            prefKey = "storage.cache_sizes",
+            category = SettingsPage.Storage,
+            title = "Cache usage",
+            subtitle = "Inspect Coil artwork disk cache and Rust metadata cache",
+            keywords = "coil image disk cache rust metadata catalog size bytes",
+        ),
+        SettingsSearchEntry(
+            prefKey = "storage.clear_cache",
+            category = SettingsPage.Storage,
+            title = "Clear cache",
+            subtitle = "Clear cached images and metadata without losing progress",
+            keywords = "delete free space clear artwork metadata cache",
+        ),
+        SettingsSearchEntry(
+            prefKey = "storage.clear_history",
+            category = SettingsPage.Storage,
+            title = "Viewing history",
+            subtitle = "Clear saved episode viewing history entries",
+            keywords = "history watched episodes clear remove progress",
+        ),
+        // About
+        SettingsSearchEntry(
+            prefKey = "about.version",
+            category = SettingsPage.About,
+            title = "App version",
+            subtitle = "Installed Still build version and code",
+            keywords = "version build number still info",
+        ),
+        SettingsSearchEntry(
+            prefKey = "about.credits",
+            category = SettingsPage.About,
+            title = "Credits & attributions",
+            subtitle = "AniList, TMDB, Media3, libmpv/FFmpeg, Haze, Coil",
+            keywords = "credits anilist tmdb media3 libmpv ffmpeg haze coil",
+        ),
+        SettingsSearchEntry(
+            prefKey = "about.licenses",
+            category = SettingsPage.About,
+            title = "Open source licenses",
+            subtitle = "Inspect Apache-2.0, MIT and LGPL-2.1+ notices",
+            keywords = "open source licenses apache mit lgpl legal notices",
+        ),
+    )
+
+    fun search(query: String): List<SettingsSearchEntry> {
+        val needle = query.trim().lowercase(Locale.US)
+        if (needle.isEmpty()) return emptyList()
+        val tokens = needle.split(Regex("\\s+")).filter { it.isNotEmpty() }
+        return entries
+            .mapNotNull { entry ->
+                val titleLower = entry.title.lowercase(Locale.US)
+                val subtitleLower = entry.subtitle.lowercase(Locale.US)
+                val categoryLower = entry.category.title.lowercase(Locale.US)
+                val keywordsLower = entry.keywords.lowercase(Locale.US)
+                val haystack = "$titleLower $subtitleLower $categoryLower $keywordsLower"
+                if (!tokens.all { token -> haystack.contains(token) }) return@mapNotNull null
+
+                val score = when {
+                    titleLower.startsWith(needle) -> 400
+                    titleLower.contains(needle) -> 300
+                    subtitleLower.contains(needle) -> 200
+                    categoryLower.contains(needle) -> 150
+                    else -> 100
+                }
+                score to entry
+            }
+            .sortedWith(
+                compareByDescending<Pair<Int, SettingsSearchEntry>> { it.first }
+                    .thenBy { it.second.category.ordinal }
+                    .thenBy { it.second.title },
+            )
+            .map { it.second }
+    }
+}
+
+internal fun parseHexColorArgb(raw: String): Long? {
+    val clean = raw.trim().removePrefix("#").uppercase(Locale.US)
+    if (clean.length != 6 && clean.length != 8) return null
+    val parsed = clean.toLongOrNull(16) ?: return null
+    return if (clean.length == 6) parsed or 0xFF000000L else parsed or 0xFF000000L
+}
+
+internal fun formatHexColor(argb: Long): String {
+    val rgb = argb and 0x00FFFFFFL
+    return String.format(Locale.US, "#%06X", rgb)
+}
+
+internal fun formatCacheBytes(bytes: Long): String {
+    val safe = bytes.coerceAtLeast(0L)
+    return when {
+        safe < 1024L -> "$safe B"
+        safe < 1024L * 1024L -> String.format(Locale.US, "%.1f KB", safe / 1024.0)
+        else -> String.format(Locale.US, "%.1f MB", safe / (1024.0 * 1024.0))
+    }
+}
+
+internal fun calculateDirectoryBytes(directory: File): Long {
+    if (!directory.exists()) return 0L
+    if (directory.isFile) return directory.length()
+    var total = 0L
+    val stack = ArrayDeque<File>()
+    stack.add(directory)
+    while (stack.isNotEmpty()) {
+        val current = stack.removeLast()
+        val children = current.listFiles() ?: continue
+        for (child in children) {
+            if (child.isDirectory) {
+                stack.addLast(child)
+            } else if (child.isFile) {
+                total += child.length()
+            }
+        }
+    }
+    return total
+}
+
+private sealed interface AnikotoHealthUiState {
+    data object Loading : AnikotoHealthUiState
+    data class Ready(val health: AnikotoHealth) : AnikotoHealthUiState
+    data class Error(val message: String) : AnikotoHealthUiState
 }
 
 @Composable
@@ -110,29 +474,93 @@ internal fun AlphaSettings(
     onMotion: (Boolean) -> Unit,
     onToken: suspend (String) -> String?,
 ) {
-    var query by rememberSaveable { mutableStateOf("") }
-    var page by rememberSaveable { mutableStateOf<SettingsPage?>(null) }
+    val palette = LocalStillPalette.current
     val context = LocalContext.current
-    val preferences = remember(context) { context.getSharedPreferences("playback_settings", Context.MODE_PRIVATE) }
+    val store = remember(context.applicationContext) { StillPreferencesStore.get(context.applicationContext) }
+    val database = remember(context.applicationContext) { StillDatabase.get(context.applicationContext) }
+    val themeConfig by store.themeConfig.collectAsState()
+    val playbackPrefs by store.playbackPreferences.collectAsState()
+    val progressVersion by StillDatabase.progressVersion.collectAsState()
+
     val scope = rememberCoroutineScope()
-    var result by remember { mutableStateOf<String?>(null) }
+    var query by rememberSaveable { mutableStateOf("") }
+    var activePage by rememberSaveable { mutableStateOf<SettingsPage?>(null) }
+    var highlightedPrefKey by rememberSaveable { mutableStateOf<String?>(null) }
+
+    // Keep legacy callbacks from Catalog.kt synchronized if external state changes them.
+    LaunchedEffect(blur) {
+        if (themeConfig.blurEnabled != blur) store.setBlurEnabled(blur)
+    }
+    LaunchedEffect(motion) {
+        if (themeConfig.expressiveMotion != motion) store.setExpressiveMotion(motion)
+    }
+
+    var tokenResult by remember { mutableStateOf<String?>(null) }
     var changingToken by remember { mutableStateOf(false) }
     var tokenInput by remember { mutableStateOf("") }
-    var clearing by remember { mutableStateOf(false) }
-    var autoNext by remember { mutableStateOf(preferences.getBoolean("auto_next", false)) }
-    var audio by remember { mutableStateOf(preferences.getString("audio", null).orEmpty()) }
-    var subtitles by remember { mutableStateOf(preferences.getString("subtitles", null).orEmpty()) }
-    var subtitleSize by remember { mutableStateOf(preferences.getString("subtitle_size", "Medium") ?: "Medium") }
-    var fit by remember { mutableStateOf(preferences.getString("fit", "Fit") ?: "Fit") }
-    var sideGestures by remember { mutableStateOf(preferences.getBoolean("side_gestures", true)) }
-    var diskCacheBytes by remember { mutableStateOf<Long?>(null) }
-    LaunchedEffect(page) {
-        if (page == SettingsPage.Storage) {
-            val loader = SingletonImageLoader.get(context)
-            diskCacheBytes = withContext(Dispatchers.IO) { loader.diskCache?.size ?: 0L }
+
+    var anikotoRefreshNonce by remember { mutableIntStateOf(0) }
+    var anikotoState by remember { mutableStateOf<AnikotoHealthUiState>(AnikotoHealthUiState.Loading) }
+
+    var artworkCacheBytes by remember { mutableStateOf<Long?>(null) }
+    var metadataCacheBytes by remember { mutableStateOf<Long?>(null) }
+    var historyCount by remember { mutableIntStateOf(0) }
+    var clearingCache by remember { mutableStateOf(false) }
+    var confirmingHistoryClear by remember { mutableStateOf(false) }
+    var storageMessage by remember { mutableStateOf<String?>(null) }
+    var licensesDialogOpen by remember { mutableStateOf(false) }
+
+    LaunchedEffect(activePage, anikotoRefreshNonce) {
+        if (activePage == SettingsPage.Sources) {
+            anikotoState = AnikotoHealthUiState.Loading
+            anikotoState = try {
+                val health = withContext(Dispatchers.IO) { checkAnikotoHealth() }
+                AnikotoHealthUiState.Ready(health)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: CatalogException) {
+                AnikotoHealthUiState.Error(
+                    when (error) {
+                        is CatalogException.RateLimited -> "AniKoto rate limit reached. Try again shortly."
+                        is CatalogException.Offline -> "Network offline while reaching AniKoto."
+                        else -> "AniKoto endpoint is currently unavailable."
+                    },
+                )
+            } catch (_: Throwable) {
+                AnikotoHealthUiState.Error("AniKoto status check failed.")
+            }
         }
     }
-    val groups = listOf("Watching" to SettingsPage.entries.take(4), "App" to SettingsPage.entries.drop(4))
+
+    LaunchedEffect(activePage, progressVersion) {
+        if (activePage == SettingsPage.Storage) {
+            val loader = SingletonImageLoader.get(context)
+            val (artBytes, metaBytes, histSize) = withContext(Dispatchers.IO) {
+                val art = loader.diskCache?.size ?: 0L
+                val meta = calculateDirectoryBytes(File(context.cacheDir, "catalog-v1"))
+                val history = database.getViewingHistory(500).size
+                Triple(art, meta, history)
+            }
+            artworkCacheBytes = artBytes
+            metadataCacheBytes = metaBytes
+            historyCount = histSize
+        }
+    }
+
+    LaunchedEffect(highlightedPrefKey, activePage) {
+        if (highlightedPrefKey != null && activePage != null) {
+            delay(2200)
+            highlightedPrefKey = null
+        }
+    }
+
+    val searchMatches = remember(query) { StillSettingsIndex.search(query) }
+    val groups = remember {
+        listOf(
+            "Watching" to listOf(SettingsPage.Watching, SettingsPage.Controls, SettingsPage.Tracks),
+            "Customization & Data" to listOf(SettingsPage.Appearance, SettingsPage.Sources, SettingsPage.Storage, SettingsPage.About),
+        )
+    }
 
     Box(
         Modifier
@@ -142,187 +570,300 @@ internal fun AlphaSettings(
             .displayCutoutPadding(),
         contentAlignment = Alignment.TopCenter,
     ) {
-    Column(
-        Modifier.widthIn(max = 680.dp).fillMaxWidth().padding(start = 20.dp, end = 20.dp, top = 14.dp, bottom = LocalCatalogBottomPadding.current),
-        verticalArrangement = Arrangement.spacedBy(18.dp),
-    ) {
-        SettingsText("Settings", size = 34, weight = FontWeight.SemiBold)
-        Row(
-            Modifier.fillMaxWidth().heightIn(min = 54.dp).background(alphaPanel, RoundedCornerShape(27.dp))
-                .padding(horizontal = 17.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        Column(
+            Modifier
+                .widthIn(max = 680.dp)
+                .fillMaxWidth()
+                .padding(start = 20.dp, end = 20.dp, top = 14.dp, bottom = LocalCatalogBottomPadding.current),
+            verticalArrangement = Arrangement.spacedBy(18.dp),
         ) {
-            AlphaGlyph(AlphaIcon.Search, alphaMuted, Modifier.size(20.dp))
-            SettingsField(
-                value = query, onChange = { query = it.take(100) }, hint = "Find a setting",
-                modifier = Modifier.weight(1f),
-            )
-        }
-        for ((heading, entries) in groups) {
-            val filtered = entries.filter {
-                val needle = query.trim()
-                needle.isEmpty() || "${it.title} ${it.subtitle} ${it.keywords}".contains(needle, ignoreCase = true)
+            SettingsText("Settings", size = 32, weight = FontWeight.SemiBold, color = palette.ink)
+
+            // Search bar
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 50.dp)
+                    .clip(RoundedCornerShape(25.dp))
+                    .background(palette.surfaceHigh)
+                    .border(1.dp, palette.border, RoundedCornerShape(25.dp))
+                    .padding(horizontal = 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                StillIcon(AlphaIcon.Search, palette.muted, Modifier.size(20.dp))
+                SettingsField(
+                    value = query,
+                    onChange = { query = it.take(100) },
+                    hint = "Search preferences, subtitles, themes…",
+                    modifier = Modifier.weight(1f),
+                )
+                if (query.isNotEmpty()) {
+                    Box(
+                        Modifier
+                            .size(32.dp)
+                            .clip(CircleShape)
+                            .clickable(role = Role.Button) { query = "" },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        StillIcon(AlphaIcon.Close, palette.muted, Modifier.size(16.dp))
+                    }
+                }
             }
-            if (filtered.isNotEmpty()) {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    SettingsText(heading, size = 13, weight = FontWeight.SemiBold, color = alphaAccent)
-                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                        filtered.forEachIndexed { index, item ->
-                            val top = if (index == 0) 21.dp else 6.dp
-                            val bottom = if (index == filtered.lastIndex) 21.dp else 6.dp
-                            Row(
-                                Modifier.fillMaxWidth().heightIn(min = 68.dp)
-                                    .clip(RoundedCornerShape(top, top, bottom, bottom)).background(alphaPanel)
-                                    .clickable(role = Role.Button) {
-                                        result = null
-                                        changingToken = false
-                                        tokenInput = ""
-                                        page = item
-                                    }.padding(horizontal = 13.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(13.dp),
-                            ) {
-                                Box(
-                                    Modifier.size(42.dp).background(item.tile, RoundedCornerShape(15.dp)),
-                                    contentAlignment = Alignment.Center,
-                                ) { AlphaGlyph(item.icon, alphaAccent, Modifier.size(22.dp)) }
-                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    SettingsText(item.title, weight = FontWeight.SemiBold)
-                                    SettingsText(item.subtitle, size = 12, color = alphaMuted)
+
+            if (query.isNotBlank()) {
+                if (searchMatches.isEmpty()) {
+                    StillStatusCard(
+                        title = "No matching preferences",
+                        subtitle = "Try terms like \"AMOLED\", \"subtitles\", \"seek\", \"TMDB\", or \"cache\".",
+                    )
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        SettingsText(
+                            "${searchMatches.size} matching ${if (searchMatches.size == 1) "setting" else "settings"}",
+                            size = 13,
+                            weight = FontWeight.SemiBold,
+                            color = palette.accent,
+                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            searchMatches.forEachIndexed { index, entry ->
+                                val top = if (index == 0) 18.dp else 6.dp
+                                val bottom = if (index == searchMatches.lastIndex) 18.dp else 6.dp
+                                Row(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 58.dp)
+                                        .clip(RoundedCornerShape(top, top, bottom, bottom))
+                                        .background(palette.surfaceHigh)
+                                        .border(1.dp, palette.border, RoundedCornerShape(top, top, bottom, bottom))
+                                        .clickable(role = Role.Button) {
+                                            tokenResult = null
+                                            storageMessage = null
+                                            confirmingHistoryClear = false
+                                            changingToken = false
+                                            highlightedPrefKey = entry.prefKey
+                                            activePage = entry.category
+                                        }
+                                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    Box(
+                                        Modifier
+                                            .size(36.dp)
+                                            .clip(RoundedCornerShape(11.dp))
+                                            .background(palette.accentDim),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        StillIcon(entry.category.icon, palette.accent, Modifier.size(19.dp))
+                                    }
+                                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            BasicText(
+                                                text = entry.title,
+                                                style = TextStyle(color = palette.ink, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold),
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                            BasicText(
+                                                text = "· ${entry.category.title}",
+                                                style = TextStyle(color = palette.accent, fontSize = 11.5.sp, fontWeight = FontWeight.Medium),
+                                                maxLines = 1,
+                                            )
+                                        }
+                                        BasicText(
+                                            text = entry.subtitle,
+                                            style = TextStyle(color = palette.muted, fontSize = 12.sp),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    StillIcon(AlphaIcon.Right, palette.muted, Modifier.size(16.dp))
                                 }
-                                AlphaGlyph(AlphaIcon.Right, alphaMuted, Modifier.size(17.dp))
+                            }
+                        }
+                    }
+                }
+            } else {
+                for ((heading, entries) in groups) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        SettingsText(heading, size = 13, weight = FontWeight.SemiBold, color = palette.accent)
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            entries.forEachIndexed { index, item ->
+                                val top = if (index == 0) 20.dp else 6.dp
+                                val bottom = if (index == entries.lastIndex) 20.dp else 6.dp
+                                val shape = RoundedCornerShape(top, top, bottom, bottom)
+                                Row(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 60.dp)
+                                        .clip(shape)
+                                        .background(palette.surfaceHigh)
+                                        .border(1.dp, palette.border, shape)
+                                        .clickable(role = Role.Button) {
+                                            tokenResult = null
+                                            storageMessage = null
+                                            confirmingHistoryClear = false
+                                            changingToken = false
+                                            tokenInput = ""
+                                            highlightedPrefKey = null
+                                            activePage = item
+                                        }
+                                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    Box(
+                                        Modifier
+                                            .size(38.dp)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(palette.accentDim),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        StillIcon(item.icon, palette.accent, Modifier.size(20.dp))
+                                    }
+                                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        SettingsText(item.title, size = 15, weight = FontWeight.SemiBold, color = palette.ink)
+                                        SettingsText(item.subtitle, size = 12, color = palette.muted)
+                                    }
+                                    StillIcon(AlphaIcon.Right, palette.muted, Modifier.size(17.dp))
+                                }
                             }
                         }
                     }
                 }
             }
         }
-    }
     }
 
-    val selection = page ?: return
-    AlphaSheet(onDismiss = {
-        page = null
-        tokenInput = ""
-    }, blur = blur) {
+    val selection = activePage ?: return
+    AlphaSheet(
+        onDismiss = {
+            activePage = null
+            highlightedPrefKey = null
+            tokenInput = ""
+            confirmingHistoryClear = false
+            licensesDialogOpen = false
+        },
+        blur = themeConfig.blurEnabled,
+    ) {
+        val sheetScroll = rememberScrollState()
         Column(
-            Modifier.verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            Modifier
+                .fillMaxWidth()
+                .imePadding()
+                .verticalScroll(sheetScroll),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            SettingsText(selection.title, size = 24, weight = FontWeight.SemiBold)
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Box(
+                        Modifier
+                            .size(34.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(palette.accentDim),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        StillIcon(selection.icon, palette.accent, Modifier.size(18.dp))
+                    }
+                    SettingsText(selection.title, size = 22, weight = FontWeight.SemiBold, color = palette.ink)
+                }
+                StillIconButton(
+                    description = "Close ${selection.title}",
+                    onClick = {
+                        activePage = null
+                        highlightedPrefKey = null
+                        tokenInput = ""
+                    },
+                    size = 36.dp,
+                ) {
+                    StillIcon(AlphaIcon.Close, palette.ink, Modifier.size(17.dp))
+                }
+            }
+
             when (selection) {
-                SettingsPage.Playback -> {
-                    StillStatusCard(
-                        title = "Media3 ExoPlayer",
-                        subtitle = "Automatic adaptive quality.",
-                    )
-                    SettingsSwitch("Autoplay next episode", autoNext) {
-                        autoNext = it
-                        preferences.edit().putBoolean("auto_next", it).apply()
-                    }
-                }
-                SettingsPage.Controls -> {
-                    SettingsText("Screen fit", weight = FontWeight.SemiBold)
-                    Choices(listOf("Fit", "Crop", "Stretch"), fit) {
-                        fit = it
-                        preferences.edit().putString("fit", it).apply()
-                    }
-                    SettingsSwitch("Side gestures", sideGestures) {
-                        sideGestures = it
-                        preferences.edit().putBoolean("side_gestures", it).apply()
-                    }
-                    SettingsText("Double-tap sides to seek 10s. Drag left/right sides for brightness and volume.", color = alphaMuted)
-                }
-                SettingsPage.Tracks -> {
-                    SettingsText("Preferred audio", weight = FontWeight.SemiBold)
-                    Choices(listOf("Auto", "Japanese", "English"), languageLabel(audio)) {
-                        audio = languageCode(it)
-                        preferences.edit().putString("audio", audio).apply()
-                    }
-                    SettingsText("Preferred subtitles", weight = FontWeight.SemiBold)
-                    Choices(listOf("Auto", "English", "Japanese", "Off"), languageLabel(subtitles)) {
-                        subtitles = languageCode(it)
-                        preferences.edit().putString("subtitles", subtitles).apply()
-                    }
-                    SettingsText("Subtitle size", weight = FontWeight.SemiBold)
-                    Choices(listOf("Small", "Medium", "Large"), subtitleSize) {
-                        subtitleSize = it
-                        preferences.edit().putString("subtitle_size", it).apply()
-                    }
-                }
-                SettingsPage.Sources -> {
-                    StillStatusCard(
-                        title = "Streaming unavailable",
-                        subtitle = "Playback is currently unavailable. Please try again later.",
-                    )
-                    SettingsText("Artwork", weight = FontWeight.SemiBold)
-                    SettingsText("AniList artwork is included by default. TMDB can enhance verified matches when configured.", color = alphaMuted)
-                    SettingsSwitch("TMDB enhancement", enhancement, enabled = configured && !saving, change = setEnhancement)
-                    SettingsText(connection.message, color = alphaMuted)
-                    if (configured && enhancement && connection != ArtworkConnection.Checking && connection != ArtworkConnection.Connected) {
-                        SettingsButton("Retry connection", onRetry)
-                    }
-                    if (!changingToken) {
-                        SettingsButton(if (configured) "Replace TMDB token" else "Add TMDB token") {
-                            changingToken = true
-                            result = null
-                        }
-                    }
-                    if (changingToken) {
-                        val bringIntoView = remember { BringIntoViewRequester() }
-                        Column(
-                            Modifier.fillMaxWidth().bringIntoViewRequester(bringIntoView),
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            SettingsField(
-                                value = tokenInput,
-                                onChange = { tokenInput = it.take(4096) },
-                                hint = "TMDB API read token",
-                                secret = true,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .onFocusEvent { focusState ->
-                                        if (focusState.isFocused) {
-                                            scope.launch { bringIntoView.bringIntoView() }
-                                        }
-                                    }
-                                    .background(alphaPanel, RoundedCornerShape(12.dp))
-                                    .padding(14.dp),
-                            )
-                            if (tokenInput.isNotBlank() && !saving) SettingsButton("Validate and save") {
-                                val value = tokenInput.trim()
-                                tokenInput = ""
-                                scope.launch {
-                                    result = onToken(value)
-                                    changingToken = false
-                                }
+                SettingsPage.Watching -> WatchingSheetContent(
+                    prefs = playbackPrefs,
+                    store = store,
+                    highlightedKey = highlightedPrefKey,
+                )
+                SettingsPage.Controls -> ControlsSheetContent(
+                    prefs = playbackPrefs,
+                    store = store,
+                    highlightedKey = highlightedPrefKey,
+                )
+                SettingsPage.Tracks -> AudioSubtitlesSheetContent(
+                    prefs = playbackPrefs,
+                    store = store,
+                    highlightedKey = highlightedPrefKey,
+                )
+                SettingsPage.Appearance -> AppearanceSheetContent(
+                    config = themeConfig,
+                    store = store,
+                    highlightedKey = highlightedPrefKey,
+                    onBlurSync = onBlur,
+                    onMotionSync = onMotion,
+                )
+                SettingsPage.Sources -> SourcesSheetContent(
+                    anikotoState = anikotoState,
+                    onRefreshAnikoto = { anikotoRefreshNonce++ },
+                    configured = configured,
+                    connection = connection,
+                    saving = saving,
+                    enhancement = enhancement,
+                    onRetry = onRetry,
+                    setEnhancement = setEnhancement,
+                    changingToken = changingToken,
+                    onStartChangeToken = {
+                        changingToken = true
+                        tokenResult = null
+                    },
+                    tokenInput = tokenInput,
+                    onTokenInputChange = { tokenInput = it.take(4096) },
+                    onSubmitToken = {
+                        val value = tokenInput.trim()
+                        if (value.isNotEmpty() && !saving) {
+                            tokenInput = ""
+                            scope.launch {
+                                tokenResult = onToken(value)
+                                changingToken = false
                             }
                         }
-                    }
-                    if (configured && !saving) SettingsButton("Remove TMDB token") {
-                        scope.launch {
-                            result = onToken("")
-                            changingToken = false
-                            tokenInput = ""
+                    },
+                    onRemoveToken = {
+                        if (!saving) {
+                            scope.launch {
+                                tokenResult = onToken("")
+                                changingToken = false
+                                tokenInput = ""
+                            }
                         }
-                    }
-                    if (saving) SettingsText("Checking artwork settings…", color = alphaMuted)
-                    result?.let { SettingsText(it, color = alphaMuted) }
-                }
-                SettingsPage.Appearance -> {
-                    SettingsSwitch("Expressive motion", motion, change = onMotion)
-                    SettingsSwitch("Background blur", blur, change = onBlur)
-                }
-                SettingsPage.Storage -> {
-                    SettingsText("Image and metadata cache", weight = FontWeight.SemiBold)
-                    diskCacheBytes?.let { bytes ->
-                        SettingsText("Artwork cache · ${formatCacheBytes(bytes)}", color = alphaMuted)
-                    }
-                    SettingsText("Clearing cached data keeps playback progress and preferences.", color = alphaMuted)
-                    SettingsButton(if (clearing) "Clearing cache…" else "Clear cache") {
-                        if (!clearing) {
-                            clearing = true
+                    },
+                    tokenResult = tokenResult,
+                    highlightedKey = highlightedPrefKey,
+                )
+                SettingsPage.Storage -> StorageSheetContent(
+                    artworkCacheBytes = artworkCacheBytes,
+                    metadataCacheBytes = metadataCacheBytes,
+                    historyCount = historyCount,
+                    clearingCache = clearingCache,
+                    confirmingHistoryClear = confirmingHistoryClear,
+                    storageMessage = storageMessage,
+                    highlightedKey = highlightedPrefKey,
+                    onClearCache = {
+                        if (!clearingCache) {
+                            clearingCache = true
+                            storageMessage = null
                             scope.launch {
                                 val loader = SingletonImageLoader.get(context)
                                 val cleared = withContext(Dispatchers.IO) {
@@ -330,68 +871,1074 @@ internal fun AlphaSettings(
                                     clearCatalogCache()
                                 }
                                 loader.memoryCache?.clear()
-                                diskCacheBytes = withContext(Dispatchers.IO) { loader.diskCache?.size ?: 0L }
-                                result = if (cleared) "Cache cleared" else "Could not clear all cached data"
-                                clearing = false
+                                store.bumpCacheClearEpoch()
+                                val (artBytes, metaBytes) = withContext(Dispatchers.IO) {
+                                    (loader.diskCache?.size ?: 0L) to
+                                        calculateDirectoryBytes(File(context.cacheDir, "catalog-v1"))
+                                }
+                                artworkCacheBytes = artBytes
+                                metadataCacheBytes = metaBytes
+                                storageMessage = if (cleared) "Image and metadata caches cleared" else "Could not clear all cached data"
+                                clearingCache = false
                             }
                         }
-                    }
-                    result?.let { SettingsText(it, color = alphaMuted) }
+                    },
+                    onRequestClearHistory = { confirmingHistoryClear = true },
+                    onCancelClearHistory = { confirmingHistoryClear = false },
+                    onConfirmClearHistory = {
+                        confirmingHistoryClear = false
+                        scope.launch {
+                            withContext(Dispatchers.IO) { database.clearHistory() }
+                            historyCount = 0
+                            storageMessage = "Viewing history cleared"
+                        }
+                    },
+                )
+                SettingsPage.About -> AboutSheetContent(
+                    context = context,
+                    licensesOpen = licensesDialogOpen,
+                    onToggleLicenses = { licensesDialogOpen = !licensesDialogOpen },
+                    highlightedKey = highlightedPrefKey,
+                )
+            }
+            Spacer(Modifier.height(4.dp))
+        }
+    }
+}
+
+@Composable
+private fun SettingRowBlock(
+    prefKey: String,
+    highlightedKey: String?,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit,
+) {
+    val palette = LocalStillPalette.current
+    val isHighlighted = prefKey == highlightedKey
+    val bringIntoView = remember { BringIntoViewRequester() }
+    LaunchedEffect(isHighlighted) {
+        if (isHighlighted) {
+            bringIntoView.bringIntoView()
+        }
+    }
+    val bg by animateColorAsState(
+        targetValue = if (isHighlighted) palette.accentDim else palette.surface,
+        animationSpec = tween(220),
+        label = "Setting highlight bg",
+    )
+    val borderColor by animateColorAsState(
+        targetValue = if (isHighlighted) palette.accent else palette.border,
+        animationSpec = tween(220),
+        label = "Setting highlight border",
+    )
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .bringIntoViewRequester(bringIntoView)
+            .clip(RoundedCornerShape(16.dp))
+            .background(bg)
+            .border(1.dp, borderColor, RoundedCornerShape(16.dp))
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        content()
+    }
+}
+
+@Composable
+private fun WatchingSheetContent(
+    prefs: StillPlaybackPreferences,
+    store: StillPreferencesStore,
+    highlightedKey: String?,
+) {
+    val palette = LocalStillPalette.current
+    val mpvAvailable = remember { MpvEngineBridge.isAvailable }
+
+    SettingRowBlock("watching.engine", highlightedKey) {
+        SettingsText("Playback engine", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
+        StillSegmentedGroup(
+            options = PlayerEnginePreference.entries,
+            selected = prefs.enginePreference,
+            labelOf = {
+                when (it) {
+                    PlayerEnginePreference.Auto -> "Auto"
+                    PlayerEnginePreference.Media3 -> "Media3"
+                    PlayerEnginePreference.LibMpv -> "libmpv"
                 }
-                SettingsPage.About -> {
-                    SettingsText("still.", weight = FontWeight.SemiBold)
-                    SettingsText("Anime metadata and default artwork provided by AniList.", color = alphaMuted)
-                    SettingsText("This product uses the TMDB API but is not endorsed or certified by TMDB.", color = alphaMuted)
-                    SettingsText("Playback powered by AndroidX Media3.", color = alphaMuted)
+            },
+            onSelect = { store.setEnginePreference(it) },
+            isEnabled = { it != PlayerEnginePreference.LibMpv || mpvAvailable },
+        )
+        SettingsText(
+            text = if (mpvAvailable) {
+                "Auto uses Media3 ExoPlayer first and switches to native libmpv on incompatible codecs."
+            } else {
+                "Media3 ExoPlayer is active. Native libmpv is not packaged for this device build."
+            },
+            size = 12,
+            color = palette.muted,
+        )
+    }
+
+    SettingRowBlock("watching.quality", highlightedKey) {
+        SettingsText("Preferred quality", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
+        val qualities = listOf("auto" to "Auto", "1080p" to "1080p", "720p" to "720p", "480p" to "480p")
+        StillSegmentedGroup(
+            options = qualities.map { it.first },
+            selected = prefs.qualityPreference,
+            labelOf = { key -> qualities.firstOrNull { it.first == key }?.second ?: key },
+            onSelect = { store.setQualityPreference(it) },
+        )
+    }
+
+    SettingRowBlock("watching.auto_next", highlightedKey) {
+        StillSwitchRow(
+            label = "Auto-next episode",
+            subtitle = "Automatically advance when an episode ends",
+            checked = prefs.autoNext,
+            onCheckedChange = { store.setAutoNext(it) },
+        )
+    }
+
+    SettingRowBlock("watching.resume_mode", highlightedKey) {
+        SettingsText("Resume behavior", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
+        val modes = listOf("always_resume" to "Always resume", "ask_or_resume" to "Ask", "start_over" to "Start over")
+        StillSegmentedGroup(
+            options = modes.map { it.first },
+            selected = prefs.resumeMode,
+            labelOf = { key -> modes.firstOrNull { it.first == key }?.second ?: "Ask" },
+            onSelect = { store.setResumeMode(it) },
+        )
+    }
+}
+
+@Composable
+private fun ControlsSheetContent(
+    prefs: StillPlaybackPreferences,
+    store: StillPreferencesStore,
+    highlightedKey: String?,
+) {
+    val palette = LocalStillPalette.current
+
+    SettingRowBlock("controls.seek_interval", highlightedKey) {
+        SettingsText("Seek interval", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
+        StillSegmentedGroup(
+            options = listOf(5, 10, 15, 30),
+            selected = prefs.seekIntervalSeconds,
+            labelOf = { "${it}s" },
+            onSelect = { store.setSeekIntervalSeconds(it) },
+        )
+    }
+
+    SettingRowBlock("controls.auto_hide", highlightedKey) {
+        SettingsText("Controls auto-hide", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
+        StillSegmentedGroup(
+            options = listOf(2, 3, 5, 0),
+            selected = prefs.autoHideSeconds,
+            labelOf = { if (it <= 0) "Never" else "${it}s" },
+            onSelect = { store.setAutoHideSeconds(it) },
+        )
+    }
+
+    SettingRowBlock("controls.double_tap", highlightedKey) {
+        StillSwitchRow(
+            label = "Double-tap to seek",
+            subtitle = "Tap left or right side of the player to jump ${prefs.seekIntervalSeconds}s",
+            checked = prefs.doubleTapSeekEnabled,
+            onCheckedChange = { store.setDoubleTapSeekEnabled(it) },
+        )
+    }
+
+    SettingRowBlock("controls.brightness_gesture", highlightedKey) {
+        StillSwitchRow(
+            label = "Brightness gesture",
+            subtitle = "Vertical swipe on left side adjusts screen brightness",
+            checked = prefs.brightnessGestureEnabled,
+            onCheckedChange = { store.setBrightnessGestureEnabled(it) },
+        )
+    }
+
+    SettingRowBlock("controls.volume_gesture", highlightedKey) {
+        StillSwitchRow(
+            label = "Volume gesture",
+            subtitle = "Vertical swipe on right side adjusts media volume",
+            checked = prefs.volumeGestureEnabled,
+            onCheckedChange = { store.setVolumeGestureEnabled(it) },
+        )
+    }
+
+    SettingRowBlock("controls.fit_mode", highlightedKey) {
+        SettingsText("Default screen fit", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
+        StillSegmentedGroup(
+            options = PlayerFitMode.entries,
+            selected = prefs.defaultFitMode,
+            labelOf = { it.label },
+            onSelect = { store.setDefaultFitMode(it) },
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun AudioSubtitlesSheetContent(
+    prefs: StillPlaybackPreferences,
+    store: StillPreferencesStore,
+    highlightedKey: String?,
+) {
+    val palette = LocalStillPalette.current
+
+    // Live subtitle preview
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(
+                Brush.linearGradient(
+                    listOf(Color(0xFF0C1216), Color(0xFF192429)),
+                ),
+            )
+            .border(1.dp, palette.border, RoundedCornerShape(16.dp))
+            .padding(horizontal = 16.dp, vertical = 18.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        val style = prefs.subtitleStyle
+        val previewFontSize = when (style.size) {
+            SubtitleSizePreset.Small -> 13.sp
+            SubtitleSizePreset.Medium -> 16.sp
+            SubtitleSizePreset.Large -> 19.sp
+        }
+        val previewColor = Color(style.color.argb)
+        val previewBoxBg = if (style.edge == SubtitleEdgePreset.BackgroundBox) Color(0xB3000000) else Color.Transparent
+        val previewShadow = when (style.edge) {
+            SubtitleEdgePreset.DropShadow -> Shadow(Color(0xCC000000), blurRadius = 6f)
+            SubtitleEdgePreset.Outline -> Shadow(Color(0xFF000000), blurRadius = 3f)
+            else -> null
+        }
+        Box(
+            Modifier
+                .clip(RoundedCornerShape(6.dp))
+                .background(previewBoxBg)
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+        ) {
+            BasicText(
+                text = "Even still frames carry momentum.",
+                style = TextStyle(
+                    color = previewColor,
+                    fontSize = previewFontSize,
+                    fontWeight = FontWeight.Medium,
+                    shadow = previewShadow,
+                ),
+            )
+        }
+    }
+
+    SettingRowBlock("tracks.audio", highlightedKey) {
+        SettingsText("Preferred audio", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
+        val audioOptions = listOf("" to "Auto", "ja" to "Japanese", "en" to "English")
+        StillSegmentedGroup(
+            options = audioOptions.map { it.first },
+            selected = prefs.preferredAudio,
+            labelOf = { code -> audioOptions.firstOrNull { it.first == code }?.second ?: "Auto" },
+            onSelect = { store.setPreferredAudio(it) },
+        )
+    }
+
+    SettingRowBlock("tracks.subtitle", highlightedKey) {
+        SettingsText("Preferred subtitles", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
+        val subtitleOptions = listOf("" to "Auto", "en" to "English", "ja" to "Japanese", "off" to "Off")
+        StillSegmentedGroup(
+            options = subtitleOptions.map { it.first },
+            selected = prefs.preferredSubtitle,
+            labelOf = { code -> subtitleOptions.firstOrNull { it.first == code }?.second ?: "Auto" },
+            onSelect = { store.setPreferredSubtitle(it) },
+        )
+    }
+
+    SettingRowBlock("tracks.subtitle_size", highlightedKey) {
+        SettingsText("Subtitle size", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
+        StillSegmentedGroup(
+            options = SubtitleSizePreset.entries,
+            selected = prefs.subtitleStyle.size,
+            labelOf = { it.label },
+            onSelect = { store.setSubtitleSize(it) },
+        )
+    }
+
+    SettingRowBlock("tracks.subtitle_color", highlightedKey) {
+        SettingsText("Subtitle color", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            SubtitleColorPreset.entries.forEach { preset ->
+                val selected = prefs.subtitleStyle.color == preset
+                Row(
+                    Modifier
+                        .heightIn(min = 40.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(if (selected) palette.accent else palette.surfaceHighest)
+                        .border(1.dp, if (selected) palette.accent else palette.border, RoundedCornerShape(12.dp))
+                        .clickable(role = Role.RadioButton) { store.setSubtitleColor(preset) }
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                ) {
+                    Box(
+                        Modifier
+                            .size(14.dp)
+                            .clip(CircleShape)
+                            .background(Color(preset.argb))
+                            .border(1.dp, palette.borderStrong, CircleShape),
+                    )
+                    BasicText(
+                        preset.label,
+                        style = TextStyle(
+                            color = if (selected) palette.onAccent else palette.ink,
+                            fontSize = 12.5.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    SettingRowBlock("tracks.subtitle_edge", highlightedKey) {
+        SettingsText("Subtitle edge style", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            SubtitleEdgePreset.entries.forEach { preset ->
+                StillChip(
+                    label = preset.label,
+                    selected = prefs.subtitleStyle.edge == preset,
+                    onClick = { store.setSubtitleEdge(preset) },
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun AppearanceSheetContent(
+    config: StillThemeConfig,
+    store: StillPreferencesStore,
+    highlightedKey: String?,
+    onBlurSync: (Boolean) -> Unit,
+    onMotionSync: (Boolean) -> Unit,
+) {
+    val palette = LocalStillPalette.current
+    val focusManager = LocalFocusManager.current
+    var hexInput by remember(config.customAccentArgb) { mutableStateOf(formatHexColor(config.customAccentArgb)) }
+    var hexError by remember { mutableStateOf<String?>(null) }
+
+    // Live theme & accent preview component
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .background(
+                if (config.ambientGlow) {
+                    Brush.radialGradient(
+                        colors = listOf(palette.accent.copy(alpha = 0.22f), palette.background),
+                    )
+                } else {
+                    SolidColor(palette.background)
+                },
+            )
+            .border(1.dp, palette.borderStrong, RoundedCornerShape(18.dp))
+            .padding(14.dp),
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    BasicText(
+                        "Live Preview · ${config.mode.label}",
+                        style = TextStyle(color = palette.ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
+                    )
+                    BasicText(
+                        "Accent: ${config.accentSource.label}",
+                        style = TextStyle(color = palette.muted, fontSize = 12.sp),
+                    )
+                }
+                Box(
+                    Modifier
+                        .clip(RoundedCornerShape(percent = 50))
+                        .background(palette.accent)
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                ) {
+                    BasicText(
+                        "Watch",
+                        style = TextStyle(color = palette.onAccent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold),
+                    )
+                }
+            }
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(palette.surfaceHigh)
+                    .border(1.dp, palette.border, RoundedCornerShape(12.dp))
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                BasicText(
+                    "Surface card contrast",
+                    style = TextStyle(color = palette.ink, fontSize = 12.5.sp, fontWeight = FontWeight.Medium),
+                )
+                BasicText(
+                    if (config.blurEnabled) "Blur ${String.format(Locale.US, "%.1f×", config.blurIntensity)}" else "Solid",
+                    style = TextStyle(color = palette.accent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold),
+                )
+            }
+        }
+    }
+
+    SettingRowBlock("appearance.theme_mode", highlightedKey) {
+        SettingsText("Theme mode", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            StillThemeMode.entries.forEach { mode ->
+                StillChip(
+                    label = mode.label,
+                    selected = config.mode == mode,
+                    onClick = { store.setThemeMode(mode) },
+                )
+            }
+        }
+    }
+
+    SettingRowBlock("appearance.color_source", highlightedKey) {
+        SettingsText("Accent color source", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
+        val dynamicSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            StillAccentSource.entries.forEach { source ->
+                val enabled = source != StillAccentSource.MaterialYou || dynamicSupported
+                StillChip(
+                    label = if (source == StillAccentSource.MaterialYou && !dynamicSupported) "Material You (12+)" else source.label,
+                    selected = config.accentSource == source,
+                    enabled = enabled,
+                    onClick = { store.setAccentSource(source) },
+                )
+            }
+        }
+    }
+
+    SettingRowBlock("appearance.accent_preset", highlightedKey) {
+        SettingsText("Accent presets", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            StillAccentPreset.entries.forEach { preset ->
+                val selected = config.accentSource == StillAccentSource.Preset && config.accentPreset == preset
+                val swatchColor = Color(preset.colorArgb)
+                Row(
+                    Modifier
+                        .heightIn(min = 42.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(if (selected) palette.accentDim else palette.surfaceHigh)
+                        .border(1.5.dp, if (selected) palette.accent else palette.border, RoundedCornerShape(14.dp))
+                        .clickable(role = Role.RadioButton) { store.setAccentPreset(preset) }
+                        .padding(horizontal = 11.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Box(
+                        Modifier
+                            .size(18.dp)
+                            .clip(CircleShape)
+                            .background(swatchColor)
+                            .border(1.dp, palette.borderStrong, CircleShape),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (selected) {
+                            StillIcon(AlphaIcon.Check, resolveAccessibleOnAccent(swatchColor), Modifier.size(12.dp))
+                        }
+                    }
+                    BasicText(
+                        preset.label,
+                        style = TextStyle(
+                            color = if (selected) palette.accent else palette.ink,
+                            fontSize = 12.5.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    SettingRowBlock("appearance.custom_color", highlightedKey) {
+        SettingsText("Custom accent color", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
+        val customSwatches = listOf(0xFF4ECDC4L, 0xFF7B9EFFL, 0xFFFF8A80L, 0xFFFFD166L, 0xFFB39DDBL, 0xFF80CBC4L)
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            customSwatches.forEach { argb ->
+                val isSelected = config.accentSource == StillAccentSource.Custom &&
+                    (config.customAccentArgb and 0x00FFFFFFL) == (argb and 0x00FFFFFFL)
+                Box(
+                    Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .background(Color(argb))
+                        .border(2.dp, if (isSelected) palette.ink else palette.borderStrong, CircleShape)
+                        .clickable(role = Role.RadioButton) {
+                            hexError = null
+                            hexInput = formatHexColor(argb)
+                            store.setCustomAccentArgb(argb)
+                        }
+                        .semantics { contentDescription = "Custom swatch ${formatHexColor(argb)}" },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (isSelected) {
+                        StillIcon(AlphaIcon.Check, resolveAccessibleOnAccent(Color(argb)), Modifier.size(16.dp))
+                    }
+                }
+            }
+        }
+        val bringIntoView = remember { BringIntoViewRequester() }
+        val coroutineScope = rememberCoroutineScope()
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .bringIntoViewRequester(bringIntoView),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Box(
+                Modifier
+                    .size(26.dp)
+                    .clip(CircleShape)
+                    .background(Color((parseHexColorArgb(hexInput) ?: config.customAccentArgb).toInt()))
+                    .border(1.dp, palette.borderStrong, CircleShape),
+            )
+            BasicTextField(
+                value = hexInput,
+                onValueChange = {
+                    hexError = null
+                    hexInput = it.take(9)
+                },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(
+                    capitalization = KeyboardCapitalization.Characters,
+                    imeAction = ImeAction.Done,
+                ),
+                keyboardActions = KeyboardActions(
+                    onDone = {
+                        val parsed = parseHexColorArgb(hexInput)
+                        if (parsed != null) {
+                            store.setCustomAccentArgb(parsed)
+                            hexError = null
+                            focusManager.clearFocus()
+                        } else {
+                            hexError = "Enter a valid #RRGGBB hex color"
+                        }
+                    },
+                ),
+                textStyle = TextStyle(color = palette.ink, fontSize = 14.sp, fontWeight = FontWeight.Medium),
+                cursorBrush = SolidColor(palette.accent),
+                modifier = Modifier
+                    .weight(1f)
+                    .onFocusEvent { state ->
+                        if (state.isFocused) coroutineScope.launch { bringIntoView.bringIntoView() }
+                    }
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(palette.surfaceHigh)
+                    .border(1.dp, palette.border, RoundedCornerShape(12.dp))
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+            )
+            StillChip(
+                label = "Apply",
+                selected = true,
+                onClick = {
+                    val parsed = parseHexColorArgb(hexInput)
+                    if (parsed != null) {
+                        store.setCustomAccentArgb(parsed)
+                        hexError = null
+                        focusManager.clearFocus()
+                    } else {
+                        hexError = "Enter a valid #RRGGBB hex color"
+                    }
+                },
+            )
+        }
+        hexError?.let {
+            SettingsText(it, size = 12, color = palette.error)
+        }
+    }
+
+    SettingRowBlock("appearance.blur", highlightedKey) {
+        StillSwitchRow(
+            label = "Background blur",
+            subtitle = "Frosted glass navigation capsule and modal sheets",
+            checked = config.blurEnabled,
+            onCheckedChange = {
+                store.setBlurEnabled(it)
+                onBlurSync(it)
+            },
+        )
+    }
+
+    SettingRowBlock("appearance.blur_intensity", highlightedKey) {
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            SettingsText("Blur intensity", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
+            SettingsText(
+                String.format(Locale.US, "%.2f×", config.blurIntensity),
+                size = 12.5f.toInt(),
+                weight = FontWeight.SemiBold,
+                color = palette.accent,
+            )
+        }
+        Slider(
+            value = config.blurIntensity,
+            onValueChange = { store.setBlurIntensity(it) },
+            enabled = config.blurEnabled,
+            valueRange = StillPreferencesStore.MIN_BLUR_INTENSITY..StillPreferencesStore.MAX_BLUR_INTENSITY,
+            colors = SliderDefaults.colors(
+                thumbColor = palette.accent,
+                activeTrackColor = palette.accent,
+                inactiveTrackColor = palette.surfaceHighest,
+            ),
+        )
+    }
+
+    SettingRowBlock("appearance.ambient_glow", highlightedKey) {
+        StillSwitchRow(
+            label = "Ambient artwork glow",
+            subtitle = "Soft atmospheric highlight behind featured heroes",
+            checked = config.ambientGlow,
+            onCheckedChange = { store.setAmbientGlow(it) },
+        )
+    }
+
+    SettingRowBlock("appearance.motion", highlightedKey) {
+        StillSwitchRow(
+            label = "Expressive motion",
+            subtitle = "Spring physics and Material 3 expressive transitions",
+            checked = config.expressiveMotion,
+            onCheckedChange = {
+                store.setExpressiveMotion(it)
+                onMotionSync(it)
+            },
+        )
+    }
+
+    SettingRowBlock("appearance.haptics", highlightedKey) {
+        StillSwitchRow(
+            label = "Haptic feedback",
+            subtitle = "Subtle tactile confirmation on switches and navigation",
+            checked = config.hapticsEnabled,
+            onCheckedChange = { store.setHapticsEnabled(it) },
+        )
+    }
+
+    SettingRowBlock("appearance.reset", highlightedKey) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(palette.secondaryButton)
+                .border(1.dp, palette.border, RoundedCornerShape(12.dp))
+                .clickable(role = Role.Button) {
+                    store.resetAppearanceToDefaults()
+                    onBlurSync(true)
+                    onMotionSync(true)
+                }
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            SettingsText("Reset appearance to defaults", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun SourcesSheetContent(
+    anikotoState: AnikotoHealthUiState,
+    onRefreshAnikoto: () -> Unit,
+    configured: Boolean,
+    connection: ArtworkConnection,
+    saving: Boolean,
+    enhancement: Boolean,
+    onRetry: () -> Unit,
+    setEnhancement: (Boolean) -> Unit,
+    changingToken: Boolean,
+    onStartChangeToken: () -> Unit,
+    tokenInput: String,
+    onTokenInputChange: (String) -> Unit,
+    onSubmitToken: () -> Unit,
+    onRemoveToken: () -> Unit,
+    tokenResult: String?,
+    highlightedKey: String?,
+) {
+    val palette = LocalStillPalette.current
+    val scope = rememberCoroutineScope()
+
+    SettingRowBlock("sources.anikoto", highlightedKey) {
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            SettingsText("AniKoto Catalog Provider", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
+            StillChip(
+                label = "Refresh",
+                selected = false,
+                onClick = onRefreshAnikoto,
+            )
+        }
+        when (anikotoState) {
+            AnikotoHealthUiState.Loading -> {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    LoadingIndicator(Modifier.size(24.dp), color = palette.accent)
+                    SettingsText("Checking AniKoto reachability…", size = 13, color = palette.muted)
+                }
+            }
+            is AnikotoHealthUiState.Ready -> {
+                val health = anikotoState.health
+                val summaryTitle = when {
+                    health.reachable && health.supportsNativeStreams -> "AniKoto connected · Native streams available"
+                    health.reachable -> "AniKoto catalog reachable · Embed-only"
+                    else -> "AniKoto unreachable"
+                }
+                val detail = buildString {
+                    append("Catalog entries: ${health.catalogCount}")
+                    if (!health.supportsNativeStreams) {
+                        append(" · Direct native media streams are not exposed by this endpoint.")
+                    }
+                    if (health.statusMessage.isNotBlank()) {
+                        append(" ${health.statusMessage}")
+                    }
+                }
+                StillStatusCard(
+                    title = summaryTitle,
+                    subtitle = detail,
+                    isError = !health.reachable,
+                )
+            }
+            is AnikotoHealthUiState.Error -> {
+                StillStatusCard(
+                    title = "AniKoto status unavailable",
+                    subtitle = anikotoState.message,
+                    actionLabel = "Retry",
+                    onAction = onRefreshAnikoto,
+                    isError = true,
+                )
+            }
+        }
+    }
+
+    SettingRowBlock("sources.tmdb_enhancement", highlightedKey) {
+        SettingsText("Artwork", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
+        SettingsText(
+            "AniList artwork is included by default. Optionally add a TMDB read token to enhance verified posters and backdrops.",
+            size = 12.5f.toInt(),
+            color = palette.muted,
+        )
+        StillSwitchRow(
+            label = "TMDB enhancement",
+            subtitle = connection.message,
+            checked = enhancement,
+            enabled = configured && !saving,
+            onCheckedChange = setEnhancement,
+        )
+        if (configured && enhancement && connection != ArtworkConnection.Checking && connection != ArtworkConnection.Connected) {
+            SettingsActionButton("Retry TMDB connection", onClick = onRetry)
+        }
+    }
+
+    SettingRowBlock("sources.tmdb_token", highlightedKey) {
+        SettingsText("TMDB API read token", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
+        if (!changingToken) {
+            SettingsActionButton(
+                label = if (configured) "Replace TMDB token" else "Add TMDB token",
+                onClick = onStartChangeToken,
+            )
+        }
+        AnimatedVisibility(visible = changingToken) {
+            val bringIntoView = remember { BringIntoViewRequester() }
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .bringIntoViewRequester(bringIntoView)
+                    .padding(top = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                SettingsField(
+                    value = tokenInput,
+                    onChange = onTokenInputChange,
+                    hint = "Paste TMDB v4 read access token",
+                    secret = true,
+                    imeAction = ImeAction.Done,
+                    onImeAction = onSubmitToken,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .onFocusEvent { focusState ->
+                            if (focusState.isFocused) {
+                                scope.launch { bringIntoView.bringIntoView() }
+                            }
+                        }
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(palette.surfaceHigh)
+                        .border(1.dp, palette.borderStrong, RoundedCornerShape(12.dp))
+                        .padding(14.dp),
+                )
+                if (tokenInput.isNotBlank() && !saving) {
+                    SettingsActionButton(
+                        label = "Validate and save",
+                        accent = true,
+                        onClick = onSubmitToken,
+                    )
+                }
+            }
+        }
+        if (configured && !saving) {
+            SettingsActionButton("Remove TMDB token", onClick = onRemoveToken)
+        }
+        if (saving) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                LoadingIndicator(Modifier.size(22.dp), color = palette.accent)
+                SettingsText("Validating TMDB credential…", size = 13, color = palette.muted)
+            }
+        }
+        tokenResult?.let { message ->
+            SettingsText(
+                message,
+                size = 12.5f.toInt(),
+                color = if (message.contains("rejected", ignoreCase = true) || message.contains("unavailable", ignoreCase = true) || message.contains("Could not", ignoreCase = true)) {
+                    palette.error
+                } else {
+                    palette.accent
+                },
+            )
+        }
+    }
+}
+
+@Composable
+private fun StorageSheetContent(
+    artworkCacheBytes: Long?,
+    metadataCacheBytes: Long?,
+    historyCount: Int,
+    clearingCache: Boolean,
+    confirmingHistoryClear: Boolean,
+    storageMessage: String?,
+    highlightedKey: String?,
+    onClearCache: () -> Unit,
+    onRequestClearHistory: () -> Unit,
+    onCancelClearHistory: () -> Unit,
+    onConfirmClearHistory: () -> Unit,
+) {
+    val palette = LocalStillPalette.current
+
+    SettingRowBlock("storage.cache_sizes", highlightedKey) {
+        SettingsText("Cache usage", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            SettingsText("Coil artwork disk cache", size = 13, color = palette.muted)
+            SettingsText(artworkCacheBytes?.let(::formatCacheBytes) ?: "Measuring…", size = 13, weight = FontWeight.SemiBold, color = palette.ink)
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            SettingsText("Rust metadata cache", size = 13, color = palette.muted)
+            SettingsText(metadataCacheBytes?.let(::formatCacheBytes) ?: "Measuring…", size = 13, weight = FontWeight.SemiBold, color = palette.ink)
+        }
+    }
+
+    SettingRowBlock("storage.clear_cache", highlightedKey) {
+        SettingsText("Image & metadata cache", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
+        SettingsText(
+            "Clears cached posters, backdrops, and AniList/AniKoto responses. Playback progress, watchlist, and history stay intact.",
+            size = 12.5f.toInt(),
+            color = palette.muted,
+        )
+        SettingsActionButton(
+            label = if (clearingCache) "Clearing cache…" else "Clear cache",
+            accent = true,
+            enabled = !clearingCache,
+            onClick = onClearCache,
+        )
+    }
+
+    SettingRowBlock("storage.clear_history", highlightedKey) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            SettingsText("Viewing history", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
+            SettingsText("$historyCount ${if (historyCount == 1) "entry" else "entries"}", size = 12.5f.toInt(), color = palette.muted)
+        }
+        if (!confirmingHistoryClear) {
+            SettingsActionButton(
+                label = "Clear viewing history",
+                enabled = historyCount > 0,
+                onClick = onRequestClearHistory,
+            )
+        } else {
+            SettingsText("Remove all saved episode checkpoints from viewing history?", size = 12.5f.toInt(), color = palette.error)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                StillChip(label = "Cancel", selected = false, onClick = onCancelClearHistory)
+                StillChip(label = "Confirm clear", selected = true, onClick = onConfirmClearHistory)
+            }
+        }
+    }
+
+    storageMessage?.let { msg ->
+        SettingsText(msg, size = 13, color = palette.accent)
+    }
+}
+
+@Composable
+private fun AboutSheetContent(
+    context: Context,
+    licensesOpen: Boolean,
+    onToggleLicenses: () -> Unit,
+    highlightedKey: String?,
+) {
+    val palette = LocalStillPalette.current
+    val versionSummary = remember(context) {
+        runCatching {
+            val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.packageManager.getPackageInfo(
+                    context.packageName,
+                    PackageManager.PackageInfoFlags.of(0L),
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                context.packageManager.getPackageInfo(context.packageName, 0)
+            }
+            val name = info.versionName ?: "0.0.1"
+            val code = info.longVersionCode
+            "Version $name ($code)"
+        }.getOrDefault("Version 0.0.1")
+    }
+
+    SettingRowBlock("about.version", highlightedKey) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            StillIcon(AlphaIcon.Brand, palette.accent, Modifier.size(24.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                SettingsText("still.", size = 17, weight = FontWeight.SemiBold, color = palette.ink)
+                SettingsText(versionSummary, size = 12.5f.toInt(), color = palette.muted)
+            }
+        }
+    }
+
+    SettingRowBlock("about.credits", highlightedKey) {
+        SettingsText("Credits & attributions", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
+        SettingsText("Anime catalog, airing schedule, and default artwork powered by AniList.", size = 12.5f.toInt(), color = palette.muted)
+        SettingsText("This product uses the TMDB API but is not endorsed or certified by TMDB.", size = 12.5f.toInt(), color = palette.muted)
+        SettingsText("Video playback powered by AndroidX Media3 and optional LGPL libmpv / FFmpeg.", size = 12.5f.toInt(), color = palette.muted)
+        SettingsText("Frosted glass effects by Haze · Image loading & caching by Coil 3.", size = 12.5f.toInt(), color = palette.muted)
+    }
+
+    SettingRowBlock("about.licenses", highlightedKey) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .heightIn(min = 44.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .clickable(role = Role.Button, onClick = onToggleLicenses)
+                .padding(vertical = 4.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                SettingsText("Open source licenses", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
+                SettingsText(
+                    if (licensesOpen) "Tap to collapse license summary" else "Tap to view component licenses",
+                    size = 12,
+                    color = palette.muted,
+                )
+            }
+            StillIcon(AlphaIcon.Right, palette.muted, Modifier.size(16.dp))
+        }
+        AnimatedVisibility(visible = licensesOpen) {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(palette.surfaceHigh)
+                    .border(1.dp, palette.border, RoundedCornerShape(12.dp))
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                val notices = listOf(
+                    "AndroidX & Jetpack Compose" to "Apache License 2.0",
+                    "AndroidX Media3 ExoPlayer" to "Apache License 2.0",
+                    "Coil 3 Image Loader & OkHttp" to "Apache License 2.0",
+                    "Haze Blur" to "Apache License 2.0",
+                    "Material Symbols Rounded" to "Apache License 2.0",
+                    "Rust core & UniFFI bindings" to "Mozilla Public License 2.0 / Apache-2.0 / MIT",
+                    "mpv & FFmpeg (optional LGPL build)" to "LGPL-2.1+ / MIT wrapper",
+                )
+                notices.forEach { (lib, license) ->
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        SettingsText(lib, size = 12, weight = FontWeight.Medium, color = palette.ink)
+                        Spacer(Modifier.width(8.dp))
+                        SettingsText(license, size = 11.5f.toInt(), color = palette.muted)
+                    }
                 }
             }
         }
     }
 }
 
-private fun formatCacheBytes(bytes: Long): String = when {
-    bytes < 1024L -> "$bytes B"
-    bytes < 1024L * 1024L -> String.format(java.util.Locale.US, "%.1f KB", bytes / 1024.0)
-    else -> String.format(java.util.Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
-}
-
-private fun languageCode(label: String): String = when (label) {
-    "Japanese" -> "ja"
-    "English" -> "en"
-    "Off" -> "off"
-    else -> ""
-}
-
-private fun languageLabel(code: String): String = when (code) {
-    "ja" -> "Japanese"
-    "en" -> "English"
-    "off" -> "Off"
-    else -> "Auto"
-}
-
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun Choices(entries: List<String>, selected: String, onSelect: (String) -> Unit) {
-    FlowRow(
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        entries.forEach { entry ->
-            StillChip(label = entry, selected = entry == selected, onClick = { onSelect(entry) })
-        }
+private fun SettingsActionButton(
+    label: String,
+    accent: Boolean = false,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    val palette = LocalStillPalette.current
+    val bg = when {
+        !enabled -> palette.surfaceHigh
+        accent -> palette.accent
+        else -> palette.secondaryButton
     }
-}
-
-@Composable
-private fun SettingsSwitch(label: String, checked: Boolean, enabled: Boolean = true, change: (Boolean) -> Unit) {
-    StillSwitchRow(label = label, checked = checked, enabled = enabled, onCheckedChange = change)
-}
-
-@Composable
-private fun SettingsButton(label: String, action: () -> Unit) {
-    Box(Modifier.clip(RoundedCornerShape(16.dp)).background(alphaPanel)
-        .clickable(role = Role.Button, onClick = action).padding(horizontal = 14.dp, vertical = 12.dp)) {
-        SettingsText(label, weight = FontWeight.SemiBold)
+    val fg = when {
+        !enabled -> palette.subtle
+        accent -> palette.onAccent
+        else -> palette.ink
+    }
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(bg)
+            .border(1.dp, if (accent && enabled) palette.accent else palette.border, RoundedCornerShape(14.dp))
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        SettingsText(label, size = 14, weight = FontWeight.SemiBold, color = fg)
     }
 }
 
@@ -402,19 +1949,30 @@ private fun SettingsField(
     hint: String,
     modifier: Modifier = Modifier,
     secret: Boolean = false,
+    imeAction: ImeAction = ImeAction.Search,
+    onImeAction: () -> Unit = {},
 ) {
+    val palette = LocalStillPalette.current
     BasicTextField(
-        value = value, onValueChange = onChange, modifier = modifier, singleLine = true,
+        value = value,
+        onValueChange = onChange,
+        modifier = modifier,
+        singleLine = true,
         visualTransformation = if (secret) PasswordVisualTransformation() else VisualTransformation.None,
         keyboardOptions = if (secret) {
-            KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done)
+            KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = imeAction)
         } else {
-            KeyboardOptions(imeAction = ImeAction.Search)
+            KeyboardOptions(imeAction = imeAction)
         },
-        textStyle = TextStyle(color = alphaInk, fontSize = 14.sp), cursorBrush = SolidColor(alphaAccent),
+        keyboardActions = KeyboardActions(
+            onDone = { onImeAction() },
+            onSearch = { onImeAction() },
+        ),
+        textStyle = TextStyle(color = palette.ink, fontSize = 14.sp),
+        cursorBrush = SolidColor(palette.accent),
         decorationBox = { field ->
-            Box {
-                if (value.isEmpty()) SettingsText(hint, color = alphaMuted)
+            Box(contentAlignment = Alignment.CenterStart) {
+                if (value.isEmpty()) SettingsText(hint, size = 14, color = palette.muted)
                 field()
             }
         },
@@ -422,6 +1980,11 @@ private fun SettingsField(
 }
 
 @Composable
-private fun SettingsText(text: String, size: Int = 15, weight: FontWeight = FontWeight.Normal, color: Color = alphaInk) {
+private fun SettingsText(
+    text: String,
+    size: Int = 15,
+    weight: FontWeight = FontWeight.Normal,
+    color: Color = LocalStillPalette.current.ink,
+) {
     BasicText(text, style = TextStyle(color = color, fontSize = size.sp, fontWeight = weight))
 }

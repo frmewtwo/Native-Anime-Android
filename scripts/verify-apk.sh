@@ -10,18 +10,52 @@ ndk_bin="$sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin"
 "$build_tools/apksigner" verify --print-certs "$apk"
 "$build_tools/zipalign" -c -P 16 -v 4 "$apk"
 python3 - "$apk" "$abi" "$ndk_bin/llvm-readelf" <<'PY'
+import os
 from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from zipfile import ZIP_STORED, ZipFile
 
+ANDROID_SYSTEM_LIBS = {
+    "libc.so",
+    "libm.so",
+    "libdl.so",
+    "libz.so",
+    "liblog.so",
+    "libandroid.so",
+    "libmediandk.so",
+    "libOpenSLES.so",
+    "libEGL.so",
+    "libGLESv2.so",
+    "libGLESv3.so",
+    "libaaudio.so",
+    "libcamera2ndk.so",
+    "libjnigraphics.so",
+    "libvulkan.so",
+}
+
 apk, abi, readelf = sys.argv[1:]
+skip_mpv = os.environ.get("STILL_SKIP_MPV", "0") == "1"
 with ZipFile(apk) as archive, TemporaryDirectory() as tmp:
     libraries = [entry for entry in archive.infolist()
                  if entry.filename.startswith("lib/") and entry.filename.endswith(".so")]
     names = {Path(entry.filename).name for entry in libraries}
-    assert {"libnative_anime_core.so", "libjnidispatch.so"} <= names, names
+    required = {"libnative_anime_core.so", "libjnidispatch.so"}
+    if not skip_mpv:
+        required |= {
+            "libmpv.so",
+            "libmpv_still.so",
+            "libc++_shared.so",
+            "libavcodec.so",
+            "libavdevice.so",
+            "libavfilter.so",
+            "libavformat.so",
+            "libavutil.so",
+            "libswresample.so",
+            "libswscale.so",
+        }
+    assert required <= names, f"Missing native libs: {required - names}; got {sorted(names)}"
     assert all(Path(entry.filename).parts[1] == abi for entry in libraries), libraries
     for entry in libraries:
         assert entry.compress_type == ZIP_STORED, entry.filename
@@ -35,5 +69,12 @@ with ZipFile(apk) as archive, TemporaryDirectory() as tmp:
             alignment = int(segment[-1], 16)
             offset, virtual_address = (int(value, 16) for value in segment[1:3])
             assert alignment >= 16384 and (offset - virtual_address) % 16384 == 0, segment
-        print(f"{entry.filename}: ELF load segments support 16 KiB pages")
+        dyn = subprocess.check_output([readelf, "-d", extracted], text=True)
+        for line in dyn.splitlines():
+            if "(NEEDED)" in line:
+                dep = line.split("[", 1)[1].split("]", 1)[0]
+                assert dep in ANDROID_SYSTEM_LIBS or dep in names, (
+                    f"{entry.filename} declares unresolved NEEDED {dep} (packaged: {sorted(names)})"
+                )
+        print(f"{entry.filename}: ELF load segments support 16 KiB pages and NEEDED deps resolved")
 PY

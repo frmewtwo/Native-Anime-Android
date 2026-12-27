@@ -5,11 +5,13 @@
         android:usesCleartextTraffic="false"
         android:allowBackup="false"
         android:label="@string/app_name"
-        android:icon="@drawable/still_icon"
-        android:theme="@android:style/Theme.Material.NoActionBar">
+        android:icon="@drawable/ic_launcher"
+        android:roundIcon="@drawable/ic_launcher"
+        android:theme="@style/Theme.Still.Splash">
         <activity
             android:name=".MainActivity"
-            android:exported="true">
+            android:exported="true"
+            android:theme="@style/Theme.Still.Splash">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

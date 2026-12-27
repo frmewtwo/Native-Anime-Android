@@ -1,14 +1,18 @@
 package dev.nativeanime.alpha
 
-import android.content.Context
-import android.content.SharedPreferences
+import android.graphics.drawable.ColorDrawable
 import android.os.Build
 import android.os.Bundle
 import android.util.Log
+import android.view.animation.PathInterpolator
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.AnimatedContentScope
+import androidx.compose.animation.ExperimentalSharedTransitionApi
+import androidx.compose.animation.SharedTransitionLayout
+import androidx.compose.animation.SharedTransitionScope
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -19,26 +23,62 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import uniffi.native_anime_core.bindingProtocolVersion
 
+@OptIn(ExperimentalSharedTransitionApi::class)
+internal val LocalSharedTransitionScope = compositionLocalOf<SharedTransitionScope?> { null }
+internal val LocalNavAnimatedContentScope = compositionLocalOf<AnimatedContentScope?> { null }
+
 class MainActivity : ComponentActivity() {
+    @OptIn(ExperimentalSharedTransitionApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
+        val splashScreen = installSplashScreen()
         super.onCreate(savedInstanceState)
+
+        val animationsEnabled = systemAnimationsEnabled(this)
+        splashScreen.setOnExitAnimationListener { splashProvider ->
+            if (!animationsEnabled) {
+                splashProvider.remove()
+                return@setOnExitAnimationListener
+            }
+            val splashView = splashProvider.view
+            val iconView = runCatching { splashProvider.iconView }.getOrNull()
+            val exitDuration = 210L
+            val interpolator = PathInterpolator(0.2f, 0f, 0f, 1f)
+            splashView.animate()
+                .alpha(0f)
+                .setDuration(exitDuration)
+                .setInterpolator(interpolator)
+                .withEndAction { splashProvider.remove() }
+                .start()
+            iconView?.animate()
+                ?.scaleX(1.08f)
+                ?.scaleY(1.08f)
+                ?.alpha(0f)
+                ?.setDuration(exitDuration)
+                ?.setInterpolator(interpolator)
+                ?.start()
+        }
+
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
@@ -46,28 +86,50 @@ class MainActivity : ComponentActivity() {
         if (Build.VERSION.SDK_INT >= 29) {
             window.isNavigationBarContrastEnforced = false
         }
+
         val smokeBuild = packageName.endsWith(".smoke")
         val nativeSmoke = smokeBuild && intent.getBooleanExtra("nativeSmoke", false)
+
         setContent {
-            val appearancePrefs = remember(applicationContext) {
-                applicationContext.getSharedPreferences("appearance", Context.MODE_PRIVATE)
-            }
-            var motion by remember { mutableStateOf(appearancePrefs.getBoolean("motion", true)) }
-            DisposableEffect(appearancePrefs) {
-                val listener = SharedPreferences.OnSharedPreferenceChangeListener { prefs, key ->
-                    if (key == "motion") motion = prefs.getBoolean("motion", true)
-                }
-                appearancePrefs.registerOnSharedPreferenceChangeListener(listener)
-                onDispose { appearancePrefs.unregisterOnSharedPreferenceChangeListener(listener) }
-            }
             var playbackTest by rememberSaveable {
                 mutableStateOf(smokeBuild && intent.getBooleanExtra("playbackSmoke", false))
             }
-            StillTheme(motionEnabled = motion) {
-                when {
-                    nativeSmoke -> FoundationStatus()
-                    playbackTest -> PlaybackScreen(TEST_EPISODES) { playbackTest = false }
-                    else -> CatalogApp()
+            StillTheme {
+                val palette = LocalStillPalette.current
+                val view = LocalView.current
+                if (!view.isInEditMode) {
+                    SideEffect {
+                        val barStyle = if (palette.isDark) {
+                            SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+                        } else {
+                            SystemBarStyle.light(
+                                android.graphics.Color.TRANSPARENT,
+                                android.graphics.Color.TRANSPARENT,
+                            )
+                        }
+                        enableEdgeToEdge(statusBarStyle = barStyle, navigationBarStyle = barStyle)
+                        if (Build.VERSION.SDK_INT >= 29) {
+                            window.isNavigationBarContrastEnforced = false
+                        }
+                        window.setBackgroundDrawable(ColorDrawable(palette.background.toArgb()))
+                    }
+                }
+
+                SharedTransitionLayout {
+                    CompositionLocalProvider(LocalSharedTransitionScope provides this) {
+                        when {
+                            nativeSmoke -> FoundationStatus()
+                            playbackTest -> PlaybackScreen(
+                                request = PlaybackSessionRequest(
+                                    animeId = 0L,
+                                    animeTitle = "Smoke Test",
+                                    episodes = TEST_EPISODES,
+                                ),
+                                close = { playbackTest = false },
+                            )
+                            else -> CatalogApp()
+                        }
+                    }
                 }
             }
         }
@@ -76,6 +138,7 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 private fun FoundationStatus() {
+    val palette = LocalStillPalette.current
     var version by remember { mutableStateOf<Int?>(null) }
     var failed by remember { mutableStateOf(false) }
 
@@ -98,18 +161,18 @@ private fun FoundationStatus() {
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(StillColors.background)
+            .background(palette.background)
             .windowInsetsPadding(WindowInsets.safeDrawing)
             .padding(24.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         BasicText(
             text = stringResource(R.string.app_name),
-            style = TextStyle(color = Color.White, fontSize = 28.sp),
+            style = TextStyle(color = palette.ink, fontSize = 28.sp),
         )
         BasicText(
             text = status,
-            style = TextStyle(color = Color(0xFFE0DFE4), fontSize = 16.sp),
+            style = TextStyle(color = palette.muted, fontSize = 16.sp),
         )
     }
 }

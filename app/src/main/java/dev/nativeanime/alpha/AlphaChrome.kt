@@ -3,7 +3,6 @@ package dev.nativeanime.alpha
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
@@ -52,22 +51,21 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import dev.chrisbanes.haze.HazeInput
 import dev.chrisbanes.haze.HazeState
-import dev.chrisbanes.haze.blur.hazeBlur
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
 
-internal val alphaBackground = StillColors.background
-internal val alphaPanel = StillColors.surfaceHigh
-internal val alphaInk = StillColors.ink
-internal val alphaMuted = StillColors.muted
-internal val alphaAccent = StillColors.accent
-internal val alphaOnAccent = StillColors.onAccent
+internal val alphaBackground = StillPalette.DefaultDark.background
+internal val alphaPanel = StillPalette.DefaultDark.surfaceHigh
+internal val alphaInk = StillPalette.DefaultDark.ink
+internal val alphaMuted = StillPalette.DefaultDark.muted
+internal val alphaAccent = StillPalette.DefaultDark.accent
+internal val alphaOnAccent = StillPalette.DefaultDark.onAccent
 private val navigationShape = RoundedCornerShape(percent = 50)
 
 internal enum class CatalogTab(val label: String, val icon: AlphaIcon) {
@@ -123,21 +121,32 @@ internal fun AlphaNavigation(
     blur: Boolean = true,
     onMeasuredHeight: (Int) -> Unit = {},
 ) {
+    val palette = LocalStillPalette.current
+    val themeConfig = LocalStillThemeConfig.current
+    val hapticsEnabled = LocalStillHapticsEnabled.current
     val density = LocalDensity.current
     val haptics = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
-    val effectiveMotion = motion && LocalStillMotionEnabled.current
+    val effectiveMotion = motion && LocalStillMotionEnabled.current && themeConfig.expressiveMotion
+    val effectiveBlur = blur && themeConfig.blurEnabled
     val tabCount = CatalogTab.entries.size
 
     var pressed by remember { mutableStateOf(false) }
     var dragging by remember { mutableStateOf(false) }
     var dragFraction by remember { mutableStateOf<Float?>(null) }
-    var pillHeightPx by remember { mutableIntStateOf(with(density) { 48.dp.roundToPx() }) }
+    var pillHeightPx by remember { mutableIntStateOf(with(density) { 46.dp.roundToPx() }) }
     val fraction = remember { Animatable(selected.ordinal.toFloat()) }
 
     val currentSelected by rememberUpdatedState(selected)
     val currentSelect by rememberUpdatedState(select)
     val currentEffectiveMotion by rememberUpdatedState(effectiveMotion)
+    val currentHapticsEnabled by rememberUpdatedState(hapticsEnabled)
+
+    fun performTickHaptic() {
+        if (currentHapticsEnabled) {
+            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        }
+    }
 
     LaunchedEffect(selected, effectiveMotion) {
         if (!dragging && dragFraction == null) {
@@ -156,13 +165,17 @@ internal fun AlphaNavigation(
     }
 
     val pillScale by animateFloatAsState(
-        targetValue = if ((pressed || dragging) && effectiveMotion) 1.035f else 1f,
+        targetValue = if ((pressed || dragging) && effectiveMotion) 1.04f else 1f,
         animationSpec = if (effectiveMotion) StillMotion.spatialFast else tween(0),
         label = "Navigation pill press and drag scale",
     )
 
-    val blurSupported = isHazeBlurSupported(blur)
-    val blurStyle = rememberStillNavigationBlurStyle(blurSupported)
+    val blurSupported = isHazeBlurSupported(effectiveBlur)
+    val blurStyle = rememberStillNavigationBlurStyle(
+        blurSupported = blurSupported,
+        palette = palette,
+        intensity = themeConfig.blurIntensity,
+    )
 
     BoxWithConstraints(
         modifier = modifier
@@ -170,14 +183,20 @@ internal fun AlphaNavigation(
             .fillMaxWidth()
             .heightIn(min = 56.dp)
             .onSizeChanged { onMeasuredHeight(it.height) }
-            .shadow(elevation = 14.dp, shape = navigationShape, clip = false)
+            .shadow(
+                elevation = if (palette.isDark) 6.dp else 8.dp,
+                shape = navigationShape,
+                clip = false,
+                ambientColor = Color.Black.copy(alpha = 0.28f),
+                spotColor = Color.Black.copy(alpha = 0.34f),
+            )
             .clip(navigationShape)
-            .then(
-                if (hazeState != null) {
-                    Modifier.hazeBlur(input = HazeInput.Backdrop(hazeState), style = blurStyle)
-                } else {
-                    Modifier.background(Color(0xEC121A1D), navigationShape)
-                },
+            .stillBackdropBlur(
+                hazeState = hazeState,
+                blurEnabled = effectiveBlur,
+                blurStyle = blurStyle,
+                fallbackColor = palette.navCapsuleFallbackBg,
+                shape = navigationShape,
             )
             .padding(5.dp),
         contentAlignment = Alignment.CenterStart,
@@ -197,7 +216,16 @@ internal fun AlphaNavigation(
                 }
                 .width(cellWidth)
                 .heightIn(min = with(density) { pillHeightPx.toDp() })
-                .background(StillColors.accent, navigationShape),
+                .clip(navigationShape)
+                .then(
+                    Modifier.stillBackdropBlur(
+                        hazeState = null,
+                        blurEnabled = false,
+                        blurStyle = blurStyle,
+                        fallbackColor = palette.accent,
+                        shape = navigationShape,
+                    ),
+                ),
         )
 
         Row(
@@ -237,14 +265,14 @@ internal fun AlphaNavigation(
 
                             dragging = true
                             val baseFraction = dragFraction ?: fraction.value
-                            scope.launch { fraction.stop() }
+                            scope.launch(start = CoroutineStart.UNDISPATCHED) { fraction.stop() }
                             velocityTracker.resetTracking()
                             velocityTracker.addPosition(slop.uptimeMillis, slop.position)
                             currentFraction = (baseFraction + (slop.position.x - down.position.x) / currentStepPx)
                                 .coerceIn(0f, (tabCount - 1).toFloat())
                             dragFraction = currentFraction
                             var lastHapticIndex = currentFraction.roundToInt().coerceIn(0, tabCount - 1)
-                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            performTickHaptic()
 
                             var cancelled = false
                             while (true) {
@@ -268,7 +296,7 @@ internal fun AlphaNavigation(
                                     val nearest = currentFraction.roundToInt().coerceIn(0, tabCount - 1)
                                     if (nearest != lastHapticIndex) {
                                         lastHapticIndex = nearest
-                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        performTickHaptic()
                                     }
                                 }
                             }
@@ -285,7 +313,7 @@ internal fun AlphaNavigation(
                             )
                             val targetTab = CatalogTab.entries[targetIndex]
                             val target = targetIndex.toFloat()
-                            scope.launch {
+                            scope.launch(start = CoroutineStart.UNDISPATCHED) {
                                 fraction.snapTo(currentFraction)
                                 dragFraction = null
                                 if (currentEffectiveMotion) {
@@ -295,7 +323,7 @@ internal fun AlphaNavigation(
                                 }
                             }
                             if (!cancelled && targetTab != currentSelected) {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                performTickHaptic()
                                 currentSelect(targetTab)
                             }
                         } catch (e: CancellationException) {
@@ -304,7 +332,7 @@ internal fun AlphaNavigation(
                                 dragging = false
                                 val restore = currentSelected.ordinal.toFloat()
                                 val releaseFraction = dragFraction ?: fraction.value
-                                scope.launch {
+                                scope.launch(start = CoroutineStart.UNDISPATCHED) {
                                     fraction.snapTo(releaseFraction)
                                     dragFraction = null
                                     if (currentEffectiveMotion) {
@@ -326,7 +354,7 @@ internal fun AlphaNavigation(
         ) {
             CatalogTab.entries.forEach { tab ->
                 val proximity = (1f - abs(activeFraction - tab.ordinal)).coerceIn(0f, 1f)
-                val tint = lerp(Color(0xFFC8D5D8), StillColors.onAccent, proximity)
+                val tint = lerp(palette.navInactiveInk, palette.onAccent, proximity)
                 val isSelected = selected == tab
                 Row(
                     Modifier
@@ -338,7 +366,7 @@ internal fun AlphaNavigation(
                             role = Role.Tab,
                             onClick = {
                                 if (!isSelected) {
-                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    performTickHaptic()
                                     select(tab)
                                 }
                             },

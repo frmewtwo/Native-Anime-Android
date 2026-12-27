@@ -1,11 +1,26 @@
 package dev.nativeanime.alpha
 
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
+import android.view.Surface
+import android.view.SurfaceHolder
+import android.view.SurfaceView
 import androidx.annotation.Keep
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.MutableLongState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.PlaybackException
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import org.json.JSONArray
 
 internal enum class PlayerEngineKind(val label: String) {
     Media3("Media3 ExoPlayer"),
@@ -13,9 +28,9 @@ internal enum class PlayerEngineKind(val label: String) {
 }
 
 /**
- * Lazy native bridge probe for the optional Phase 5 libmpv compatibility engine.
+ * Lazy native bridge probe for the optional libmpv compatibility engine.
  *
- * Guarantees per PLAN.md §7 & §9:
+ * Guarantees:
  * - No libmpv shared library is loaded during startup or ordinary Media3 playback.
  * - Calling [isAvailable] or [isUserSelectable] never throws [UnsatisfiedLinkError] into Compose or Media3.
  * - Full native libmpv playback activates only when the reviewed LGPL `mpv_still`
@@ -87,7 +102,7 @@ internal object MpvEngineBridge {
     private external fun nativeHasPlaybackSymbols(): Boolean
 
     /**
-     * Checks whether [uri] is eligible for the libmpv transport policy in PLAN.md §7:
+     * Checks whether [uri] is eligible for the libmpv transport policy:
      * local QA fixtures and authorized direct HTTPS media only.
      */
     fun isUriEligible(uri: Uri): Boolean =
@@ -172,4 +187,695 @@ internal object MpvFallbackPolicy {
         if (!MpvEngineBridge.isEligibleTarget(scheme, host, path, userInfo)) return false
         return isDecoderOrFormatError(errorCode)
     }
+}
+
+internal interface MpvNativeCallback {
+    @Keep fun onPropertyFlag(name: String, value: Boolean)
+    @Keep fun onPropertyDouble(name: String, value: Double)
+    @Keep fun onPropertyLong(name: String, value: Long)
+    @Keep fun onPropertyString(name: String, value: String)
+    @Keep fun onTrackListJson(json: String)
+    @Keep fun onMpvEvent(eventId: Int, errorCode: Int, errorMessage: String)
+}
+
+internal object MpvNative {
+    @Keep
+    @JvmStatic
+    external fun nativeCreate(callbackTarget: MpvNativeCallback): Long
+
+    @Keep
+    @JvmStatic
+    external fun nativeAttachSurface(handle: Long, surface: Surface)
+
+    @Keep
+    @JvmStatic
+    external fun nativeDetachSurface(handle: Long)
+
+    @Keep
+    @JvmStatic
+    external fun nativeSetSurfaceSize(handle: Long, width: Int, height: Int)
+
+    @Keep
+    @JvmStatic
+    external fun nativeCommand(handle: Long, args: Array<String>): Int
+
+    @Keep
+    @JvmStatic
+    external fun nativeSetPropertyString(handle: Long, name: String, value: String): Int
+
+    @Keep
+    @JvmStatic
+    external fun nativeSetPropertyDouble(handle: Long, name: String, value: Double): Int
+
+    @Keep
+    @JvmStatic
+    external fun nativeSetPropertyFlag(handle: Long, name: String, value: Boolean): Int
+
+    @Keep
+    @JvmStatic
+    external fun nativeGetPropertyString(handle: Long, name: String): String?
+
+    @Keep
+    @JvmStatic
+    external fun nativeDestroy(handle: Long)
+}
+
+internal class MpvPlayerTransport(
+    initialSpeed: Float,
+    initialTextDisabled: Boolean,
+) : PlayerTransport, MpvNativeCallback {
+
+    companion object {
+        private const val TAG = "StillMpvTransport"
+        private const val MPV_EVENT_START_FILE = 6
+        private const val MPV_EVENT_END_FILE = 7
+        private const val MPV_EVENT_FILE_LOADED = 8
+        private const val MPV_EVENT_LOG_MESSAGE = 18
+        private const val MPV_EVENT_SEEK = 20
+        private const val MPV_EVENT_PLAYBACK_RESTART = 21
+    }
+
+    override var snapshot by mutableStateOf(
+        PlayerPlaybackSnapshot(
+            speed = sanitizePlaybackSpeed(initialSpeed),
+            textDisabled = initialTextDisabled,
+            engine = PlayerEngineKind.LibMpv,
+            fallbackAvailable = false,
+            loadingStage = "Initializing libmpv",
+        ),
+    )
+        private set
+
+    override val positionMs: MutableLongState = mutableLongStateOf(0L)
+    override val bufferedPositionMs: MutableLongState = mutableLongStateOf(0L)
+
+    var onSpeedChanged: (Float) -> Unit = {}
+    var onTrackPreferencesChanged: (preferAudio: String?, preferText: String?, textDisabled: Boolean) -> Unit =
+        { _, _, _ -> }
+    var onEpisodeCompleted: (durationMs: Long) -> Unit = {}
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val destroyed = AtomicBoolean(false)
+
+    @Volatile
+    private var handle: Long = 0L
+
+    private var currentUri: Uri? = null
+    private var currentHeaders: Map<String, String> = emptyMap()
+    private var currentSubtitleUri: Uri? = null
+    private var externalSubtitleAdded: Boolean = false
+    private var preferAudio: String? = null
+    private var preferText: String? = null
+    private var textDisabled: Boolean = initialTextDisabled
+    private var hwdecFallbackAttempted: Boolean = false
+    private var activeHwdecMode: String = "mediacodec,mediacodec-copy"
+    private var paused: Boolean = true
+    private var pausedForCache: Boolean = false
+    private var eofReached: Boolean = false
+    private var fileLoaded: Boolean = false
+    private var completedNotified: Boolean = false
+    private var activeSurface: Surface? = null
+    private var activeSurfaceWidth: Int = 0
+    private var activeSurfaceHeight: Int = 0
+
+    fun ensureCreated(): Boolean {
+        if (destroyed.get()) return false
+        if (handle != 0L) return true
+        if (!MpvEngineBridge.isAvailable) return false
+        val created = MpvNative.nativeCreate(this)
+        if (created == 0L) {
+            snapshot = snapshot.copy(
+                state = PlayerPlaybackState.Idle,
+                errorMessage = "Native libmpv failed to initialize.",
+                errorKind = PlayerErrorKind.DecoderInit,
+                loadingStage = null,
+            )
+            return false
+        }
+        handle = created
+        val surface = activeSurface
+        if (surface != null && surface.isValid) {
+            MpvNative.nativeAttachSurface(created, surface)
+            if (activeSurfaceWidth > 0 && activeSurfaceHeight > 0) {
+                MpvNative.nativeSetSurfaceSize(created, activeSurfaceWidth, activeSurfaceHeight)
+            }
+        }
+        return true
+    }
+
+    fun attachSurface(surface: Surface, width: Int, height: Int) {
+        if (destroyed.get()) return
+        activeSurface = surface
+        if (width > 0) activeSurfaceWidth = width
+        if (height > 0) activeSurfaceHeight = height
+        val h = handle
+        if (h == 0L) return
+        MpvNative.nativeAttachSurface(h, surface)
+        if (width > 0 && height > 0) {
+            MpvNative.nativeSetSurfaceSize(h, width, height)
+        }
+    }
+
+    fun updateSurfaceSize(width: Int, height: Int) {
+        if (width > 0) activeSurfaceWidth = width
+        if (height > 0) activeSurfaceHeight = height
+        val h = handle
+        if (h == 0L || destroyed.get() || width <= 0 || height <= 0) return
+        MpvNative.nativeSetSurfaceSize(h, width, height)
+    }
+
+    fun detachSurface() {
+        activeSurface = null
+        activeSurfaceWidth = 0
+        activeSurfaceHeight = 0
+        val h = handle
+        if (h == 0L || destroyed.get()) return
+        MpvNative.nativeDetachSurface(h)
+    }
+
+    fun loadMedia(
+        uri: Uri,
+        headers: Map<String, String> = emptyMap(),
+        subtitleUri: Uri? = null,
+        startPositionMs: Long = 0L,
+        playWhenReady: Boolean = true,
+        speed: Float = snapshot.speed,
+        preferAudio: String? = this.preferAudio,
+        preferText: String? = this.preferText,
+        textDisabled: Boolean = this.textDisabled,
+        subtitleStyle: SubtitleStyleConfig = SubtitleStyleConfig(),
+        fitMode: PlayerFitMode = PlayerFitMode.Fit,
+    ) {
+        if (destroyed.get()) return
+        if (!MpvEngineBridge.isUriEligible(uri)) {
+            snapshot = snapshot.copy(
+                state = PlayerPlaybackState.Idle,
+                errorMessage = "Stream URI is not eligible for native playback.",
+                errorKind = PlayerErrorKind.UnsupportedFormat,
+                loadingStage = null,
+            )
+            return
+        }
+        if (!ensureCreated()) return
+
+        this.currentUri = uri
+        this.currentHeaders = headers
+        this.currentSubtitleUri = subtitleUri
+        this.externalSubtitleAdded = false
+        this.preferAudio = preferAudio
+        this.preferText = preferText
+        this.textDisabled = textDisabled
+        this.hwdecFallbackAttempted = false
+        this.activeHwdecMode = "mediacodec,mediacodec-copy"
+        this.fileLoaded = false
+        this.eofReached = false
+        this.completedNotified = false
+        this.paused = !playWhenReady
+
+        val safeSpeed = sanitizePlaybackSpeed(speed)
+        val safeStart = startPositionMs.coerceAtLeast(0L)
+        positionMs.longValue = safeStart
+        bufferedPositionMs.longValue = safeStart
+
+        snapshot = PlayerPlaybackSnapshot(
+            state = PlayerPlaybackState.Buffering,
+            isPlaying = false,
+            speed = safeSpeed,
+            textDisabled = textDisabled,
+            engine = PlayerEngineKind.LibMpv,
+            fallbackAvailable = false,
+            loadingStage = "Opening stream",
+        )
+
+        val h = handle
+        if (h == 0L) return
+
+        MpvNative.nativeSetPropertyString(h, "hwdec", activeHwdecMode)
+        MpvNative.nativeSetPropertyDouble(h, "speed", safeSpeed.toDouble())
+        MpvNative.nativeSetPropertyFlag(h, "pause", !playWhenReady)
+        MpvNative.nativeSetPropertyString(h, "start", if (safeStart > 0L) "+${safeStart / 1000.0}" else "none")
+        MpvNative.nativeSetPropertyString(h, "alang", preferAudio.orEmpty())
+        MpvNative.nativeSetPropertyString(h, "slang", preferText.orEmpty())
+        if (textDisabled) {
+            MpvNative.nativeSetPropertyString(h, "sid", "no")
+        } else {
+            MpvNative.nativeSetPropertyString(h, "sid", "auto")
+        }
+
+        val headerList = headers.entries
+            .filter { (k, v) -> k.isNotBlank() && '\n' !in k && '\r' !in k && '\n' !in v && '\r' !in v }
+            .joinToString(",") { (k, v) -> "${k.trim()}: ${v.trim()}" }
+        MpvNative.nativeSetPropertyString(h, "http-header-fields", headerList)
+
+        applySubtitleStyle(subtitleStyle)
+        setFitMode(fitMode)
+
+        val rc = MpvNative.nativeCommand(h, arrayOf("loadfile", uri.toString(), "replace"))
+        if (rc < 0) {
+            snapshot = snapshot.copy(
+                state = PlayerPlaybackState.Idle,
+                errorMessage = "Unable to open stream in libmpv.",
+                errorKind = PlayerErrorKind.UnsupportedFormat,
+                loadingStage = null,
+            )
+        }
+    }
+
+    fun setFitMode(fitMode: PlayerFitMode) {
+        val h = handle
+        if (h == 0L || destroyed.get()) return
+        when (fitMode) {
+            PlayerFitMode.Fit -> {
+                MpvNative.nativeSetPropertyString(h, "keepaspect", "yes")
+                MpvNative.nativeSetPropertyDouble(h, "panscan", 0.0)
+            }
+            PlayerFitMode.Crop -> {
+                MpvNative.nativeSetPropertyString(h, "keepaspect", "yes")
+                MpvNative.nativeSetPropertyDouble(h, "panscan", 1.0)
+            }
+            PlayerFitMode.Stretch -> {
+                MpvNative.nativeSetPropertyString(h, "keepaspect", "no")
+                MpvNative.nativeSetPropertyDouble(h, "panscan", 0.0)
+            }
+        }
+    }
+
+    fun applySubtitleStyle(style: SubtitleStyleConfig) {
+        val h = handle
+        if (h == 0L || destroyed.get()) return
+        MpvNative.nativeSetPropertyDouble(h, "sub-scale", style.size.mpvSubScale)
+        MpvNative.nativeSetPropertyString(h, "sub-color", style.color.mpvColorHex)
+        when (style.edge) {
+            SubtitleEdgePreset.DropShadow -> {
+                MpvNative.nativeSetPropertyDouble(h, "sub-border-size", 2.0)
+                MpvNative.nativeSetPropertyString(h, "sub-border-color", "#CC000000")
+                MpvNative.nativeSetPropertyDouble(h, "sub-shadow-offset", 2.0)
+                MpvNative.nativeSetPropertyString(h, "sub-shadow-color", "#AA000000")
+                MpvNative.nativeSetPropertyString(h, "sub-back-color", "#00000000")
+            }
+            SubtitleEdgePreset.Outline -> {
+                MpvNative.nativeSetPropertyDouble(h, "sub-border-size", 3.0)
+                MpvNative.nativeSetPropertyString(h, "sub-border-color", "#FF000000")
+                MpvNative.nativeSetPropertyDouble(h, "sub-shadow-offset", 0.0)
+                MpvNative.nativeSetPropertyString(h, "sub-back-color", "#00000000")
+            }
+            SubtitleEdgePreset.BackgroundBox -> {
+                MpvNative.nativeSetPropertyDouble(h, "sub-border-size", 1.0)
+                MpvNative.nativeSetPropertyString(h, "sub-border-color", "#00000000")
+                MpvNative.nativeSetPropertyDouble(h, "sub-shadow-offset", 0.0)
+                MpvNative.nativeSetPropertyString(h, "sub-back-color", "#99000000")
+            }
+            SubtitleEdgePreset.None -> {
+                MpvNative.nativeSetPropertyDouble(h, "sub-border-size", 0.0)
+                MpvNative.nativeSetPropertyDouble(h, "sub-shadow-offset", 0.0)
+                MpvNative.nativeSetPropertyString(h, "sub-back-color", "#00000000")
+            }
+        }
+    }
+
+    override fun play() {
+        val h = handle
+        if (h == 0L || destroyed.get()) return
+        if (eofReached) {
+            MpvNative.nativeCommand(h, arrayOf("seek", "0", "absolute"))
+        }
+        MpvNative.nativeSetPropertyFlag(h, "pause", false)
+    }
+
+    override fun pause() {
+        val h = handle
+        if (h == 0L || destroyed.get()) return
+        MpvNative.nativeSetPropertyFlag(h, "pause", true)
+    }
+
+    override fun togglePlayPause() {
+        if (snapshot.isPlaying) pause() else play()
+    }
+
+    override fun seekTo(positionMs: Long) {
+        val h = handle
+        if (h == 0L || destroyed.get() || !snapshot.seekable) return
+        val target = clampSeekPosition(positionMs, snapshot.durationMs)
+        MpvNative.nativeCommand(h, arrayOf("seek", (target / 1000.0).toString(), "absolute"))
+        this.positionMs.longValue = target
+    }
+
+    override fun seekBy(deltaMs: Long) {
+        val target = clampSeekPosition(positionMs.longValue + deltaMs, snapshot.durationMs)
+        seekTo(target)
+    }
+
+    override fun setSpeed(speed: Float) {
+        val safeSpeed = sanitizePlaybackSpeed(speed)
+        snapshot = snapshot.copy(speed = safeSpeed)
+        onSpeedChanged(safeSpeed)
+        val h = handle
+        if (h != 0L && !destroyed.get()) {
+            MpvNative.nativeSetPropertyDouble(h, "speed", safeSpeed.toDouble())
+        }
+    }
+
+    override fun selectTrack(option: PlayerTrackOption) {
+        val h = handle
+        if (h == 0L || destroyed.get()) return
+        val trackId = option.id.substringAfterLast(':')
+        when (option.kind) {
+            PlayerTrackKind.Audio -> {
+                preferAudio = option.language
+                MpvNative.nativeSetPropertyString(h, "aid", trackId)
+            }
+            PlayerTrackKind.Text -> {
+                preferText = option.language
+                textDisabled = false
+                MpvNative.nativeSetPropertyString(h, "sid", trackId)
+            }
+        }
+        onTrackPreferencesChanged(preferAudio, preferText, textDisabled)
+        snapshot = snapshot.copy(
+            textDisabled = textDisabled,
+            tracks = snapshot.tracks.map { existing ->
+                if (existing.kind == option.kind) existing.copy(selected = existing.id == option.id)
+                else existing
+            },
+        )
+    }
+
+    override fun disableTextTracks() {
+        textDisabled = true
+        onTrackPreferencesChanged(preferAudio, preferText, true)
+        val h = handle
+        if (h != 0L && !destroyed.get()) {
+            MpvNative.nativeSetPropertyString(h, "sid", "no")
+        }
+        snapshot = snapshot.copy(
+            textDisabled = true,
+            tracks = snapshot.tracks.map { existing ->
+                if (existing.kind == PlayerTrackKind.Text) existing.copy(selected = false)
+                else existing
+            },
+        )
+    }
+
+    override fun selectQuality(option: PlayerQualityOption) {
+        // libmpv does not expose ABR quality buckets via ExoPlayer TrackSelectionParameters; no-op.
+    }
+
+    override fun selectAutoQuality() {
+        // Auto quality is the default behavior in libmpv.
+    }
+
+    override fun retry() {
+        val uri = currentUri ?: return
+        loadMedia(
+            uri = uri,
+            headers = currentHeaders,
+            subtitleUri = currentSubtitleUri,
+            startPositionMs = positionMs.longValue,
+            playWhenReady = true,
+            speed = snapshot.speed,
+            preferAudio = preferAudio,
+            preferText = preferText,
+            textDisabled = textDisabled,
+        )
+    }
+
+    fun stopForSwitch() {
+        val h = handle
+        if (h == 0L || destroyed.get()) return
+        MpvNative.nativeSetPropertyFlag(h, "pause", true)
+        MpvNative.nativeCommand(h, arrayOf("stop"))
+        fileLoaded = false
+        eofReached = false
+    }
+
+    fun destroy() {
+        if (!destroyed.compareAndSet(false, true)) return
+        val h = handle
+        handle = 0L
+        if (h != 0L) {
+            MpvNative.nativeDestroy(h)
+        }
+    }
+
+    @Keep
+    override fun onPropertyFlag(name: String, value: Boolean) {
+        mainHandler.post {
+            if (destroyed.get()) return@post
+            when (name) {
+                "pause" -> {
+                    paused = value
+                    recomputePlaybackState()
+                }
+                "paused-for-cache" -> {
+                    pausedForCache = value
+                    recomputePlaybackState()
+                }
+                "eof-reached" -> {
+                    eofReached = value
+                    recomputePlaybackState()
+                    if (value && !completedNotified) {
+                        completedNotified = true
+                        onEpisodeCompleted(snapshot.durationMs)
+                    }
+                }
+                "seeking" -> {
+                    if (value) {
+                        snapshot = snapshot.copy(loadingStage = "Seeking")
+                    } else if (fileLoaded) {
+                        snapshot = snapshot.copy(loadingStage = null)
+                    }
+                }
+            }
+        }
+    }
+
+    @Keep
+    override fun onPropertyDouble(name: String, value: Double) {
+        mainHandler.post {
+            if (destroyed.get() || !value.isFinite()) return@post
+            when (name) {
+                "duration" -> {
+                    val durMs = (value * 1000.0).toLong().coerceAtLeast(0L)
+                    snapshot = snapshot.copy(durationMs = durMs, seekable = durMs > 0L)
+                }
+                "time-pos" -> {
+                    positionMs.longValue = (value * 1000.0).toLong().coerceAtLeast(0L)
+                }
+                "demuxer-cache-time" -> {
+                    val cachedMs = (value * 1000.0).toLong().coerceAtLeast(0L)
+                    bufferedPositionMs.longValue = (positionMs.longValue + cachedMs)
+                        .let { if (snapshot.durationMs > 0L) it.coerceAtMost(snapshot.durationMs) else it }
+                }
+                "speed" -> {
+                    val safe = sanitizePlaybackSpeed(value.toFloat())
+                    snapshot = snapshot.copy(speed = safe)
+                }
+            }
+        }
+    }
+
+    @Keep
+    override fun onPropertyLong(name: String, value: Long) {
+        mainHandler.post {
+            if (destroyed.get()) return@post
+            if (name == "video-params/w" && value > 0L) {
+                snapshot = snapshot.copy(firstFrameRendered = true, loadingStage = null)
+            }
+        }
+    }
+
+    @Keep
+    override fun onPropertyString(name: String, value: String) {
+        mainHandler.post {
+            if (destroyed.get()) return@post
+            when (name) {
+                "hwdec-current" -> {
+                    val label = if (value.isBlank() || value == "no") "libmpv (software)" else "libmpv ($value)"
+                    snapshot = snapshot.copy(decoderName = label)
+                }
+            }
+        }
+    }
+
+    @Keep
+    override fun onTrackListJson(json: String) {
+        mainHandler.post {
+            if (destroyed.get()) return@post
+            val parsed = parseTrackList(json, textDisabled)
+            val hasCaption = parsed.any { it.kind == PlayerTrackKind.Text && it.selected }
+            snapshot = snapshot.copy(
+                tracks = parsed,
+                captionReceived = snapshot.captionReceived || hasCaption,
+            )
+        }
+    }
+
+    @Keep
+    override fun onMpvEvent(eventId: Int, errorCode: Int, errorMessage: String) {
+        mainHandler.post {
+            if (destroyed.get()) return@post
+            when (eventId) {
+                MPV_EVENT_START_FILE -> {
+                    fileLoaded = false
+                    snapshot = snapshot.copy(
+                        state = PlayerPlaybackState.Buffering,
+                        loadingStage = "Connecting",
+                        errorMessage = null,
+                        errorKind = PlayerErrorKind.None,
+                    )
+                }
+                MPV_EVENT_FILE_LOADED -> {
+                    fileLoaded = true
+                    if (!externalSubtitleAdded && currentSubtitleUri != null && handle != 0L) {
+                        externalSubtitleAdded = true
+                        val mode = if (textDisabled) "auto" else "select"
+                        MpvNative.nativeCommand(handle, arrayOf("sub-add", currentSubtitleUri.toString(), mode))
+                    }
+                    recomputePlaybackState()
+                }
+                MPV_EVENT_PLAYBACK_RESTART -> {
+                    recomputePlaybackState()
+                }
+                MPV_EVENT_SEEK -> {
+                    recomputePlaybackState()
+                }
+                MPV_EVENT_END_FILE -> {
+                    if (errorCode != 0) {
+                        handleMpvFailure(errorMessage.ifBlank { "libmpv playback failed ($errorCode)." })
+                    } else {
+                        eofReached = true
+                        recomputePlaybackState()
+                    }
+                }
+                MPV_EVENT_LOG_MESSAGE -> {
+                    val lower = errorMessage.lowercase(Locale.US)
+                    if (!hwdecFallbackAttempted &&
+                        activeHwdecMode != "no" &&
+                        ("mediacodec" in lower || "hwdec" in lower || "hardware decoding" in lower)
+                    ) {
+                        triggerSoftwareDecodeFallback()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun handleMpvFailure(detail: String) {
+        val lower = detail.lowercase(Locale.US)
+        val isDecoderError = "codec" in lower || "decoder" in lower || "hwdec" in lower || "mediacodec" in lower
+        if (isDecoderError && !hwdecFallbackAttempted && activeHwdecMode != "no") {
+            triggerSoftwareDecodeFallback()
+            return
+        }
+        val kind = when {
+            "401" in lower || "403" in lower || "unauthorized" in lower -> PlayerErrorKind.Unauthorized
+            "404" in lower || "410" in lower -> PlayerErrorKind.Expired
+            "network" in lower || "timeout" in lower || "connect" in lower || "tls" in lower -> PlayerErrorKind.Network
+            isDecoderError -> PlayerErrorKind.DecoderInit
+            else -> PlayerErrorKind.UnsupportedFormat
+        }
+        snapshot = snapshot.copy(
+            state = PlayerPlaybackState.Idle,
+            isPlaying = false,
+            loadingStage = null,
+            errorMessage = detail,
+            errorKind = kind,
+        )
+    }
+
+    private fun triggerSoftwareDecodeFallback() {
+        val uri = currentUri ?: return
+        val h = handle
+        if (h == 0L || destroyed.get()) return
+        hwdecFallbackAttempted = true
+        activeHwdecMode = "no"
+        try {
+            Log.i(TAG, "Hardware decode failed; retrying libmpv with software decoding (hwdec=no).")
+        } catch (_: RuntimeException) {
+        }
+        val resumePos = positionMs.longValue.coerceAtLeast(0L)
+        MpvNative.nativeSetPropertyString(h, "hwdec", "no")
+        MpvNative.nativeSetPropertyString(h, "start", if (resumePos > 0L) "+${resumePos / 1000.0}" else "none")
+        MpvNative.nativeCommand(h, arrayOf("loadfile", uri.toString(), "replace"))
+    }
+
+    private fun recomputePlaybackState() {
+        val nextState = when {
+            eofReached -> PlayerPlaybackState.Ended
+            !fileLoaded || pausedForCache -> PlayerPlaybackState.Buffering
+            else -> PlayerPlaybackState.Ready
+        }
+        val playing = nextState == PlayerPlaybackState.Ready && !paused && !pausedForCache && !eofReached
+        val stage = when {
+            nextState == PlayerPlaybackState.Buffering && !fileLoaded -> "Loading video"
+            nextState == PlayerPlaybackState.Buffering && pausedForCache -> "Buffering"
+            else -> null
+        }
+        snapshot = snapshot.copy(
+            state = nextState,
+            isPlaying = playing,
+            loadingStage = stage,
+        )
+    }
+
+    private fun parseTrackList(json: String, textDisabled: Boolean): List<PlayerTrackOption> {
+        return runCatching {
+            val array = JSONArray(json)
+            val result = ArrayList<PlayerTrackOption>(array.length())
+            for (i in 0 until array.length()) {
+                val obj = array.optJSONObject(i) ?: continue
+                val type = obj.optString("type")
+                val kind = when (type) {
+                    "audio" -> PlayerTrackKind.Audio
+                    "sub" -> PlayerTrackKind.Text
+                    else -> continue
+                }
+                val idNum = obj.optLong("id", 0L)
+                if (idNum <= 0L) continue
+                val lang = obj.optString("lang").takeIf { it.isNotBlank() }
+                val title = obj.optString("title").takeIf { it.isNotBlank() }
+                val codec = obj.optString("codec").takeIf { it.isNotBlank() }
+                val label = title ?: lang?.uppercase(Locale.US) ?: codec ?: "Track $idNum"
+                val selected = obj.optBoolean("selected", false) && (kind != PlayerTrackKind.Text || !textDisabled)
+                result += PlayerTrackOption(
+                    id = "${kind.name}:$idNum",
+                    kind = kind,
+                    label = label,
+                    language = lang,
+                    selected = selected,
+                )
+            }
+            result
+        }.getOrDefault(emptyList())
+    }
+}
+
+@Composable
+internal fun MpvVideoSurface(
+    transport: MpvPlayerTransport,
+    modifier: Modifier = Modifier,
+) {
+    AndroidView(
+        modifier = modifier.fillMaxSize(),
+        factory = { viewContext ->
+            SurfaceView(viewContext).apply {
+                holder.addCallback(object : SurfaceHolder.Callback {
+                    override fun surfaceCreated(holder: SurfaceHolder) {
+                        transport.attachSurface(holder.surface, width, height)
+                    }
+
+                    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                        transport.updateSurfaceSize(width, height)
+                    }
+
+                    override fun surfaceDestroyed(holder: SurfaceHolder) {
+                        transport.detachSurface()
+                    }
+                })
+            }
+        },
+        onRelease = {
+            transport.detachSurface()
+        },
+    )
 }

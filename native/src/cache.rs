@@ -6,7 +6,7 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, OnceLock, Weak,
+        Arc, Mutex, OnceLock, RwLock, Weak,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -16,16 +16,25 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 const DIRECTORY: &str = "catalog-v1";
 const ENTRY_LIMIT: usize = 256 * 1024;
 const FILE_LIMIT: usize = 128;
-static DIRECTORY_ROOT: OnceLock<PathBuf> = OnceLock::new();
+static DIRECTORY_ROOT: RwLock<Option<PathBuf>> = RwLock::new(None);
 static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
 static WRITES: Mutex<()> = Mutex::new(());
 static REQUESTS: OnceLock<Mutex<HashMap<String, Weak<AsyncMutex<()>>>>> = OnceLock::new();
+#[cfg(test)]
+pub(crate) static TEST_CACHE_LOCK: Mutex<()> = Mutex::new(());
+
+fn directory_root() -> Option<PathBuf> {
+    DIRECTORY_ROOT
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
 
 #[uniffi::export]
 pub fn configure_catalog_cache(cache_dir: String) {
     let root = PathBuf::from(cache_dir);
     if root.is_absolute() {
-        let _ = DIRECTORY_ROOT.set(root.join(DIRECTORY));
+        *DIRECTORY_ROOT.write().unwrap_or_else(|e| e.into_inner()) = Some(root.join(DIRECTORY));
     }
 }
 
@@ -33,7 +42,8 @@ pub fn configure_catalog_cache(cache_dir: String) {
 pub fn clear_catalog_cache() -> bool {
     crate::anilist::clear_search_cache();
     crate::artwork::clear_memory_cache();
-    let Some(root) = DIRECTORY_ROOT.get() else {
+    crate::anikoto::clear_memory_cache();
+    let Some(root) = directory_root() else {
         return true;
     };
     let _write = WRITES.lock().unwrap_or_else(|e| e.into_inner());
@@ -69,31 +79,31 @@ pub(crate) async fn get_with_grace<T: DeserializeOwned + Send + 'static>(
     key: &str,
     grace: Duration,
 ) -> Option<(T, Duration)> {
-    let root = DIRECTORY_ROOT.get()?;
+    let root = directory_root()?;
     let key = key.to_owned();
-    tokio::task::spawn_blocking(move || read(root, &key, timestamp()?, grace))
+    tokio::task::spawn_blocking(move || read(&root, &key, timestamp()?, grace))
         .await
         .ok()
         .flatten()
 }
 
 pub(crate) async fn put<T: Serialize + Send + 'static>(key: &str, value: T, lifetime: Duration) {
-    if let Some(root) = DIRECTORY_ROOT.get() {
+    if let Some(root) = directory_root() {
         let key = key.to_owned();
         let _ = tokio::task::spawn_blocking(move || {
             let Some(now) = timestamp() else { return };
             let Some(expires) = now.checked_add(lifetime.as_secs()) else {
                 return;
             };
-            let _ = write(root, &key, value, now, expires);
+            let _ = write(&root, &key, value, now, expires);
         })
         .await;
     }
 }
 
 pub(crate) async fn remove(key: &str) {
-    if let Some(root) = DIRECTORY_ROOT.get() {
-        let path = path_for(root, key);
+    if let Some(root) = directory_root() {
+        let path = path_for(&root, key);
         let _ = tokio::task::spawn_blocking(move || {
             let _write = WRITES.lock().unwrap_or_else(|e| e.into_inner());
             let _ = fs::remove_file(path);
@@ -272,5 +282,27 @@ mod tests {
             "warm disk read unexpectedly slow: {elapsed:?}"
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn configure_and_clear_catalog_cache_cleanly_resets_disk_cache() {
+        let _guard = TEST_CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("still-cache-reset-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        configure_catalog_cache(dir.to_string_lossy().into_owned());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            put("reset-key", 123u32, Duration::from_secs(60)).await;
+            assert_eq!(get::<u32>("reset-key").await.map(|v| v.0), Some(123u32));
+            assert!(clear_catalog_cache());
+            assert!(get::<u32>("reset-key").await.is_none());
+            // Clearing again when already removed succeeds idempotently.
+            assert!(clear_catalog_cache());
+        });
+        *DIRECTORY_ROOT.write().unwrap_or_else(|e| e.into_inner()) = None;
+        let _ = fs::remove_dir_all(&dir);
     }
 }

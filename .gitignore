@@ -2,6 +2,9 @@
 .kotlin/
 **/build/
 native/target/
+native/mpv/build/
+native/mpv/prefix/
+native/mpv/sources/
 local.properties
 *.jks
 *.keystore

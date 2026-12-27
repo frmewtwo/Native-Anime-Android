@@ -1,6 +1,11 @@
 package dev.nativeanime.alpha
 
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
+import androidx.compose.ui.graphics.Color
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -84,5 +89,140 @@ class StillLogicTest {
             "Sci-Fi",
             heroMetadata(score = null, year = null, episodeCount = null, genres = listOf("", "Sci-Fi")),
         )
+    }
+
+    @Test
+    fun generateStillPaletteSupportsAllModesPresetsCustomAndAccessibleContrast() {
+        // Default StillDark + StillMint matches DefaultDark exactly
+        val defaultPalette = generateStillPalette(StillThemeConfig(), systemDark = true, dynamicScheme = null)
+        assertEquals(StillPalette.DefaultDark, defaultPalette)
+        assertTrue(defaultPalette.isDark)
+
+        // AMOLED true black surface hierarchy
+        val amoled = generateStillPalette(StillThemeConfig(mode = StillThemeMode.Amoled), systemDark = false)
+        assertEquals(Color(0xFF000000), amoled.background)
+        assertEquals(Color(0xFF0B0E10), amoled.surface)
+        assertTrue(amoled.isDark)
+
+        // Light mode crisp surfaces + deep teal mint + high-contrast ink
+        val light = generateStillPalette(StillThemeConfig(mode = StillThemeMode.Light), systemDark = true)
+        assertFalse(light.isDark)
+        assertEquals(Color(0xFFF5F7F6), light.background)
+        assertEquals(Color(0xFFFFFFFF), light.surface)
+        assertEquals(Color(0xFF1C6B5D), light.accent)
+        assertTrue(contrastRatio(light.ink, light.surface) >= 12f)
+
+        // System mode follows systemDark
+        val systemDarkPalette = generateStillPalette(StillThemeConfig(mode = StillThemeMode.System), systemDark = true)
+        val systemLightPalette = generateStillPalette(StillThemeConfig(mode = StillThemeMode.System), systemDark = false)
+        assertTrue(systemDarkPalette.isDark)
+        assertFalse(systemLightPalette.isDark)
+
+        // Material You uses dynamicScheme when present and falls back to Mint when null
+        val customDynamic = darkColorScheme(primary = Color(0xFF88D498))
+        val matYouDark = generateStillPalette(
+            StillThemeConfig(mode = StillThemeMode.StillDark, accentSource = StillAccentSource.MaterialYou),
+            systemDark = true,
+            dynamicScheme = customDynamic,
+        )
+        assertEquals(Color(0xFF88D498), matYouDark.accent)
+        val matYouFallback = generateStillPalette(
+            StillThemeConfig(mode = StillThemeMode.StillDark, accentSource = StillAccentSource.MaterialYou),
+            systemDark = true,
+            dynamicScheme = null,
+        )
+        assertEquals(Color(0xFFC4E7DE), matYouFallback.accent)
+
+        // Every mode x every preset guarantees >= 4.5:1 accent/onAccent contrast + Material scheme parity
+        for (mode in StillThemeMode.entries) {
+            for (systemDark in listOf(true, false)) {
+                for (preset in StillAccentPreset.entries) {
+                    val palette = generateStillPalette(
+                        StillThemeConfig(mode = mode, accentSource = StillAccentSource.Preset, accentPreset = preset),
+                        systemDark = systemDark,
+                    )
+                    val ratio = contrastRatio(palette.accent, palette.onAccent)
+                    assertTrue(
+                        "Expected >= 4.5 contrast for $mode/$preset (systemDark=$systemDark), got $ratio",
+                        ratio >= 4.5f,
+                    )
+                    assertTrue(contrastRatio(palette.ink, palette.background) >= 7.0f)
+                    val material = toMaterialColorScheme(palette)
+                    assertEquals(palette.accent, material.primary)
+                    assertEquals(palette.onAccent, material.onPrimary)
+                    assertEquals(palette.background, material.background)
+                }
+            }
+        }
+
+        // Custom extreme colors (white, black, saturated orange, deep purple) also guarantee >= 4.5:1 onAccent
+        val extremeCustomColors = listOf(0xFFFFFFFFL, 0xFF000000L, 0xFFFF6D00L, 0xFF6200EAL, 0xFF00E5FFL)
+        for (mode in listOf(StillThemeMode.StillDark, StillThemeMode.Amoled, StillThemeMode.Light)) {
+            for (argb in extremeCustomColors) {
+                val palette = generateStillPalette(
+                    StillThemeConfig(mode = mode, accentSource = StillAccentSource.Custom, customAccentArgb = argb),
+                    systemDark = true,
+                )
+                val ratio = contrastRatio(palette.accent, palette.onAccent)
+                assertTrue("Expected >= 4.5 contrast for custom 0x${argb.toString(16)} on $mode, got $ratio", ratio >= 4.5f)
+                assertTrue("Expected accent visible on surface for 0x${argb.toString(16)} on $mode", contrastRatio(palette.accent, palette.surface) >= 2.5f)
+            }
+        }
+        // Light scheme mapping check
+        val lightScheme = toMaterialColorScheme(generateStillPalette(StillThemeConfig(mode = StillThemeMode.Light), systemDark = false, dynamicScheme = lightColorScheme()))
+        assertEquals(Color(0xFFF5F7F6), lightScheme.background)
+    }
+
+    @Test
+    fun settingsDeepSearchReturnsExactPrefKeysAndCategories() {
+        assertTrue(StillSettingsIndex.search("   ").isEmpty())
+
+        val amoledResults = StillSettingsIndex.search("AMOLED")
+        assertTrue(amoledResults.isNotEmpty())
+        assertEquals("appearance.theme_mode", amoledResults.first().prefKey)
+        assertEquals(SettingsPage.Appearance, amoledResults.first().category)
+
+        val subtitleColorResults = StillSettingsIndex.search("subtitle color")
+        assertEquals("tracks.subtitle_color", subtitleColorResults.first().prefKey)
+        assertEquals(SettingsPage.Tracks, subtitleColorResults.first().category)
+
+        val tmdbResults = StillSettingsIndex.search("TMDB token")
+        assertEquals("sources.tmdb_token", tmdbResults.first().prefKey)
+        assertEquals(SettingsPage.Sources, tmdbResults.first().category)
+
+        val mpvResults = StillSettingsIndex.search("libmpv")
+        assertEquals("watching.engine", mpvResults.first().prefKey)
+        assertEquals(SettingsPage.Watching, mpvResults.first().category)
+
+        val seekResults = StillSettingsIndex.search("seek interval")
+        assertEquals("controls.seek_interval", seekResults.first().prefKey)
+        assertEquals(SettingsPage.Controls, seekResults.first().category)
+
+        val cacheResults = StillSettingsIndex.search("Coil metadata")
+        assertEquals("storage.cache_sizes", cacheResults.first().prefKey)
+        assertEquals(SettingsPage.Storage, cacheResults.first().category)
+
+        val licenseResults = StillSettingsIndex.search("licenses")
+        assertEquals("about.licenses", licenseResults.first().prefKey)
+        assertEquals(SettingsPage.About, licenseResults.first().category)
+
+        // All 7 categories are covered in the deep search index
+        assertEquals(SettingsPage.entries.toSet(), StillSettingsIndex.entries.map { it.category }.toSet())
+    }
+
+    @Test
+    fun hexColorParserAndCacheSizeFormatterHandleEdgeCases() {
+        assertEquals(0xFFC4E7DEL, parseHexColorArgb("#C4E7DE"))
+        assertEquals(0xFF1C6B5DL, parseHexColorArgb("1c6b5d"))
+        assertEquals(0xFFFF6D00L, parseHexColorArgb("00FF6D00")) // forces opaque alpha
+        assertNull(parseHexColorArgb(""))
+        assertNull(parseHexColorArgb("#12345"))
+        assertNull(parseHexColorArgb("#ZZZZZZ"))
+
+        assertEquals("#C4E7DE", formatHexColor(0xFFC4E7DEL))
+        assertEquals("0 B", formatCacheBytes(-10L))
+        assertEquals("512 B", formatCacheBytes(512L))
+        assertEquals("1.5 KB", formatCacheBytes(1536L))
+        assertEquals("2.0 MB", formatCacheBytes(2L * 1024L * 1024L))
     }
 }

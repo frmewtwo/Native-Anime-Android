@@ -287,4 +287,211 @@ class FunctionalityRegressionTest {
             PlaybackErrorPolicy.classifyErrorMessage(PlaybackException.ERROR_CODE_DRM_LICENSE_ACQUISITION_FAILED),
         )
     }
+
+    @Test
+    fun stillPreferencesStorePersistsMigratesAndResetsCleanly() {
+        val legacyAppearance = InMemorySharedPreferences().apply {
+            edit().putBoolean("blur", false).putBoolean("motion", false).commit()
+        }
+        val appearance = InMemorySharedPreferences()
+        val playback = InMemorySharedPreferences().apply {
+            edit()
+                .putBoolean("auto_next", false)
+                .putBoolean("side_gestures", false)
+                .putString("subtitle_size", "Large")
+                .putString("fit", "Crop")
+                .commit()
+        }
+
+        val store = StillPreferencesStore.createForTesting(
+            appearancePrefs = appearance,
+            playbackPrefs = playback,
+            legacyAppearancePrefs = legacyAppearance,
+        )
+
+        // Legacy keys migrated cleanly on construction
+        assertFalse(store.themeConfig.value.blurEnabled)
+        assertFalse(store.themeConfig.value.expressiveMotion)
+        assertFalse(store.playbackPreferences.value.autoNext)
+        assertFalse(store.playbackPreferences.value.brightnessGestureEnabled)
+        assertFalse(store.playbackPreferences.value.volumeGestureEnabled)
+        assertEquals(SubtitleSizePreset.Large, store.playbackPreferences.value.subtitleStyle.size)
+        assertEquals(PlayerFitMode.Crop, store.playbackPreferences.value.defaultFitMode)
+
+        // Update appearance + playback settings
+        store.setThemeMode(StillThemeMode.Amoled)
+        store.setAccentPreset(StillAccentPreset.OceanBlue)
+        store.setBlurIntensity(2.5f) // clamped to MAX_BLUR_INTENSITY (1.2f)
+        store.setAmbientGlow(true)
+        store.setHapticsEnabled(false)
+        store.setEnginePreference(PlayerEnginePreference.LibMpv)
+        store.setQualityPreference("1080p")
+        store.setSeekIntervalSeconds(15)
+        store.setAutoHideSeconds(0)
+        store.setSubtitleColor(SubtitleColorPreset.Mint)
+        store.setSubtitleEdge(SubtitleEdgePreset.Outline)
+
+        assertEquals(StillThemeMode.Amoled, store.themeConfig.value.mode)
+        assertEquals(StillAccentSource.Preset, store.themeConfig.value.accentSource)
+        assertEquals(StillAccentPreset.OceanBlue, store.themeConfig.value.accentPreset)
+        assertEquals(StillPreferencesStore.MAX_BLUR_INTENSITY, store.themeConfig.value.blurIntensity, 0.001f)
+        assertTrue(store.themeConfig.value.ambientGlow)
+        assertFalse(store.themeConfig.value.hapticsEnabled)
+        assertEquals(PlayerEnginePreference.LibMpv, store.playbackPreferences.value.enginePreference)
+        assertEquals("1080p", store.playbackPreferences.value.qualityPreference)
+        assertEquals(15, store.playbackPreferences.value.seekIntervalSeconds)
+        assertEquals(0, store.playbackPreferences.value.autoHideSeconds)
+        assertEquals(SubtitleColorPreset.Mint, store.playbackPreferences.value.subtitleStyle.color)
+        assertEquals(SubtitleEdgePreset.Outline, store.playbackPreferences.value.subtitleStyle.edge)
+
+        // Re-opening store from the same backing SharedPreferences restores all values
+        val reloaded = StillPreferencesStore.createForTesting(appearance, playback, legacyAppearance)
+        assertEquals(store.themeConfig.value, reloaded.themeConfig.value)
+        assertEquals(store.playbackPreferences.value, reloaded.playbackPreferences.value)
+
+        // Cache clear epoch increments monotonically
+        assertEquals(1L, reloaded.bumpCacheClearEpoch())
+        assertEquals(2L, reloaded.bumpCacheClearEpoch())
+        assertEquals(2L, reloaded.cacheClearEpoch.value)
+
+        // resetAppearanceToDefaults resets appearance without wiping playback preferences
+        reloaded.resetAppearanceToDefaults()
+        assertEquals(StillThemeConfig(), reloaded.themeConfig.value)
+        assertEquals("1080p", reloaded.playbackPreferences.value.qualityPreference)
+
+        // resetAllToDefaults restores everything
+        reloaded.resetAllToDefaults()
+        assertEquals(StillThemeConfig(), reloaded.themeConfig.value)
+        assertEquals(StillPlaybackPreferences(), reloaded.playbackPreferences.value)
+    }
+
+    @Test
+    fun stillDatabaseV1ToV2MigrationWatchlistAndHistoryPoliciesEnforced() {
+        assertEquals(2, StillProgressPolicy.SCHEMA_VERSION)
+        val upgradeSql = StillProgressPolicy.upgradeStatementsFor(oldVersion = 1, newVersion = 2)
+        assertEquals(2, upgradeSql.size)
+        assertTrue(upgradeSql[0].contains("CREATE TABLE IF NOT EXISTS watchlist"))
+        assertTrue(upgradeSql[0].contains("anime_id INTEGER PRIMARY KEY NOT NULL"))
+        assertTrue(upgradeSql[1].contains("CREATE INDEX IF NOT EXISTS idx_watchlist_added"))
+        assertFalse(upgradeSql.any { it.contains("DROP TABLE", ignoreCase = true) })
+        assertTrue(StillProgressPolicy.upgradeStatementsFor(oldVersion = 2, newVersion = 2).isEmpty())
+
+        val rows = listOf(
+            EpisodeProgress("fixture-1", 10L, "Synthetic", 40_000L, 60_000L, false, 99_000L),
+            EpisodeProgress("al-10-ep-1", 10L, "Ep 1", 0L, 1_400_000L, completed = true, updatedAtMs = 5_000L),
+            EpisodeProgress("al-10-ep-2", 10L, "Ep 2", 300_000L, 1_400_000L, completed = false, updatedAtMs = 7_000L),
+            EpisodeProgress("al-20-ep-1", 20L, "Zero unstarted", 0L, 1_400_000L, completed = false, updatedAtMs = 8_000L),
+        )
+        val history = StillProgressPolicy.selectViewingHistory(rows, limit = 50)
+        assertEquals(listOf("al-10-ep-2", "al-10-ep-1"), history.map { it.episodeKey })
+
+        val cw = StillProgressPolicy.selectContinueWatching(rows, limit = 12)
+        assertEquals(listOf("al-10-ep-2"), cw.map { it.episodeKey })
+
+        val watchlist = StillProgressPolicy.selectWatchlist(
+            listOf(
+                WatchlistEntry(0L, "Invalid ID", null, null, null, 9_000L),
+                WatchlistEntry(100L, "   ", null, null, null, 9_000L),
+                WatchlistEntry(100L, "Show A Old", null, "TV", 2024, 1_000L),
+                WatchlistEntry(100L, "Show A New", "https://example.com/a.jpg", "TV", 2024, 5_000L),
+                WatchlistEntry(200L, "Show B", "https://example.com/b.jpg", "MOVIE", 2025, 4_000L),
+            ),
+            limit = 50,
+        )
+        assertEquals(listOf(100L, 200L), watchlist.map { it.animeId })
+        assertEquals("Show A New", watchlist.first().title)
+    }
+
+    @Test
+    fun artworkPrefetcherSelectsDeduplicatedHttpsUrlsBounded() {
+        val urls = listOf(
+            null,
+            "",
+            "http://insecure.example.com/1.jpg",
+            "https://cdn.example.com/a.jpg",
+            "  https://cdn.example.com/a.jpg  ",
+            "https://cdn.example.com/b.jpg",
+            "https://cdn.example.com/c.jpg",
+            "https://cdn.example.com/d.jpg",
+        )
+        assertEquals(
+            listOf(
+                "https://cdn.example.com/a.jpg",
+                "https://cdn.example.com/b.jpg",
+            ),
+            StillArtworkPrefetcher.selectPrefetchUrls(urls, maxCount = 2),
+        )
+        assertTrue(StillArtworkPrefetcher.selectPrefetchUrls(urls, maxCount = 0).isEmpty())
+    }
+}
+
+private class InMemorySharedPreferences : android.content.SharedPreferences {
+    private val data = LinkedHashMap<String, Any?>()
+    private val listeners = LinkedHashSet<android.content.SharedPreferences.OnSharedPreferenceChangeListener>()
+
+    override fun getAll(): MutableMap<String, *> = LinkedHashMap(data)
+    override fun getString(key: String?, defValue: String?): String? = data[key] as? String ?: defValue
+    @Suppress("UNCHECKED_CAST")
+    override fun getStringSet(key: String?, defValues: MutableSet<String>?): MutableSet<String>? =
+        (data[key] as? Set<String>)?.toMutableSet() ?: defValues
+    override fun getInt(key: String?, defValue: Int): Int = (data[key] as? Number)?.toInt() ?: defValue
+    override fun getLong(key: String?, defValue: Long): Long = (data[key] as? Number)?.toLong() ?: defValue
+    override fun getFloat(key: String?, defValue: Float): Float = (data[key] as? Number)?.toFloat() ?: defValue
+    override fun getBoolean(key: String?, defValue: Boolean): Boolean = data[key] as? Boolean ?: defValue
+    override fun contains(key: String?): Boolean = data.containsKey(key)
+    override fun edit(): android.content.SharedPreferences.Editor = InMemoryEditor()
+
+    override fun registerOnSharedPreferenceChangeListener(
+        listener: android.content.SharedPreferences.OnSharedPreferenceChangeListener?,
+    ) {
+        if (listener != null) listeners.add(listener)
+    }
+
+    override fun unregisterOnSharedPreferenceChangeListener(
+        listener: android.content.SharedPreferences.OnSharedPreferenceChangeListener?,
+    ) {
+        if (listener != null) listeners.remove(listener)
+    }
+
+    private inner class InMemoryEditor : android.content.SharedPreferences.Editor {
+        private val pending = LinkedHashMap<String, Any?>()
+        private var clearFirst = false
+
+        override fun putString(key: String?, value: String?) = apply { if (key != null) pending[key] = value }
+        override fun putStringSet(key: String?, values: MutableSet<String>?) = apply {
+            if (key != null) pending[key] = values?.toSet()
+        }
+        override fun putInt(key: String?, value: Int) = apply { if (key != null) pending[key] = value }
+        override fun putLong(key: String?, value: Long) = apply { if (key != null) pending[key] = value }
+        override fun putFloat(key: String?, value: Float) = apply { if (key != null) pending[key] = value }
+        override fun putBoolean(key: String?, value: Boolean) = apply { if (key != null) pending[key] = value }
+        override fun remove(key: String?) = apply { if (key != null) pending[key] = null }
+        override fun clear() = apply { clearFirst = true }
+
+        override fun commit(): Boolean {
+            val changed = ArrayList<String>()
+            if (clearFirst) {
+                changed.addAll(data.keys)
+                data.clear()
+            }
+            for ((key, value) in pending) {
+                if (value == null) {
+                    if (data.remove(key) != null) changed.add(key)
+                } else {
+                    if (data[key] != value) changed.add(key)
+                    data[key] = value
+                }
+            }
+            for (listener in listeners.toList()) {
+                for (key in changed) {
+                    listener.onSharedPreferenceChanged(this@InMemorySharedPreferences, key)
+                }
+            }
+            return true
+        }
+
+        override fun apply() {
+            commit()
+        }
+    }
 }

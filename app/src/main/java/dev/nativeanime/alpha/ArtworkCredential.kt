@@ -19,18 +19,32 @@ internal class ArtworkCredential(context: Context) {
         val ciphertext = settings.getString("ciphertext", null) ?: return ""
         val nonce = settings.getString("nonce", null) ?: return ""
         return try {
-            val key = keyStore().getKey(KEY_ALIAS, null) as? SecretKey ?: return ""
+            val key = keyStore().getKey(KEY_ALIAS, null) as? SecretKey
+            if (key == null) {
+                clearStale()
+                return ""
+            }
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, Base64.decode(nonce, Base64.NO_WRAP)))
             cipher.doFinal(Base64.decode(ciphertext, Base64.NO_WRAP)).decodeToString()
         } catch (_: GeneralSecurityException) {
+            clearStale()
             ""
         } catch (_: IllegalArgumentException) {
+            clearStale()
             ""
         }
     }
 
-    fun scope(): String = settings.getString("scope", null) ?: "legacy"
+    fun scope(): String = settings.getString("scope", null)?.takeIf(::isValidScope) ?: "legacy"
+
+    private fun clearStale() {
+        settings.edit()
+            .remove("ciphertext")
+            .remove("nonce")
+            .remove("scope")
+            .commit()
+    }
 
     fun save(value: String) {
         val editor = settings.edit()

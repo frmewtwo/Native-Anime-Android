@@ -76,6 +76,8 @@ dependencies {
     implementation(platform(libs.compose.bom))
     implementation(libs.compose.foundation)
     implementation(libs.compose.material)
+    implementation(libs.compose.animation)
+    implementation(libs.core.splashscreen)
     implementation(libs.media3.player)
     implementation(libs.media3.hls)
     implementation(libs.media3.ui)

@@ -13,6 +13,7 @@ static CLIENT: OnceLock<Result<Client, reqwest::Error>> = OnceLock::new();
 static GLOBAL_SLOTS: Semaphore = Semaphore::const_new(4);
 static ANILIST: Budget = Budget::new(24);
 static TMDB: Budget = Budget::new(30);
+static ANIKOTO: Budget = Budget::new(25);
 
 #[derive(Debug, uniffi::Error)]
 pub enum CatalogError {
@@ -40,6 +41,7 @@ impl std::error::Error for CatalogError {}
 pub(crate) enum Origin {
     AniList,
     Tmdb,
+    AniKoto,
 }
 
 pub(crate) struct Budget {
@@ -108,6 +110,7 @@ pub(crate) async fn json<T: DeserializeOwned>(
     let budget = match origin {
         Origin::AniList => &ANILIST,
         Origin::Tmdb => &TMDB,
+        Origin::AniKoto => &ANIKOTO,
     };
     json_with_budget(budget, request).await
 }

@@ -9,13 +9,12 @@ use std::{
     sync::{LazyLock, Mutex, RwLock},
     time::{Duration, Instant},
 };
-use tokio::sync::OnceCell;
+use tokio::sync::RwLock as AsyncRwLock;
 use unicode_normalization::UnicodeNormalization;
 
 const API: &str = "https://api.themoviedb.org/3";
-const CONFIG: &str = "https://api.themoviedb.org/3/configuration";
 const CDN: &str = "https://image.tmdb.org/t/p/";
-static CONFIGURATION: OnceCell<ImageConfiguration> = OnceCell::const_new();
+static CONFIGURATION: AsyncRwLock<Option<ImageConfiguration>> = AsyncRwLock::const_new(None);
 static SCOPE: RwLock<String> = RwLock::new(String::new());
 static CACHE: LazyLock<Mutex<HashMap<String, CachedArtwork>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -26,9 +25,12 @@ static REVIEWED_ENTRIES: LazyLock<Result<Vec<Reviewed>, ()>> =
 
 pub(crate) fn clear_memory_cache() {
     CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    if let Ok(mut guard) = CONFIGURATION.try_write() {
+        *guard = None;
+    }
 }
 
-#[derive(Clone, Deserialize, Serialize, uniffi::Record)]
+#[derive(Clone, Deserialize, Serialize, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct Artwork {
     pub poster: Option<String>,
     pub backdrop: Option<String>,
@@ -36,7 +38,7 @@ pub struct Artwork {
     pub episodes: Vec<EpisodeArtwork>,
 }
 
-#[derive(Clone, Deserialize, Serialize, uniffi::Record)]
+#[derive(Clone, Deserialize, Serialize, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct EpisodeArtwork {
     pub number: u32,
     pub url: String,
@@ -73,7 +75,7 @@ struct ConfigurationResponse {
     images: ImageConfiguration,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct ImageConfiguration {
     secure_base_url: String,
     poster_sizes: Vec<String>,
@@ -102,6 +104,7 @@ struct Candidate {
     #[serde(default)]
     genre_ids: Vec<u32>,
     poster_path: Option<String>,
+    backdrop_path: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -121,6 +124,7 @@ struct TvEpisode {
 struct TvShow {
     seasons: Vec<SeasonPreview>,
     poster_path: Option<String>,
+    backdrop_path: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -129,6 +133,24 @@ struct SeasonPreview {
     air_date: Option<String>,
     episode_count: u32,
     poster_path: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct ImagesResponse {
+    #[serde(default)]
+    backdrops: Vec<ImageAsset>,
+    #[serde(default)]
+    logos: Vec<ImageAsset>,
+}
+
+#[derive(Deserialize)]
+struct ImageAsset {
+    file_path: String,
+    iso_639_1: Option<String>,
+    #[serde(default)]
+    width: u32,
+    #[serde(default)]
+    vote_average: f64,
 }
 
 #[uniffi::export(async_runtime = "tokio")]
@@ -142,7 +164,12 @@ pub async fn load_poster(
         synonyms: Vec::new(),
         description: None,
         format: summary.format,
+        status: summary.status,
+        duration: summary.duration,
+        season: None,
+        season_year: summary.season_year,
         genres: Vec::new(),
+        studios: Vec::new(),
         episodes: summary.episodes,
         average_score: summary.average_score,
         start_date: summary.start_date.unwrap_or(ReleaseDate {
@@ -152,6 +179,7 @@ pub async fn load_poster(
         }),
         cover_image: summary.cover_image,
         banner_image: summary.banner_image,
+        trailer: None,
         next_airing_episode: None,
         related: Vec::new(),
         has_prequel: false,
@@ -185,28 +213,49 @@ async fn lookup_artwork(
     read_token: String,
     full: bool,
 ) -> Result<Option<Artwork>, CatalogError> {
+    lookup_artwork_at(API, None, anime, read_token, full).await
+}
+
+async fn lookup_artwork_at(
+    api_base: &str,
+    custom: Option<(&reqwest::Client, &network::Budget)>,
+    anime: Details,
+    read_token: String,
+    full: bool,
+) -> Result<Option<Artwork>, CatalogError> {
     let token = read_token.trim();
     if token.is_empty() {
         return Ok(None);
     }
     let scope = SCOPE.read().unwrap_or_else(|e| e.into_inner()).clone();
-    let key = format!("tmdb:2:{scope}:{:016x}:{}", *REVIEWED_FINGERPRINT, anime.id);
-    if let Some(value) = cached_artwork(&key, full) {
+    let key = format!(
+        "tmdb:3:{api_base}:{scope}:{:016x}:{}",
+        *REVIEWED_FINGERPRINT, anime.id
+    );
+    if custom.is_none()
+        && let Some(value) = cached_artwork(&key, full)
+    {
         return Ok(value);
     }
     let _request = cache::request(&key).await;
-    if let Some(value) = cached_artwork(&key, full) {
+    if custom.is_none()
+        && let Some(value) = cached_artwork(&key, full)
+    {
         return Ok(value);
     }
     let full_key = format!("{key}:full");
-    if let Some((value, ttl)) = cache::get::<Option<Artwork>>(&full_key).await
+    if custom.is_none()
+        && let Some((value, ttl)) = cache::get::<Option<Artwork>>(&full_key).await
         && (full || reusable_poster(value.as_ref()))
     {
         remember_artwork(&key, true, value.clone(), ttl);
         return Ok(value);
     }
     let poster_key = format!("{key}:poster");
-    if !full && let Some((value, ttl)) = cache::get::<Option<Artwork>>(&poster_key).await {
+    if custom.is_none()
+        && !full
+        && let Some((value, ttl)) = cache::get::<Option<Artwork>>(&poster_key).await
+    {
         remember_artwork(&key, false, value.clone(), ttl);
         return Ok(value);
     }
@@ -214,21 +263,23 @@ async fn lookup_artwork(
         .as_ref()
         .map_err(|()| CatalogError::InvalidResponse)?;
     let result = if let Some(entry) = reviewed.iter().find(|entry| entry.anilist_id == anime.id) {
-        reviewed_artwork(entry, token).await?
+        reviewed_artwork(api_base, custom, entry, token).await?
     } else {
-        find_artwork(&anime, token, full, &scope, &poster_key).await?
+        find_artwork(api_base, custom, &anime, token, full, &scope, &poster_key).await?
     };
-    let positive = result
-        .as_ref()
-        .is_some_and(|artwork| full || artwork.poster.is_some());
-    let ttl = Duration::from_secs(24 * 3600 * if positive { 30 } else { 1 });
-    remember_artwork(&key, full, result.clone(), ttl);
-    cache::put(
-        if full { &full_key } else { &poster_key },
-        result.clone(),
-        ttl,
-    )
-    .await;
+    if custom.is_none() {
+        let positive = result
+            .as_ref()
+            .is_some_and(|artwork| full || artwork.poster.is_some());
+        let ttl = Duration::from_secs(24 * 3600 * if positive { 30 } else { 1 });
+        remember_artwork(&key, full, result.clone(), ttl);
+        cache::put(
+            if full { &full_key } else { &poster_key },
+            result.clone(),
+            ttl,
+        )
+        .await;
+    }
     Ok(result)
 }
 
@@ -274,18 +325,36 @@ fn remember_artwork(key: &str, full: bool, value: Option<Artwork>, ttl: Duration
     );
 }
 
-async fn fetch_configuration(token: &str) -> Result<ImageConfiguration, CatalogError> {
-    let response: ConfigurationResponse = tmdb(CONFIG, token, &[]).await?;
+async fn fetch_configuration(
+    api_base: &str,
+    custom: Option<(&reqwest::Client, &network::Budget)>,
+    token: &str,
+) -> Result<ImageConfiguration, CatalogError> {
+    let url = format!("{}/configuration", api_base.trim_end_matches('/'));
+    let response: ConfigurationResponse = tmdb_with(&url, token, &[], custom).await?;
     if response.images.secure_base_url != CDN {
         return Err(CatalogError::InvalidResponse);
     }
     Ok(response.images)
 }
 
-async fn configuration(token: &str) -> Result<&'static ImageConfiguration, CatalogError> {
-    CONFIGURATION
-        .get_or_try_init(|| fetch_configuration(token))
-        .await
+async fn configuration(
+    api_base: &str,
+    custom: Option<(&reqwest::Client, &network::Budget)>,
+    token: &str,
+) -> Result<ImageConfiguration, CatalogError> {
+    if custom.is_some() {
+        return fetch_configuration(api_base, custom, token).await;
+    }
+    if let Some(cached) = CONFIGURATION.read().await.clone() {
+        return Ok(cached);
+    }
+    let fetched = fetch_configuration(api_base, None, token).await?;
+    let mut guard = CONFIGURATION.write().await;
+    if guard.is_none() {
+        *guard = Some(fetched.clone());
+    }
+    Ok(guard.clone().unwrap_or(fetched))
 }
 
 #[uniffi::export(async_runtime = "tokio")]
@@ -294,17 +363,22 @@ pub async fn validate_tmdb_token(read_token: String) -> Result<(), CatalogError>
     if token.is_empty() {
         return Err(CatalogError::Unauthorized);
     }
-    fetch_configuration(token).await.map(|_| ())
+    fetch_configuration(API, None, token).await.map(|_| ())
 }
 
-async fn reviewed_artwork(entry: &Reviewed, token: &str) -> Result<Option<Artwork>, CatalogError> {
+async fn reviewed_artwork(
+    api_base: &str,
+    custom: Option<(&reqwest::Client, &network::Budget)>,
+    entry: &Reviewed,
+    token: &str,
+) -> Result<Option<Artwork>, CatalogError> {
     if entry.tmdb_id.is_none() {
         return Ok(None);
     }
     if entry.evidence.trim().is_empty() || (!entry.episodes.is_empty() && entry.season.is_none()) {
         return Err(CatalogError::InvalidResponse);
     }
-    let config = configuration(token).await?;
+    let config = configuration(api_base, custom, token).await?;
     Ok(Some(Artwork {
         poster: image(&config.poster_sizes, "w342", entry.poster.as_deref()),
         backdrop: image(&config.backdrop_sizes, "w780", entry.backdrop.as_deref()),
@@ -331,6 +405,7 @@ enum VerifiedLocator {
     Movie {
         id: u32,
         poster: Option<String>,
+        backdrop: Option<String>,
     },
     Season {
         id: u32,
@@ -338,18 +413,22 @@ enum VerifiedLocator {
         premiere: Option<String>,
         episode_count: u32,
         poster: Option<String>,
+        backdrop: Option<String>,
     },
 }
 
 async fn find_artwork(
+    api_base: &str,
+    custom: Option<(&reqwest::Client, &network::Budget)>,
     anime: &Details,
     token: &str,
     full: bool,
     scope: &str,
     poster_key: &str,
 ) -> Result<Option<Artwork>, CatalogError> {
+    let base = api_base.trim_end_matches('/');
     let key = format!(
-        "tmdb:identity:2:{scope}:{}:{:016x}",
+        "tmdb:identity:3:{base}:{scope}:{}:{:016x}",
         anime.id,
         cache::fingerprint((
             &anime.title.native,
@@ -364,24 +443,32 @@ async fn find_artwork(
             anime.has_prequel,
         )),
     );
-    let selected = match cache::get::<VerifiedLocator>(&key).await {
-        Some((locator, _)) => locator,
-        None => {
-            let Some(locator) = resolve_locator(anime, token).await? else {
-                return Ok(None);
-            };
+    let selected = if custom.is_none()
+        && let Some((locator, _)) = cache::get::<VerifiedLocator>(&key).await
+    {
+        locator
+    } else {
+        let Some(locator) = resolve_locator(base, custom, anime, token).await? else {
+            return Ok(None);
+        };
+        if custom.is_none() {
             cache::put(&key, locator.clone(), Duration::from_secs(30 * 24 * 3600)).await;
-            locator
         }
+        locator
     };
-    let (poster, stills) = match selected {
-        VerifiedLocator::Movie { poster, .. } => (poster, Vec::new()),
+    let (kind, media_id, poster, fallback_backdrop, stills) = match selected {
+        VerifiedLocator::Movie {
+            id,
+            poster,
+            backdrop,
+        } => ("movie", id, poster, backdrop, Vec::new()),
         VerifiedLocator::Season {
             id,
             number,
             premiere,
             episode_count,
             poster,
+            backdrop,
         } => {
             let stills = if full
                 && full_episode_map(
@@ -391,11 +478,18 @@ async fn find_artwork(
                         .as_ref()
                         .is_some_and(|date| date_string(&anime.start_date).as_ref() == Some(date)),
                 ) {
-                let season: TvSeason =
-                    tmdb(&format!("{API}/tv/{id}/season/{number}"), token, &[]).await?;
+                let season: TvSeason = tmdb_with(
+                    &format!("{base}/tv/{id}/season/{number}"),
+                    token,
+                    &[],
+                    custom,
+                )
+                .await?;
                 if season.season_number != number || season.air_date != premiere {
-                    cache::remove(&key).await;
-                    cache::remove(poster_key).await;
+                    if custom.is_none() {
+                        cache::remove(&key).await;
+                        cache::remove(poster_key).await;
+                    }
                     return Ok(None);
                 }
                 if Some(season.episodes.len() as u32) == anime.episodes
@@ -413,14 +507,42 @@ async fn find_artwork(
             } else {
                 Vec::new()
             };
-            (poster, stills)
+            ("tv", id, poster, backdrop, stills)
         }
     };
-    let config = configuration(token).await?;
+
+    let (backdrop_path, logo_path) = if full {
+        let images = tmdb_with::<ImagesResponse>(
+            &format!("{base}/{kind}/{media_id}/images"),
+            token,
+            &[("include_image_language", "null,en,ja")],
+            custom,
+        )
+        .await;
+        match images {
+            Ok(assets) => {
+                let backdrop = select_backdrop(&assets.backdrops).or(fallback_backdrop);
+                let logo = select_logo(&assets.logos);
+                (backdrop, logo)
+            }
+            Err(CatalogError::Unauthorized) => return Err(CatalogError::Unauthorized),
+            Err(_) => (fallback_backdrop, None),
+        }
+    } else {
+        (fallback_backdrop, None)
+    };
+
+    let config = configuration(base, custom, token).await?;
     Ok(Some(Artwork {
         poster: image(&config.poster_sizes, "w342", poster.as_deref()),
-        backdrop: None,
-        logo: None,
+        backdrop: image(&config.backdrop_sizes, "w780", backdrop_path.as_deref()),
+        logo: image(
+            &config.logo_sizes,
+            "w500",
+            logo_path
+                .as_deref()
+                .filter(|path| path.to_ascii_lowercase().ends_with(".png")),
+        ),
         episodes: stills
             .into_iter()
             .filter_map(|episode| {
@@ -435,13 +557,69 @@ async fn find_artwork(
     }))
 }
 
+fn select_backdrop(backdrops: &[ImageAsset]) -> Option<String> {
+    backdrops
+        .iter()
+        .filter(|asset| !asset.file_path.trim().is_empty())
+        .min_by(|a, b| {
+            let tier_a = match a.iso_639_1.as_deref().map(str::trim) {
+                None | Some("") => 0u8,
+                Some("en") => 1u8,
+                Some("ja") => 2u8,
+                _ => 3u8,
+            };
+            let tier_b = match b.iso_639_1.as_deref().map(str::trim) {
+                None | Some("") => 0u8,
+                Some("en") => 1u8,
+                Some("ja") => 2u8,
+                _ => 3u8,
+            };
+            tier_a
+                .cmp(&tier_b)
+                .then_with(|| b.vote_average.total_cmp(&a.vote_average))
+                .then_with(|| b.width.cmp(&a.width))
+        })
+        .map(|asset| asset.file_path.clone())
+}
+
+fn select_logo(logos: &[ImageAsset]) -> Option<String> {
+    logos
+        .iter()
+        .filter(|asset| {
+            asset
+                .file_path
+                .trim()
+                .to_ascii_lowercase()
+                .ends_with(".png")
+        })
+        .filter_map(|asset| {
+            let tier = match asset.iso_639_1.as_deref().map(str::trim) {
+                Some("en") => 0u8,
+                Some("ja") => 1u8,
+                _ => return None,
+            };
+            Some((tier, asset))
+        })
+        .min_by(|(tier_a, a), (tier_b, b)| {
+            tier_a
+                .cmp(tier_b)
+                .then_with(|| b.vote_average.total_cmp(&a.vote_average))
+                .then_with(|| b.width.cmp(&a.width))
+        })
+        .map(|(_, asset)| asset.file_path.clone())
+}
+
 async fn resolve_locator(
+    base: &str,
+    custom: Option<(&reqwest::Client, &network::Budget)>,
     anime: &Details,
     token: &str,
 ) -> Result<Option<VerifiedLocator>, CatalogError> {
-    let movie = match anime.format.as_deref() {
-        Some("MOVIE") => true,
-        Some("TV" | "TV_SHORT") => false,
+    let format_str = anime.format.as_deref();
+    let (try_tv, try_movie) = match format_str {
+        Some("MOVIE") => (false, true),
+        Some("TV" | "TV_SHORT") => (true, false),
+        Some("OVA" | "ONA" | "SPECIAL") => (true, anime.episodes == Some(1)),
         _ => return Ok(None),
     };
     let Some(year) = anime.start_date.year else {
@@ -460,37 +638,86 @@ async fn resolve_locator(
     .collect();
     let mut identities: HashSet<String> = names.iter().map(|name| normalize(name)).collect();
     let roots: Vec<&str> = names.iter().filter_map(|name| season_root(name)).collect();
-    if !movie {
+    if try_tv {
         identities.extend(roots.iter().map(|name| normalize(name)));
     }
-    let sequel = !movie && (anime.has_prequel || !roots.is_empty());
-    let kind = if movie { "movie" } else { "tv" };
+    let allow_special_season = matches!(format_str, Some("OVA" | "SPECIAL")) && date.is_some();
+
+    if try_tv
+        && let Some(locator) = resolve_tv_locator(
+            base,
+            custom,
+            anime,
+            token,
+            year,
+            date.as_deref(),
+            &names,
+            &identities,
+            &roots,
+            allow_special_season,
+        )
+        .await?
+    {
+        return Ok(Some(locator));
+    }
+
+    if try_movie {
+        return resolve_movie_locator(
+            base,
+            custom,
+            token,
+            year,
+            date.as_deref(),
+            &names,
+            &identities,
+        )
+        .await;
+    }
+
+    Ok(None)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_tv_locator(
+    base: &str,
+    custom: Option<(&reqwest::Client, &network::Budget)>,
+    anime: &Details,
+    token: &str,
+    year: u16,
+    date: Option<&str>,
+    names: &[&str],
+    identities: &HashSet<String>,
+    roots: &[&str],
+    allow_special_season: bool,
+) -> Result<Option<VerifiedLocator>, CatalogError> {
+    let sequel = anime.has_prequel || !roots.is_empty();
     let mut searched = HashSet::new();
     let mut matches = HashMap::new();
-    let queries = if sequel && !roots.is_empty() {
-        roots.into_iter().chain(names).collect::<Vec<_>>()
+    let queries: Vec<&str> = if sequel && !roots.is_empty() {
+        roots.iter().copied().chain(names.iter().copied()).collect()
     } else {
-        names
+        names.to_vec()
     };
     for name in queries
         .into_iter()
         .filter(|name| searched.insert(normalize(name)))
         .take(2)
     {
-        let response: SearchResponse = tmdb(
-            &format!("{API}/search/{kind}"),
+        let response: SearchResponse = tmdb_with(
+            &format!("{base}/search/tv"),
             token,
             &[("query", name), ("include_adult", "false")],
+            custom,
         )
         .await?;
         for candidate in response.results {
-            if !candidate.matches_identity(&identities, movie) {
+            if !candidate.matches_identity(identities, false) {
                 continue;
             }
-            let premiere = candidate.premiere(movie);
-            let matches_date = date.as_deref().map_or_else(
+            let premiere = candidate.premiere(false);
+            let matches_date = date.map_or_else(
                 || premiere.is_some_and(|value| value.get(..4) == Some(year.to_string().as_str())),
-                |date| premiere == Some(date),
+                |d| premiere == Some(d),
             );
             if matches_date || (sequel && date.is_some()) {
                 matches.insert(candidate.id, candidate);
@@ -504,19 +731,15 @@ async fn resolve_locator(
         return Ok(None);
     }
     let (id, candidate) = matches.into_iter().next().unwrap();
-    if movie {
-        return Ok(Some(VerifiedLocator::Movie {
-            id,
-            poster: candidate.poster_path,
-        }));
-    }
-    let show: TvShow = tmdb(&format!("{API}/tv/{id}"), token, &[]).await?;
+    let show: TvShow = tmdb_with(&format!("{base}/tv/{id}"), token, &[], custom).await?;
     let seasons: Vec<_> = show
         .seasons
         .into_iter()
         .filter(|season| {
-            season.season_number > 0
-                && date.as_deref().map_or_else(
+            let valid_season_num =
+                season.season_number > 0 || (allow_special_season && season.season_number == 0);
+            valid_season_num
+                && date.map_or_else(
                     || {
                         !sequel
                             && season.season_number == 1
@@ -524,7 +747,7 @@ async fn resolve_locator(
                                 value.get(..4) == Some(year.to_string().as_str())
                             })
                     },
-                    |date| season.air_date.as_deref() == Some(date),
+                    |d| season.air_date.as_deref() == Some(d),
                 )
                 && (season.episode_count == 0
                     || anime
@@ -541,12 +764,66 @@ async fn resolve_locator(
             .then_some(show.poster_path)
             .flatten()
     });
+    let backdrop = show.backdrop_path.or(candidate.backdrop_path);
     Ok(Some(VerifiedLocator::Season {
         id,
         number: season.season_number,
         premiere: season.air_date.clone(),
         episode_count: season.episode_count,
         poster,
+        backdrop,
+    }))
+}
+
+async fn resolve_movie_locator(
+    base: &str,
+    custom: Option<(&reqwest::Client, &network::Budget)>,
+    token: &str,
+    year: u16,
+    date: Option<&str>,
+    names: &[&str],
+    identities: &HashSet<String>,
+) -> Result<Option<VerifiedLocator>, CatalogError> {
+    let mut searched = HashSet::new();
+    let mut matches = HashMap::new();
+    for name in names
+        .iter()
+        .copied()
+        .filter(|name| searched.insert(normalize(name)))
+        .take(2)
+    {
+        let response: SearchResponse = tmdb_with(
+            &format!("{base}/search/movie"),
+            token,
+            &[("query", name), ("include_adult", "false")],
+            custom,
+        )
+        .await?;
+        for candidate in response.results {
+            if !candidate.matches_identity(identities, true) {
+                continue;
+            }
+            let premiere = candidate.premiere(true);
+            let matches_date = date.map_or_else(
+                || premiere.is_some_and(|value| value.get(..4) == Some(year.to_string().as_str())),
+                |d| premiere == Some(d),
+            );
+            if matches_date {
+                matches.insert(candidate.id, candidate);
+            }
+        }
+        if matches.len() == 1 {
+            break;
+        }
+    }
+    if matches.len() != 1 {
+        return Ok(None);
+    }
+    let (id, candidate) = matches.into_iter().next().unwrap();
+    Ok(Some(VerifiedLocator::Movie {
+        id,
+        poster: candidate.poster_path,
+        backdrop: candidate.backdrop_path,
     }))
 }
 
@@ -623,18 +900,29 @@ fn image(sizes: &[String], preferred: &str, path: Option<&str>) -> Option<String
     Some(format!("{CDN}{size}/{name}"))
 }
 
-async fn tmdb<T: serde::de::DeserializeOwned>(
+async fn tmdb_with<T: serde::de::DeserializeOwned>(
     url: &str,
     token: &str,
     params: &[(&str, &str)],
+    custom: Option<(&reqwest::Client, &network::Budget)>,
 ) -> Result<T, CatalogError> {
-    let request = network::client()?.get(url).bearer_auth(token).query(params);
-    network::json(Origin::Tmdb, request).await
+    match custom {
+        Some((client, budget)) => {
+            let request = client.get(url).bearer_auth(token).query(params);
+            network::json_with_budget(budget, request).await
+        }
+        None => {
+            let request = network::client()?.get(url).bearer_auth(token).query(params);
+            network::json(Origin::Tmdb, request).await
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
 
     #[test]
     fn details_without_poster_do_not_suppress_poster_recheck() {
@@ -692,6 +980,8 @@ mod tests {
             },
             season_year: Some(2026),
             format: Some("TV".into()),
+            status: None,
+            duration: None,
             genres: Vec::new(),
             start_date: None,
             average_score: None,
@@ -718,5 +1008,254 @@ mod tests {
         assert!(cached_artwork("art-0", false).is_none());
         assert!(cached_artwork("art-299", false).is_some());
         clear_memory_cache();
+    }
+
+    fn spawn_tmdb_mock(
+        routes: Vec<(&'static str, String)>,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..routes.len() {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let body = routes
+                    .iter()
+                    .find(|(prefix, _)| path.starts_with(prefix))
+                    .map(|(_, b)| b.as_str())
+                    .unwrap_or("{}");
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    fn sample_details(id: u32, title: &str, format: &str, episodes: Option<u32>) -> Details {
+        Details {
+            id,
+            title: crate::anilist::Titles {
+                english: Some(title.into()),
+                romaji: Some(title.into()),
+                native: None,
+            },
+            synonyms: Vec::new(),
+            description: None,
+            format: Some(format.into()),
+            status: Some("FINISHED".into()),
+            duration: Some(24),
+            season: None,
+            season_year: Some(2026),
+            genres: Vec::new(),
+            studios: Vec::new(),
+            episodes,
+            average_score: Some(85),
+            start_date: ReleaseDate {
+                year: Some(2026),
+                month: Some(4),
+                day: Some(1),
+            },
+            cover_image: None,
+            banner_image: None,
+            trailer: None,
+            next_airing_episode: None,
+            related: Vec::new(),
+            has_prequel: false,
+        }
+    }
+
+    fn mock_config_json() -> String {
+        serde_json::json!({
+            "images": {
+                "secure_base_url": CDN,
+                "poster_sizes": ["w185", "w342"],
+                "backdrop_sizes": ["w300", "w780"],
+                "logo_sizes": ["w300", "w500"],
+                "still_sizes": ["w185", "w300"]
+            }
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn find_artwork_populates_textless_backdrop_png_logo_and_aligned_stills() {
+        let routes = vec![
+            (
+                "/search/tv",
+                serde_json::json!({
+                    "results": [{
+                        "id": 500,
+                        "adult": false,
+                        "original_language": "ja",
+                        "name": "Still Test",
+                        "first_air_date": "2026-04-01",
+                        "genre_ids": [16],
+                        "poster_path": "/show_poster.jpg"
+                    }]
+                })
+                .to_string(),
+            ),
+            (
+                "/tv/500/season/1",
+                serde_json::json!({
+                    "season_number": 1,
+                    "air_date": "2026-04-01",
+                    "episodes": [
+                        { "episode_number": 1, "still_path": "/ep1.jpg" },
+                        { "episode_number": 2, "still_path": "/ep2.jpg" }
+                    ]
+                })
+                .to_string(),
+            ),
+            (
+                "/tv/500/images",
+                serde_json::json!({
+                    "backdrops": [
+                        { "file_path": "/en_backdrop.jpg", "iso_639_1": "en", "width": 1920, "vote_average": 9.0 },
+                        { "file_path": "/textless_backdrop.jpg", "iso_639_1": null, "width": 1920, "vote_average": 6.0 }
+                    ],
+                    "logos": [
+                        { "file_path": "/vector.svg", "iso_639_1": "en", "width": 1000, "vote_average": 10.0 },
+                        { "file_path": "/ja_logo.png", "iso_639_1": "ja", "width": 800, "vote_average": 8.0 },
+                        { "file_path": "/en_logo.png", "iso_639_1": "en", "width": 600, "vote_average": 5.0 }
+                    ]
+                })
+                .to_string(),
+            ),
+            (
+                "/tv/500",
+                serde_json::json!({
+                    "poster_path": "/tv_poster.jpg",
+                    "seasons": [{
+                        "season_number": 1,
+                        "air_date": "2026-04-01",
+                        "episode_count": 2,
+                        "poster_path": "/s1_poster.jpg"
+                    }]
+                })
+                .to_string(),
+            ),
+            ("/configuration", mock_config_json()),
+        ];
+
+        let (base_url, server) = spawn_tmdb_mock(routes);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = reqwest::Client::builder().build().unwrap();
+        let budget = network::Budget::new(30);
+
+        let artwork = rt
+            .block_on(lookup_artwork_at(
+                &base_url,
+                Some((&client, &budget)),
+                sample_details(101, "Still Test", "ONA", Some(2)),
+                "valid-token".into(),
+                true,
+            ))
+            .unwrap()
+            .expect("expected resolved ONA artwork");
+
+        assert_eq!(
+            artwork.poster.as_deref(),
+            Some("https://image.tmdb.org/t/p/w342/s1_poster.jpg")
+        );
+        assert_eq!(
+            artwork.backdrop.as_deref(),
+            Some("https://image.tmdb.org/t/p/w780/textless_backdrop.jpg")
+        );
+        assert_eq!(
+            artwork.logo.as_deref(),
+            Some("https://image.tmdb.org/t/p/w500/en_logo.png")
+        );
+        assert_eq!(artwork.episodes.len(), 2);
+        assert_eq!(
+            artwork.episodes[0].url,
+            "https://image.tmdb.org/t/p/w300/ep1.jpg"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn supports_movie_and_ova_special_with_ja_logo_fallback() {
+        let routes = vec![
+            (
+                "/search/tv",
+                serde_json::json!({ "results": [] }).to_string(),
+            ),
+            (
+                "/search/movie",
+                serde_json::json!({
+                    "results": [{
+                        "id": 900,
+                        "adult": false,
+                        "original_language": "ja",
+                        "title": "Still OVA",
+                        "release_date": "2026-04-01",
+                        "genre_ids": [16],
+                        "poster_path": "/ova_poster.jpg"
+                    }]
+                })
+                .to_string(),
+            ),
+            (
+                "/movie/900/images",
+                serde_json::json!({
+                    "backdrops": [
+                        { "file_path": "/ova_bg.jpg", "iso_639_1": "ja", "width": 1280, "vote_average": 5.0 }
+                    ],
+                    "logos": [
+                        { "file_path": "/ova_ja_logo.png", "iso_639_1": "ja", "width": 500, "vote_average": 5.0 }
+                    ]
+                })
+                .to_string(),
+            ),
+            ("/configuration", mock_config_json()),
+        ];
+
+        let (base_url, server) = spawn_tmdb_mock(routes);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = reqwest::Client::builder().build().unwrap();
+        let budget = network::Budget::new(30);
+
+        let artwork = rt
+            .block_on(lookup_artwork_at(
+                &base_url,
+                Some((&client, &budget)),
+                sample_details(202, "Still OVA", "OVA", Some(1)),
+                "valid-token".into(),
+                true,
+            ))
+            .unwrap()
+            .expect("expected single-episode OVA movie match");
+
+        assert_eq!(
+            artwork.poster.as_deref(),
+            Some("https://image.tmdb.org/t/p/w342/ova_poster.jpg")
+        );
+        assert_eq!(
+            artwork.backdrop.as_deref(),
+            Some("https://image.tmdb.org/t/p/w780/ova_bg.jpg")
+        );
+        assert_eq!(
+            artwork.logo.as_deref(),
+            Some("https://image.tmdb.org/t/p/w500/ova_ja_logo.png")
+        );
+        assert!(artwork.episodes.is_empty());
+        server.join().unwrap();
     }
 }
