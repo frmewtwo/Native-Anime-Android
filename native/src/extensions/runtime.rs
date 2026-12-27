@@ -1,0 +1,1114 @@
+use crate::extensions::network_bridge::{ExtensionNetworkBridge, HttpRequest, HttpResponse};
+use crate::extensions::security::{sanitize_log_message, sha256_hex};
+use crate::extensions::types::{ExtensionError, ExtensionManifest, STILL_SDK_VERSION};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use rquickjs::{Context, Function, Module, Object, Runtime};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
+use std::time::{Duration, Instant};
+
+pub const DEFAULT_MEMORY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
+pub const LOW_MEMORY_LIMIT_BYTES: usize = 8 * 1024 * 1024;
+pub const DEFAULT_STACK_LIMIT_BYTES: usize = 512 * 1024;
+pub const DEFAULT_EXEC_TIMEOUT: Duration = Duration::from_secs(15);
+pub const MAX_STORAGE_BYTES: usize = 256 * 1024;
+const IDLE_EVICT_DURATION: Duration = Duration::from_secs(120);
+
+/// Trusted internal JS bootstrap evaluated in-memory per runtime.
+/// Exposes a compact, sanitized SDK surface (`globalThis.__still`, `fetch`, `console`, `setTimeout`, `clearTimeout`, `URL`, `crypto`).
+/// Never exposes filesystem, OS, process, JNI, native modules, or arbitrary bytecode loading.
+const TRUSTED_BOOTSTRAP_JS: &str = r#"
+(function() {
+  "use strict";
+  const host = globalThis.__host;
+  delete globalThis.__host;
+
+  const pendingFetches = new Map();
+  let nextFetchId = 1;
+
+  globalThis.__resolveFetch = function(id, ok, payloadJson) {
+    const entry = pendingFetches.get(id);
+    if (!entry) return;
+    pendingFetches.delete(id);
+    let data;
+    try { data = JSON.parse(payloadJson); } catch (e) {
+      entry.reject(new Error("Invalid fetch payload"));
+      return;
+    }
+    if (!ok) {
+      const err = new Error(data && data.message ? data.message : "Network error");
+      err.code = data && data.code ? data.code : "NetworkError";
+      entry.reject(err);
+      return;
+    }
+    const headersMap = data.headers || {};
+    entry.resolve({
+      ok: data.status >= 200 && data.status < 300,
+      status: data.status,
+      url: data.url,
+      fromCache: Boolean(data.from_cache),
+      headers: {
+        get(name) {
+          const k = String(name || "").toLowerCase();
+          return Object.prototype.hasOwnProperty.call(headersMap, k) ? headersMap[k] : null;
+        },
+        raw() { return Object.assign({}, headersMap); }
+      },
+      text() { return Promise.resolve(data.body || ""); },
+      json() {
+        try { return Promise.resolve(JSON.parse(data.body || "")); }
+        catch (e) { return Promise.reject(new Error("Invalid JSON response")); }
+      }
+    });
+  };
+
+  globalThis.__activeFetchFn = host.startFetch;
+  globalThis.__activeTimerFn = host.scheduleTimer;
+
+  function safeFetch(url, options) {
+    const opts = options || {};
+    const headers = [];
+    if (opts.headers && typeof opts.headers === "object") {
+      for (const [name, value] of Object.entries(opts.headers)) {
+        headers.push({ name: String(name), value: String(value) });
+      }
+    }
+    const id = nextFetchId++;
+    const req = {
+      url: String(url || ""),
+      method: opts.method ? String(opts.method) : "GET",
+      headers,
+      body: opts.body != null ? String(opts.body) : null,
+      timeout_ms: opts.timeoutMs != null ? Number(opts.timeoutMs) : null
+    };
+    return new Promise((resolve, reject) => {
+      pendingFetches.set(id, { resolve, reject });
+      globalThis.__activeFetchFn(id, JSON.stringify(req));
+    });
+  }
+
+  const pendingTimers = new Map();
+  let nextTimerId = 1;
+  globalThis.__fireTimer = function(id) {
+    const fn = pendingTimers.get(id);
+    if (!fn) return;
+    pendingTimers.delete(id);
+    fn();
+  };
+  globalThis.setTimeout = function(fn, delayMs) {
+    if (typeof fn !== "function") return 0;
+    const id = nextTimerId++;
+    pendingTimers.set(id, fn);
+    const ms = Math.max(0, Math.min(Number(delayMs) || 0, 10000));
+    globalThis.__activeTimerFn(id, ms);
+    return id;
+  };
+  globalThis.clearTimeout = function(id) {
+    pendingTimers.delete(Number(id));
+  };
+
+  globalThis.fetch = safeFetch;
+  globalThis.console = {
+    log(...args) { host.log("info", args.map(a => typeof a === "string" ? a : JSON.stringify(a)).join(" ")); },
+    warn(...args) { host.log("warn", args.map(a => typeof a === "string" ? a : JSON.stringify(a)).join(" ")); },
+    error(...args) { host.log("error", args.map(a => typeof a === "string" ? a : JSON.stringify(a)).join(" ")); },
+  };
+  globalThis.__still = {
+    sdkVersion: host.sdkVersion(),
+    fetch: safeFetch,
+    crypto: {
+      sha256: (s) => host.sha256(String(s || "")),
+      base64Encode: (s) => host.b64Encode(String(s || "")),
+      base64Decode: (s) => host.b64Decode(String(s || "")),
+    },
+    storage: {
+      get: (k) => {
+        const v = host.storageGet(String(k || ""));
+        return v === "" ? null : v;
+      },
+      set: (k, v) => host.storageSet(String(k || ""), String(v || "")),
+      remove: (k) => host.storageRemove(String(k || "")),
+    },
+    settings: JSON.parse(host.settingsJson() || "{}"),
+    console: globalThis.console,
+  };
+  globalThis.__invoke = function(method, argJson, arg2Json) {
+    const ext = globalThis.__extension;
+    if (!ext || typeof ext[method] !== "function") {
+      throw new Error("Extension does not implement " + method);
+    }
+    const a1 = argJson === "" ? undefined : JSON.parse(argJson);
+    const a2 = arg2Json === "" ? undefined : JSON.parse(arg2Json);
+    return Promise.resolve(arg2Json === "" ? ext[method](a1) : ext[method](a1, a2))
+      .then(res => JSON.stringify(res === undefined ? null : res));
+  };
+})();
+"#;
+
+#[derive(Default)]
+pub struct ExtensionStorage {
+    data: Mutex<HashMap<String, HashMap<String, String>>>,
+}
+
+impl ExtensionStorage {
+    pub fn get(&self, ext_id: &str, key: &str) -> String {
+        self.data
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(ext_id)
+            .and_then(|m| m.get(key))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn set(&self, ext_id: &str, key: &str, value: &str) -> bool {
+        let mut guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        let map = guard.entry(ext_id.to_owned()).or_default();
+        let current_bytes: usize = map.iter().map(|(k, v)| k.len() + v.len()).sum();
+        let prev = map.get(key).map_or(0, |v| key.len() + v.len());
+        let next = key.len() + value.len();
+        if current_bytes.saturating_sub(prev).saturating_add(next) > MAX_STORAGE_BYTES {
+            return false;
+        }
+        map.insert(key.to_owned(), value.to_owned());
+        true
+    }
+
+    pub fn remove(&self, ext_id: &str, key: &str) {
+        if let Some(map) = self
+            .data
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(ext_id)
+        {
+            map.remove(key);
+        }
+    }
+
+    pub fn clear_extension(&self, ext_id: &str) {
+        self.data
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(ext_id);
+    }
+}
+
+struct WorkerCall {
+    manifest: ExtensionManifest,
+    script: String,
+    settings_json: String,
+    method: String,
+    arg1_json: String,
+    arg2_json: String,
+    deadline: Instant,
+    cancel: Arc<AtomicBool>,
+    reply: tokio::sync::oneshot::Sender<Result<(String, bool), ExtensionError>>,
+}
+
+struct RuntimeEvent {
+    kind: RuntimeEventKind,
+}
+
+enum RuntimeEventKind {
+    FetchDone {
+        id: u32,
+        result: Result<HttpResponse, ExtensionError>,
+    },
+    TimerFired {
+        id: u32,
+    },
+}
+
+struct LoadedSlot {
+    runtime: Runtime,
+    context: Context,
+    version: String,
+    settings_hash: String,
+    last_used: Instant,
+    interrupt_state: Arc<InterruptState>,
+}
+
+struct InterruptState {
+    deadline: Mutex<Instant>,
+    cancel: Mutex<Arc<AtomicBool>>,
+    out_of_time: AtomicBool,
+    cancelled: AtomicBool,
+}
+
+impl InterruptState {
+    fn new() -> Self {
+        Self {
+            deadline: Mutex::new(Instant::now() + DEFAULT_EXEC_TIMEOUT),
+            cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
+            out_of_time: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
+        }
+    }
+
+    fn arm(&self, deadline: Instant, cancel: Arc<AtomicBool>) {
+        *self.deadline.lock().unwrap_or_else(|e| e.into_inner()) = deadline;
+        *self.cancel.lock().unwrap_or_else(|e| e.into_inner()) = cancel;
+        self.out_of_time.store(false, Ordering::Release);
+        self.cancelled.store(false, Ordering::Release);
+    }
+
+    fn should_interrupt(&self) -> bool {
+        if self
+            .cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .load(Ordering::Acquire)
+        {
+            self.cancelled.store(true, Ordering::Release);
+            return true;
+        }
+        if Instant::now() >= *self.deadline.lock().unwrap_or_else(|e| e.into_inner()) {
+            self.out_of_time.store(true, Ordering::Release);
+            return true;
+        }
+        false
+    }
+}
+
+#[derive(Clone)]
+struct PendingHostEvents {
+    tx: mpsc::Sender<RuntimeEvent>,
+}
+
+/// Manages warm single-threaded QuickJS-NG worker runtimes isolated per extension.
+/// Every JS runtime stays strictly bound to its dedicated OS thread.
+pub struct ExtensionRuntimeHost {
+    tx: mpsc::Sender<WorkerCommand>,
+}
+
+enum WorkerCommand {
+    Call(Box<WorkerCall>),
+    EvictExtension(String),
+    TrimIdle { all: bool },
+    SetMemoryLimit(usize),
+}
+
+impl ExtensionRuntimeHost {
+    pub fn new(
+        network: Arc<ExtensionNetworkBridge>,
+        storage: Arc<ExtensionStorage>,
+        tokio_handle: tokio::runtime::Handle,
+    ) -> Self {
+        let (tx, rx) = mpsc::channel::<WorkerCommand>();
+        std::thread::Builder::new()
+            .name("still-qjs-host".to_owned())
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || {
+                run_worker_loop(rx, network, storage, tokio_handle);
+            })
+            .expect("failed to spawn QuickJS host thread");
+        Self { tx }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn call_json(
+        &self,
+        manifest: ExtensionManifest,
+        script: String,
+        settings_json: String,
+        method: &str,
+        arg1_json: String,
+        arg2_json: Option<String>,
+        timeout: Duration,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<(String, bool), ExtensionError> {
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        let call = WorkerCall {
+            manifest,
+            script,
+            settings_json,
+            method: method.to_owned(),
+            arg1_json,
+            arg2_json: arg2_json.unwrap_or_default(),
+            deadline: Instant::now() + timeout,
+            cancel,
+            reply: reply_tx,
+        };
+        self.tx
+            .send(WorkerCommand::Call(Box::new(call)))
+            .map_err(|_| ExtensionError::InitFailed {
+                message: "QuickJS worker thread is unavailable".to_owned(),
+            })?;
+        reply_rx.await.map_err(|_| ExtensionError::Internal {
+            message: "QuickJS worker dropped response channel".to_owned(),
+        })?
+    }
+
+    pub fn evict_extension(&self, ext_id: &str) {
+        let _ = self
+            .tx
+            .send(WorkerCommand::EvictExtension(ext_id.to_owned()));
+    }
+
+    pub fn trim_idle(&self, all: bool) {
+        let _ = self.tx.send(WorkerCommand::TrimIdle { all });
+    }
+
+    pub fn set_memory_limit(&self, bytes: usize) {
+        let _ = self.tx.send(WorkerCommand::SetMemoryLimit(bytes));
+    }
+}
+
+fn run_worker_loop(
+    rx: mpsc::Receiver<WorkerCommand>,
+    network: Arc<ExtensionNetworkBridge>,
+    storage: Arc<ExtensionStorage>,
+    tokio_handle: tokio::runtime::Handle,
+) {
+    let mut slots: HashMap<String, LoadedSlot> = HashMap::new();
+    let mut memory_limit = DEFAULT_MEMORY_LIMIT_BYTES;
+    const MAX_WARM_CONTEXTS: usize = 4;
+
+    loop {
+        match rx.recv_timeout(Duration::from_secs(30)) {
+            Ok(WorkerCommand::EvictExtension(id)) => {
+                slots.remove(&id);
+            }
+            Ok(WorkerCommand::TrimIdle { all }) => {
+                if all {
+                    slots.clear();
+                } else {
+                    slots.retain(|_, slot| slot.last_used.elapsed() < IDLE_EVICT_DURATION);
+                }
+            }
+            Ok(WorkerCommand::SetMemoryLimit(bytes)) => {
+                memory_limit = bytes.max(2 * 1024 * 1024);
+                for slot in slots.values() {
+                    slot.runtime.set_memory_limit(memory_limit);
+                }
+            }
+            Ok(WorkerCommand::Call(call)) => {
+                let settings_hash = sha256_hex(call.settings_json.as_bytes());
+                let ext_id = call.manifest.id.clone();
+                let needs_init = slots.get(&ext_id).is_none_or(|s| {
+                    s.version != call.manifest.version || s.settings_hash != settings_hash
+                });
+
+                if needs_init {
+                    slots.remove(&ext_id);
+                    if slots.len() >= MAX_WARM_CONTEXTS
+                        && let Some(oldest_key) = slots
+                            .iter()
+                            .min_by_key(|(_, s)| s.last_used)
+                            .map(|(k, _)| k.clone())
+                    {
+                        slots.remove(&oldest_key);
+                    }
+                    match create_and_init_slot(
+                        &call,
+                        &settings_hash,
+                        memory_limit,
+                        &network,
+                        &storage,
+                        &tokio_handle,
+                    ) {
+                        Ok(slot) => {
+                            slots.insert(ext_id.clone(), slot);
+                        }
+                        Err(err) => {
+                            let _ = call.reply.send(Err(err));
+                            continue;
+                        }
+                    }
+                }
+
+                let Some(slot) = slots.get_mut(&ext_id) else {
+                    let _ = call.reply.send(Err(ExtensionError::InitFailed {
+                        message: "Extension context failed to initialize".to_owned(),
+                    }));
+                    continue;
+                };
+                slot.last_used = Instant::now();
+                let result = execute_call_on_slot(
+                    slot,
+                    &call.manifest,
+                    &call.settings_json,
+                    &call.method,
+                    &call.arg1_json,
+                    &call.arg2_json,
+                    call.deadline,
+                    call.cancel,
+                    &network,
+                    &storage,
+                    &tokio_handle,
+                );
+                let remove_slot = matches!(
+                    result,
+                    Err(ExtensionError::MemoryLimit { .. })
+                        | Err(ExtensionError::Timeout { .. })
+                        | Err(ExtensionError::InitFailed { .. })
+                );
+                if remove_slot {
+                    slots.remove(&ext_id);
+                }
+                let _ = call.reply.send(result.map(|s| (s, !needs_init)));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                slots.retain(|_, slot| slot.last_used.elapsed() < IDLE_EVICT_DURATION);
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct FetchErrPayload {
+    code: String,
+    message: String,
+}
+
+fn create_and_init_slot(
+    call: &WorkerCall,
+    settings_hash: &str,
+    memory_limit: usize,
+    network: &Arc<ExtensionNetworkBridge>,
+    storage: &Arc<ExtensionStorage>,
+    tokio_handle: &tokio::runtime::Handle,
+) -> Result<LoadedSlot, ExtensionError> {
+    let runtime = Runtime::new().map_err(|e| ExtensionError::InitFailed {
+        message: format!("Failed creating QuickJS runtime: {e}"),
+    })?;
+    runtime.set_memory_limit(memory_limit);
+    runtime.set_max_stack_size(DEFAULT_STACK_LIMIT_BYTES);
+
+    let interrupt_state = Arc::new(InterruptState::new());
+    interrupt_state.arm(call.deadline, Arc::clone(&call.cancel));
+    let int_ref = Arc::clone(&interrupt_state);
+    runtime.set_interrupt_handler(Some(Box::new(move || int_ref.should_interrupt())));
+
+    let context = Context::full(&runtime).map_err(|e| ExtensionError::InitFailed {
+        message: format!("Failed creating QuickJS context: {e}"),
+    })?;
+
+    let slot = LoadedSlot {
+        runtime,
+        context,
+        version: call.manifest.version.clone(),
+        settings_hash: settings_hash.to_owned(),
+        last_used: Instant::now(),
+        interrupt_state,
+    };
+
+    let (ev_tx, ev_rx) = mpsc::channel::<RuntimeEvent>();
+    let pending_events = PendingHostEvents { tx: ev_tx };
+    let pending_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    let init_res = slot.context.with(|ctx| -> Result<(), ExtensionError> {
+        let globals = ctx.globals();
+        install_host_bridge(
+            &ctx,
+            &globals,
+            &call.manifest,
+            &call.settings_json,
+            network,
+            storage,
+            tokio_handle,
+            &pending_events,
+            &pending_count,
+            &call.cancel,
+        )?;
+        ctx.eval::<(), _>(TRUSTED_BOOTSTRAP_JS)
+            .map_err(|e| classify_qjs_error(&ctx, e, &slot.interrupt_state, true))?;
+
+        // Load extension as an ES module (preferred) and also support CJS/default exports cleanly.
+        let mod_name = format!("{}.mjs", call.manifest.id);
+        let module = Module::declare(ctx.clone(), mod_name, call.script.as_bytes())
+            .map_err(|e| classify_qjs_error(&ctx, e, &slot.interrupt_state, true))?;
+        let (module, eval_promise) = module
+            .eval()
+            .map_err(|e| classify_qjs_error(&ctx, e, &slot.interrupt_state, true))?;
+        let ns: Object = module
+            .namespace()
+            .map_err(|e| classify_qjs_error(&ctx, e, &slot.interrupt_state, true))?;
+        let ext_obj: rquickjs::Value = if let Ok(def) = ns.get::<_, rquickjs::Value>("default")
+            && !def.is_undefined()
+            && !def.is_null()
+        {
+            def
+        } else {
+            ns.into_value()
+        };
+        globals
+            .set("__extension", ext_obj)
+            .map_err(|e| classify_qjs_error(&ctx, e, &slot.interrupt_state, true))?;
+        let _ = eval_promise;
+        Ok(())
+    });
+    init_res?;
+
+    // Drain any module top-level promises & call initialize(context) if present.
+    drive_event_loop(
+        &slot,
+        &ev_rx,
+        &pending_count,
+        call.deadline,
+        &call.cancel,
+        None,
+    )?;
+
+    let has_init = slot.context.with(|ctx| {
+        let ext: Result<Object, _> = ctx.globals().get("__extension");
+        ext.ok()
+            .and_then(|o| o.get::<_, Function>("initialize").ok())
+            .is_some()
+    });
+    if has_init {
+        let init_ctx = serde_json::json!({
+            "sdkVersion": STILL_SDK_VERSION,
+            "extensionId": call.manifest.id,
+            "extensionVersion": call.manifest.version,
+            "settings": serde_json::from_str::<serde_json::Value>(&call.settings_json).unwrap_or(serde_json::json!({})),
+        });
+        let _ = execute_call_on_slot(
+            &slot,
+            &call.manifest,
+            &call.settings_json,
+            "initialize",
+            &init_ctx.to_string(),
+            "",
+            call.deadline,
+            Arc::clone(&call.cancel),
+            network,
+            storage,
+            tokio_handle,
+        )?;
+    }
+
+    Ok(slot)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_call_on_slot(
+    slot: &LoadedSlot,
+    manifest: &ExtensionManifest,
+    settings_json: &str,
+    method: &str,
+    arg1_json: &str,
+    arg2_json: &str,
+    deadline: Instant,
+    cancel: Arc<AtomicBool>,
+    network: &Arc<ExtensionNetworkBridge>,
+    storage: &Arc<ExtensionStorage>,
+    tokio_handle: &tokio::runtime::Handle,
+) -> Result<String, ExtensionError> {
+    slot.interrupt_state.arm(deadline, Arc::clone(&cancel));
+    let (ev_tx, ev_rx) = mpsc::channel::<RuntimeEvent>();
+    let pending_events = PendingHostEvents { tx: ev_tx };
+    let pending_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    let call_res = slot.context.with(|ctx| -> Result<String, ExtensionError> {
+        // Re-bind live host callbacks scoped to this invocation's event channel and cancel token.
+        let globals = ctx.globals();
+        install_fetch_and_timer_rebind(
+            &ctx,
+            &globals,
+            manifest,
+            settings_json,
+            network,
+            storage,
+            tokio_handle,
+            &pending_events,
+            &pending_count,
+            &cancel,
+        )?;
+        let invoke: Function = globals
+            .get("__invoke")
+            .map_err(|e| classify_qjs_error(&ctx, e, &slot.interrupt_state, false))?;
+        let promise: rquickjs::Promise = invoke
+            .call((method, arg1_json, arg2_json))
+            .map_err(|e| classify_qjs_error(&ctx, e, &slot.interrupt_state, false))?;
+        globals
+            .set("__active_promise", promise)
+            .map_err(|e| classify_qjs_error(&ctx, e, &slot.interrupt_state, false))?;
+        globals
+            .set("__active_done", false)
+            .map_err(|e| classify_qjs_error(&ctx, e, &slot.interrupt_state, false))?;
+        globals
+            .set("__active_ok", false)
+            .map_err(|e| classify_qjs_error(&ctx, e, &slot.interrupt_state, false))?;
+        globals
+            .set("__active_val", "")
+            .map_err(|e| classify_qjs_error(&ctx, e, &slot.interrupt_state, false))?;
+        ctx.eval::<(), _>(
+            "globalThis.__active_promise.then(\
+              v => { globalThis.__active_val = String(v); globalThis.__active_ok = true; globalThis.__active_done = true; },\
+              e => { globalThis.__active_val = (e && e.code ? e.code + '::' : '') + String(e && e.message ? e.message : e); globalThis.__active_ok = false; globalThis.__active_done = true; }\
+            );",
+        )
+        .map_err(|e| classify_qjs_error(&ctx, e, &slot.interrupt_state, false))?;
+        Ok(String::new())
+    });
+    call_res?;
+
+    drive_event_loop(
+        slot,
+        &ev_rx,
+        &pending_count,
+        deadline,
+        &cancel,
+        Some("__active_done"),
+    )?;
+
+    slot.context.with(|ctx| {
+        let globals = ctx.globals();
+        let done: bool = globals.get("__active_done").unwrap_or(false);
+        if !done {
+            return Err(ExtensionError::Timeout {
+                message: format!("Extension call '{method}' did not settle before deadline"),
+            });
+        }
+        let ok: bool = globals.get("__active_ok").unwrap_or(false);
+        let val: String = globals.get("__active_val").unwrap_or_default();
+        let _ = globals.remove("__active_promise");
+        if ok {
+            Ok(val)
+        } else if let Some((code, msg)) = val.split_once("::") {
+            Err(match code {
+                "PermissionViolation" => ExtensionError::PermissionViolation {
+                    message: msg.to_owned(),
+                },
+                "RateLimited" => ExtensionError::RateLimited {
+                    message: msg.to_owned(),
+                },
+                "NetworkTimeout" => ExtensionError::NetworkTimeout {
+                    message: msg.to_owned(),
+                },
+                "ProviderUnavailable" => ExtensionError::ProviderUnavailable {
+                    message: msg.to_owned(),
+                },
+                _ => ExtensionError::ProviderUnavailable { message: val },
+            })
+        } else {
+            Err(ExtensionError::ProviderUnavailable { message: val })
+        }
+    })
+}
+
+fn drive_event_loop(
+    slot: &LoadedSlot,
+    ev_rx: &mpsc::Receiver<RuntimeEvent>,
+    pending_count: &Arc<std::sync::atomic::AtomicUsize>,
+    deadline: Instant,
+    cancel: &Arc<AtomicBool>,
+    done_global: Option<&str>,
+) -> Result<(), ExtensionError> {
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return Err(ExtensionError::Cancelled {
+                message: "Extension execution cancelled".to_owned(),
+            });
+        }
+        if Instant::now() >= deadline {
+            return Err(ExtensionError::Timeout {
+                message: "Extension execution timed out".to_owned(),
+            });
+        }
+
+        while slot.runtime.is_job_pending() {
+            let drain_res = slot.context.with(|ctx| {
+                ctx.drain_jobs().map_err(|err| {
+                    if slot.interrupt_state.cancelled.load(Ordering::Acquire) {
+                        ExtensionError::Cancelled {
+                            message: "Extension execution cancelled".to_owned(),
+                        }
+                    } else if slot.interrupt_state.out_of_time.load(Ordering::Acquire) {
+                        ExtensionError::Timeout {
+                            message: "Extension exceeded execution deadline".to_owned(),
+                        }
+                    } else {
+                        let detail = format!("{err:?}");
+                        if detail.to_ascii_lowercase().contains("out of memory") {
+                            ExtensionError::MemoryLimit {
+                                message: "Extension exceeded runtime memory limit".to_owned(),
+                            }
+                        } else {
+                            ExtensionError::ProviderUnavailable { message: detail }
+                        }
+                    }
+                })
+            });
+            drain_res?;
+            if cancel.load(Ordering::Acquire) {
+                return Err(ExtensionError::Cancelled {
+                    message: "Extension execution cancelled".to_owned(),
+                });
+            }
+            if Instant::now() >= deadline {
+                return Err(ExtensionError::Timeout {
+                    message: "Extension execution timed out".to_owned(),
+                });
+            }
+        }
+
+        if let Some(name) = done_global
+            && slot
+                .context
+                .with(|ctx| ctx.globals().get::<_, bool>(name).unwrap_or(false))
+        {
+            return Ok(());
+        }
+
+        let in_flight = pending_count.load(Ordering::Acquire);
+        if in_flight == 0 && !slot.runtime.is_job_pending() {
+            return Ok(());
+        }
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let wait = remaining.min(Duration::from_millis(25));
+        match ev_rx.recv_timeout(wait) {
+            Ok(ev) => {
+                pending_count.fetch_sub(1, Ordering::AcqRel);
+                slot.context.with(|ctx| -> Result<(), ExtensionError> {
+                    match ev.kind {
+                        RuntimeEventKind::FetchDone { id, result } => {
+                            let resolve_fn: Function =
+                                ctx.globals().get("__resolveFetch").map_err(|e| {
+                                    classify_qjs_error(&ctx, e, &slot.interrupt_state, false)
+                                })?;
+                            match result {
+                                Ok(resp) => {
+                                    let json = serde_json::to_string(&resp).unwrap_or_default();
+                                    let _: () = resolve_fn.call((id, true, json)).map_err(|e| {
+                                        classify_qjs_error(&ctx, e, &slot.interrupt_state, false)
+                                    })?;
+                                }
+                                Err(err) => {
+                                    let code = match err {
+                                        ExtensionError::PermissionViolation { .. } => {
+                                            "PermissionViolation"
+                                        }
+                                        ExtensionError::RateLimited { .. } => "RateLimited",
+                                        ExtensionError::NetworkTimeout { .. } => "NetworkTimeout",
+                                        _ => "ProviderUnavailable",
+                                    };
+                                    let json = serde_json::to_string(&FetchErrPayload {
+                                        code: code.to_owned(),
+                                        message: err.to_string(),
+                                    })
+                                    .unwrap_or_default();
+                                    let _: () =
+                                        resolve_fn.call((id, false, json)).map_err(|e| {
+                                            classify_qjs_error(
+                                                &ctx,
+                                                e,
+                                                &slot.interrupt_state,
+                                                false,
+                                            )
+                                        })?;
+                                }
+                            }
+                        }
+                        RuntimeEventKind::TimerFired { id } => {
+                            let timer_fn: Function =
+                                ctx.globals().get("__fireTimer").map_err(|e| {
+                                    classify_qjs_error(&ctx, e, &slot.interrupt_state, false)
+                                })?;
+                            let _: () = timer_fn.call((id,)).map_err(|e| {
+                                classify_qjs_error(&ctx, e, &slot.interrupt_state, false)
+                            })?;
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn install_host_bridge<'js>(
+    ctx: &rquickjs::Ctx<'js>,
+    globals: &Object<'js>,
+    manifest: &ExtensionManifest,
+    settings_json: &str,
+    network: &Arc<ExtensionNetworkBridge>,
+    storage: &Arc<ExtensionStorage>,
+    tokio_handle: &tokio::runtime::Handle,
+    pending_events: &PendingHostEvents,
+    pending_count: &Arc<std::sync::atomic::AtomicUsize>,
+    cancel: &Arc<AtomicBool>,
+) -> Result<(), ExtensionError> {
+    let host = Object::new(ctx.clone()).map_err(|e| ExtensionError::InitFailed {
+        message: format!("Host object creation failed: {e}"),
+    })?;
+    let sdk = STILL_SDK_VERSION.to_owned();
+    host.set(
+        "sdkVersion",
+        Function::new(ctx.clone(), move || sdk.clone()),
+    )
+    .map_err(|e| ExtensionError::InitFailed {
+        message: e.to_string(),
+    })?;
+    let cfg = settings_json.to_owned();
+    host.set(
+        "settingsJson",
+        Function::new(ctx.clone(), move || cfg.clone()),
+    )
+    .map_err(|e| ExtensionError::InitFailed {
+        message: e.to_string(),
+    })?;
+    host.set(
+        "sha256",
+        Function::new(ctx.clone(), |s: String| sha256_hex(s.as_bytes())),
+    )
+    .map_err(|e| ExtensionError::InitFailed {
+        message: e.to_string(),
+    })?;
+    host.set(
+        "b64Encode",
+        Function::new(ctx.clone(), |s: String| BASE64.encode(s.as_bytes())),
+    )
+    .map_err(|e| ExtensionError::InitFailed {
+        message: e.to_string(),
+    })?;
+    host.set(
+        "b64Decode",
+        Function::new(ctx.clone(), |s: String| {
+            BASE64
+                .decode(s.trim())
+                .ok()
+                .and_then(|b| String::from_utf8(b).ok())
+                .unwrap_or_default()
+        }),
+    )
+    .map_err(|e| ExtensionError::InitFailed {
+        message: e.to_string(),
+    })?;
+    host.set(
+        "log",
+        Function::new(ctx.clone(), |_level: String, msg: String| {
+            let _clean = sanitize_log_message(&msg);
+            // Structured redacted logging sink; never logs raw playback tokens.
+        }),
+    )
+    .map_err(|e| ExtensionError::InitFailed {
+        message: e.to_string(),
+    })?;
+
+    let ext_id = manifest.id.clone();
+    let st_get = Arc::clone(storage);
+    host.set(
+        "storageGet",
+        Function::new(ctx.clone(), move |key: String| st_get.get(&ext_id, &key)),
+    )
+    .map_err(|e| ExtensionError::InitFailed {
+        message: e.to_string(),
+    })?;
+
+    let ext_id = manifest.id.clone();
+    let st_set = Arc::clone(storage);
+    host.set(
+        "storageSet",
+        Function::new(ctx.clone(), move |key: String, value: String| {
+            st_set.set(&ext_id, &key, &value)
+        }),
+    )
+    .map_err(|e| ExtensionError::InitFailed {
+        message: e.to_string(),
+    })?;
+
+    let ext_id = manifest.id.clone();
+    let st_rm = Arc::clone(storage);
+    host.set(
+        "storageRemove",
+        Function::new(ctx.clone(), move |key: String| st_rm.remove(&ext_id, &key)),
+    )
+    .map_err(|e| ExtensionError::InitFailed {
+        message: e.to_string(),
+    })?;
+
+    attach_fetch_and_timer_fns(
+        ctx,
+        &host,
+        manifest,
+        network,
+        tokio_handle,
+        pending_events,
+        pending_count,
+        cancel,
+    )?;
+
+    globals
+        .set("__host", host)
+        .map_err(|e| ExtensionError::InitFailed {
+            message: e.to_string(),
+        })?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn install_fetch_and_timer_rebind<'js>(
+    ctx: &rquickjs::Ctx<'js>,
+    globals: &Object<'js>,
+    manifest: &ExtensionManifest,
+    _settings_json: &str,
+    network: &Arc<ExtensionNetworkBridge>,
+    _storage: &Arc<ExtensionStorage>,
+    tokio_handle: &tokio::runtime::Handle,
+    pending_events: &PendingHostEvents,
+    pending_count: &Arc<std::sync::atomic::AtomicUsize>,
+    cancel: &Arc<AtomicBool>,
+) -> Result<(), ExtensionError> {
+    let rebind = Object::new(ctx.clone()).map_err(|e| ExtensionError::InitFailed {
+        message: e.to_string(),
+    })?;
+    attach_fetch_and_timer_fns(
+        ctx,
+        &rebind,
+        manifest,
+        network,
+        tokio_handle,
+        pending_events,
+        pending_count,
+        cancel,
+    )?;
+    // Rewire active fetch & timer dispatch closures cleanly onto this call's event channel.
+    globals
+        .set("__rebind", rebind)
+        .map_err(|e| ExtensionError::InitFailed {
+            message: e.to_string(),
+        })?;
+    ctx.eval::<(), _>(
+        "(function(){\
+          const r = globalThis.__rebind; delete globalThis.__rebind;\
+          globalThis.__activeFetchFn = r.startFetch;\
+          globalThis.__activeTimerFn = r.scheduleTimer;\
+        })();",
+    )
+    .map_err(|e| ExtensionError::InitFailed {
+        message: e.to_string(),
+    })?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attach_fetch_and_timer_fns<'js>(
+    ctx: &rquickjs::Ctx<'js>,
+    target: &Object<'js>,
+    manifest: &ExtensionManifest,
+    network: &Arc<ExtensionNetworkBridge>,
+    tokio_handle: &tokio::runtime::Handle,
+    pending_events: &PendingHostEvents,
+    pending_count: &Arc<std::sync::atomic::AtomicUsize>,
+    cancel: &Arc<AtomicBool>,
+) -> Result<(), ExtensionError> {
+    let net = Arc::clone(network);
+    let handle = tokio_handle.clone();
+    let tx = pending_events.tx.clone();
+    let pcount = Arc::clone(pending_count);
+    let provider_id = manifest.id.clone();
+    let perms = manifest.network_permissions.clone();
+    let cancel_f = Arc::clone(cancel);
+
+    target
+        .set(
+            "startFetch",
+            Function::new(ctx.clone(), move |id: u32, req_json: String| {
+                let net = Arc::clone(&net);
+                let tx = tx.clone();
+                let pcount = Arc::clone(&pcount);
+                let provider_id = provider_id.clone();
+                let perms = perms.clone();
+                let cancel_f = Arc::clone(&cancel_f);
+                pcount.fetch_add(1, Ordering::AcqRel);
+                handle.spawn(async move {
+                    let result = if cancel_f.load(Ordering::Acquire) {
+                        Err(ExtensionError::Cancelled {
+                            message: "Fetch cancelled".to_owned(),
+                        })
+                    } else {
+                        match serde_json::from_str::<HttpRequest>(&req_json) {
+                            Ok(req) => net.fetch(&provider_id, &perms, req).await,
+                            Err(_) => Err(ExtensionError::PermissionViolation {
+                                message: "Malformed fetch request object".to_owned(),
+                            }),
+                        }
+                    };
+                    let _ = tx.send(RuntimeEvent {
+                        kind: RuntimeEventKind::FetchDone { id, result },
+                    });
+                });
+            }),
+        )
+        .map_err(|e| ExtensionError::InitFailed {
+            message: e.to_string(),
+        })?;
+
+    let handle_t = tokio_handle.clone();
+    let tx_t = pending_events.tx.clone();
+    let pcount_t = Arc::clone(pending_count);
+    let cancel_t = Arc::clone(cancel);
+    target
+        .set(
+            "scheduleTimer",
+            Function::new(ctx.clone(), move |id: u32, ms: f64| {
+                let tx = tx_t.clone();
+                let pcount = Arc::clone(&pcount_t);
+                let cancel_t = Arc::clone(&cancel_t);
+                let delay = Duration::from_millis(ms.clamp(0.0, 10_000.0) as u64);
+                pcount.fetch_add(1, Ordering::AcqRel);
+                handle_t.spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    if !cancel_t.load(Ordering::Acquire) {
+                        let _ = tx.send(RuntimeEvent {
+                            kind: RuntimeEventKind::TimerFired { id },
+                        });
+                    }
+                });
+            }),
+        )
+        .map_err(|e| ExtensionError::InitFailed {
+            message: e.to_string(),
+        })?;
+    Ok(())
+}
+
+fn classify_qjs_error(
+    ctx: &rquickjs::Ctx<'_>,
+    err: rquickjs::Error,
+    interrupt: &InterruptState,
+    is_init: bool,
+) -> ExtensionError {
+    if interrupt.cancelled.load(Ordering::Acquire) {
+        return ExtensionError::Cancelled {
+            message: "Extension execution cancelled".to_owned(),
+        };
+    }
+    if interrupt.out_of_time.load(Ordering::Acquire) {
+        return ExtensionError::Timeout {
+            message: "Extension exceeded execution deadline".to_owned(),
+        };
+    }
+    let detail = if matches!(err, rquickjs::Error::Exception) {
+        let caught = ctx.catch();
+        caught
+            .as_exception()
+            .and_then(|e| e.message())
+            .unwrap_or_else(|| format!("{caught:?}"))
+    } else {
+        err.to_string()
+    };
+    if detail.to_ascii_lowercase().contains("out of memory") {
+        return ExtensionError::MemoryLimit {
+            message: "Extension exceeded runtime memory limit".to_owned(),
+        };
+    }
+    if is_init {
+        ExtensionError::InitFailed { message: detail }
+    } else {
+        ExtensionError::ProviderUnavailable { message: detail }
+    }
+}

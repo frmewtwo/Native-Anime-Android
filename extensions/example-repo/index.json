@@ -1,0 +1,53 @@
+{
+  "schema_version": 1,
+  "id": "still.example-repo",
+  "name": "STILL Reference Repository",
+  "description": "Authorized reference repository demonstrating the STILL Extension SDK v1.0.0 manifest and deterministic test provider.",
+  "author": "STILL",
+  "publisher_key_hex": null,
+  "extensions": [
+    {
+      "schema_version": 1,
+      "id": "still.demo",
+      "name": "STILL Reference Stream",
+      "description": "Deterministic test provider serving authorized public HLS and MP4 streams.",
+      "author": "STILL",
+      "version": "1.0.0",
+      "sdk_version": "1.0.0",
+      "entry_point": "providers/still-demo.js",
+      "icon": null,
+      "language": "en",
+      "capabilities": {
+        "search": true,
+        "resolve_anime": true,
+        "episodes": true,
+        "streams": true,
+        "servers": true,
+        "subtitles": true,
+        "refresh_stream": false,
+        "settings": true
+      },
+      "network_permissions": {
+        "domains": [
+          "test-streams.mux.dev",
+          "commondatastorage.googleapis.com"
+        ],
+        "allow_http_loopback_for_tests": false
+      },
+      "sha256": "e6af1e38411972774b023f965c326e7b7655b7f21be0fbd381d0755ec903f63d",
+      "signature": null,
+      "publisher_id": "still.official",
+      "settings": [
+        {
+          "key": "mediaBaseUrl",
+          "label": "Media base URL",
+          "description": "Authorized HTTPS HLS/MP4 base URL for demo playback.",
+          "type": "text",
+          "default_json": "\"https://test-streams.mux.dev\"",
+          "options": []
+        }
+      ],
+      "nsfw": false
+    }
+  ]
+}

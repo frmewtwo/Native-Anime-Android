@@ -1,0 +1,257 @@
+pub mod cache;
+pub mod discovery;
+pub mod manager;
+pub mod manifest;
+pub mod network_bridge;
+pub mod runtime;
+pub mod scheduler;
+pub mod security;
+pub mod types;
+
+pub use types::*;
+
+use manager::ExtensionManager;
+use std::path::PathBuf;
+use std::sync::OnceLock;
+
+static MANAGER: OnceLock<Result<ExtensionManager, ExtensionError>> = OnceLock::new();
+
+fn manager() -> Result<&'static ExtensionManager, ExtensionError> {
+    MANAGER
+        .get_or_init(|| ExtensionManager::new(false))
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+#[uniffi::export]
+pub fn extension_sdk_version() -> String {
+    STILL_SDK_VERSION.to_owned()
+}
+
+#[uniffi::export]
+pub fn configure_extensions(storage_dir: String, cache_dir: String) -> Result<(), ExtensionError> {
+    manager()?.configure_dirs(PathBuf::from(storage_dir), PathBuf::from(cache_dir))
+}
+
+#[uniffi::export]
+pub fn configure_extension_device(config: ExtensionDeviceConfig) {
+    if let Ok(m) = manager() {
+        m.configure_device(config);
+    }
+}
+
+#[uniffi::export]
+pub fn set_extension_active_playback(active: bool) {
+    if let Ok(m) = manager() {
+        m.set_active_playback(active);
+    }
+}
+
+#[uniffi::export]
+pub fn notify_extension_memory_pressure(level: u32) {
+    if let Ok(m) = manager() {
+        m.on_memory_pressure(level);
+    }
+}
+
+#[uniffi::export]
+pub fn get_extension_pool_stats() -> RuntimePoolStats {
+    manager()
+        .map(|m| m.pool_stats())
+        .unwrap_or(RuntimePoolStats {
+            max_workers: 1,
+            effective_workers: 1,
+            active_workers: 0,
+            warm_runtimes: 0,
+            queued_tasks: 0,
+            active_playback_throttled: false,
+            memory_pressure_level: 0,
+        })
+}
+
+#[uniffi::export]
+pub fn list_extension_repositories() -> Vec<RepositoryRecord> {
+    manager().map(|m| m.list_repositories()).unwrap_or_default()
+}
+
+#[uniffi::export]
+pub fn list_installed_extensions() -> Vec<InstalledExtensionRecord> {
+    manager().map(|m| m.list_installed()).unwrap_or_default()
+}
+
+#[uniffi::export]
+pub fn list_available_extensions() -> Vec<ExtensionManifest> {
+    manager().map(|m| m.list_available()).unwrap_or_default()
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn add_extension_repository(
+    repo_url: String,
+    trusted: bool,
+) -> Result<RepositoryRecord, ExtensionError> {
+    manager()?.add_repository(repo_url, trusted).await
+}
+
+#[uniffi::export]
+pub fn add_extension_repository_json(
+    repo_url: String,
+    manifest_json: String,
+    trusted: bool,
+) -> Result<RepositoryRecord, ExtensionError> {
+    manager()?.add_repository_from_json(repo_url, &manifest_json, trusted)
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn refresh_extension_repository(
+    repo_id: String,
+) -> Result<RepositoryRecord, ExtensionError> {
+    manager()?.refresh_repository(repo_id).await
+}
+
+#[uniffi::export]
+pub fn set_extension_repository_trust(
+    repo_id: String,
+    trust_state: ExtensionTrustState,
+) -> Result<(), ExtensionError> {
+    manager()?.set_repository_trust(&repo_id, trust_state)
+}
+
+#[uniffi::export]
+pub fn remove_extension_repository(repo_id: String) -> Result<(), ExtensionError> {
+    manager()?.remove_repository(&repo_id)
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn install_extension_from_repository(
+    repo_id: String,
+    extension_id: String,
+) -> Result<InstalledExtensionRecord, ExtensionError> {
+    manager()?
+        .install_from_repository(&repo_id, &extension_id)
+        .await
+}
+
+#[uniffi::export]
+pub fn install_extension_local(
+    manifest_json: String,
+    script_source: String,
+    trusted: bool,
+) -> Result<InstalledExtensionRecord, ExtensionError> {
+    let manifest = manifest::parse_and_validate_extension_manifest(&manifest_json)?;
+    let trust = if trusted {
+        ExtensionTrustState::Trusted
+    } else {
+        ExtensionTrustState::Unverified
+    };
+    manager()?.install_extension_bytes(manifest, script_source.as_bytes(), None, trust, None, false)
+}
+
+#[uniffi::export]
+pub fn rollback_installed_extension(
+    extension_id: String,
+) -> Result<InstalledExtensionRecord, ExtensionError> {
+    manager()?.rollback_extension(&extension_id)
+}
+
+#[uniffi::export]
+pub fn remove_installed_extension(extension_id: String) -> Result<(), ExtensionError> {
+    manager()?.remove_extension(&extension_id)
+}
+
+#[uniffi::export]
+pub fn set_installed_extension_enabled(
+    extension_id: String,
+    enabled: bool,
+) -> Result<(), ExtensionError> {
+    manager()?.set_extension_enabled(&extension_id, enabled)
+}
+
+#[uniffi::export]
+pub fn set_installed_extension_priority(
+    extension_id: String,
+    priority: i32,
+) -> Result<(), ExtensionError> {
+    manager()?.set_extension_priority(&extension_id, priority)
+}
+
+#[uniffi::export]
+pub fn set_installed_extension_settings(
+    extension_id: String,
+    settings_json: String,
+) -> Result<(), ExtensionError> {
+    manager()?.set_extension_settings(&extension_id, &settings_json)
+}
+
+#[uniffi::export]
+pub fn get_extension_health(provider_id: String) -> ExtensionHealthSnapshot {
+    manager()
+        .map(|m| m.health_snapshot(&provider_id))
+        .unwrap_or(ExtensionHealthSnapshot {
+            provider_id,
+            status: ProviderHealthStatus::Healthy,
+            consecutive_failures: 0,
+            cooldown_remaining_secs: 0,
+            last_error: None,
+            last_latency_ms: None,
+        })
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn get_extension_episodes(
+    provider_id: String,
+    query: AnimeQuery,
+    priority: TaskPriority,
+) -> Result<Vec<ExtensionEpisode>, ExtensionError> {
+    manager()?
+        .get_episodes_for_provider(&provider_id, query, priority)
+        .await
+        .map(|(_, eps)| eps)
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn discover_extension_sources(
+    request_key: String,
+    preferred_provider_id: Option<String>,
+    query: AnimeQuery,
+    episode_number: u32,
+    preferences: StreamPreferences,
+    priority: TaskPriority,
+) -> Result<DiscoveryResult, ExtensionError> {
+    manager()?
+        .discover_sources(
+            &request_key,
+            preferred_provider_id,
+            query,
+            episode_number,
+            preferences,
+            priority,
+        )
+        .await
+}
+
+#[uniffi::export]
+pub fn cancel_extension_request(request_key: String) {
+    if let Ok(m) = manager() {
+        m.cancel_request(&request_key);
+    }
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn refresh_extension_stream(
+    provider_id: String,
+    source: PlaybackSource,
+) -> Result<PlaybackSource, ExtensionError> {
+    manager()?.refresh_stream(&provider_id, source).await
+}
+
+#[uniffi::export]
+pub fn clear_extension_cache() {
+    if let Ok(m) = manager() {
+        m.clear_cache();
+    }
+}
+
+#[uniffi::export]
+pub fn compute_extension_sha256(script_source: String) -> String {
+    security::sha256_hex(script_source.as_bytes())
+}

@@ -2,6 +2,7 @@ pub mod anikoto;
 pub mod anilist;
 mod artwork;
 mod cache;
+pub mod extensions;
 mod network;
 
 use std::sync::atomic::{AtomicU32, Ordering};
