@@ -190,41 +190,51 @@ internal fun AlphaSheet(
         val screenWidthPx = with(density) { configuration.screenWidthDp.dp.roundToPx() }
         val dialogWidthPx = minOf(screenWidthPx, maxSheetWidthPx)
 
-        @Suppress("DEPRECATION")
-        DisposableEffect(view, effectiveBlur, corner, blurRadiusPx, palette, dialogWidthPx) {
+        var blurAvailable by remember(view) {
+            mutableStateOf(
+                if (Build.VERSION.SDK_INT >= 31) {
+                    view.context.getSystemService(WindowManager::class.java)?.isCrossWindowBlurEnabled == true
+                } else {
+                    false
+                },
+            )
+        }
+
+        DisposableEffect(view) {
             val window = (view.parent as? DialogWindowProvider)?.window
             val manager = view.context.getSystemService(WindowManager::class.java)
             window?.setGravity(Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
-            window?.setLayout(dialogWidthPx, WindowManager.LayoutParams.WRAP_CONTENT)
             window?.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
-            window?.setDimAmount(if (palette.isDark) 0.50f else 0.34f)
+            @Suppress("DEPRECATION")
             window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
 
-            fun applyBackground(available: Boolean) {
-                val useBlur = effectiveBlur && available && Build.VERSION.SDK_INT >= 31
-                val surface = GradientDrawable().apply {
-                    cornerRadii = floatArrayOf(corner, corner, corner, corner, 0f, 0f, 0f, 0f)
-                    setColor(
-                        if (useBlur) palette.sheetBg.toArgb() else palette.sheetFallbackBg.toArgb(),
-                    )
-                }
-                window?.setBackgroundDrawable(surface)
-                if (Build.VERSION.SDK_INT >= 31) {
-                    window?.setBackgroundBlurRadius(if (useBlur) blurRadiusPx else 0)
-                }
-            }
-            val listener = Consumer<Boolean>(::applyBackground)
-            if (Build.VERSION.SDK_INT >= 31 && effectiveBlur && window != null && manager != null) {
-                applyBackground(manager.isCrossWindowBlurEnabled)
+            val listener = Consumer<Boolean> { enabled -> blurAvailable = enabled }
+            if (Build.VERSION.SDK_INT >= 31 && manager != null) {
+                blurAvailable = manager.isCrossWindowBlurEnabled
                 manager.addCrossWindowBlurEnabledListener(listener)
-            } else {
-                applyBackground(false)
             }
             onDispose {
-                if (Build.VERSION.SDK_INT >= 31 && effectiveBlur && window != null) {
+                if (Build.VERSION.SDK_INT >= 31) {
                     manager?.removeCrossWindowBlurEnabledListener(listener)
-                    window.setBackgroundBlurRadius(0)
+                    window?.setBackgroundBlurRadius(0)
                 }
+            }
+        }
+
+        androidx.compose.runtime.SideEffect {
+            val window = (view.parent as? DialogWindowProvider)?.window ?: return@SideEffect
+            window.setLayout(dialogWidthPx, WindowManager.LayoutParams.WRAP_CONTENT)
+            window.setDimAmount(if (palette.isDark) 0.50f else 0.34f)
+            val useBlur = effectiveBlur && blurAvailable && Build.VERSION.SDK_INT >= 31
+            val surface = GradientDrawable().apply {
+                cornerRadii = floatArrayOf(corner, corner, corner, corner, 0f, 0f, 0f, 0f)
+                setColor(
+                    if (useBlur) palette.sheetBg.toArgb() else palette.sheetFallbackBg.toArgb(),
+                )
+            }
+            window.setBackgroundDrawable(surface)
+            if (Build.VERSION.SDK_INT >= 31) {
+                window.setBackgroundBlurRadius(if (useBlur) blurRadiusPx else 0)
             }
         }
 

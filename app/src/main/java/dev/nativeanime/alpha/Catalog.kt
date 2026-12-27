@@ -2407,7 +2407,7 @@ private fun DetailsHeroHeader(
     val heroHeight = if (isLandscape) {
         260.dp
     } else {
-        (screen.screenHeightDp * 0.56f).dp.coerceIn(340.dp, 500.dp)
+        (screen.screenHeightDp * 0.48f).dp.coerceIn(320.dp, 440.dp)
     }
 
     var bannerFailed by remember(anime.bannerImage) { mutableStateOf(false) }
@@ -2426,7 +2426,7 @@ private fun DetailsHeroHeader(
                 enhancement = artwork?.backdrop,
                 modifier = Modifier.fillMaxSize(),
                 baseScale = ContentScale.Crop,
-                baseAlignment = Alignment.TopCenter,
+                baseAlignment = Alignment.Center,
                 onBaseError = { if (safeBanner != null) bannerFailed = true },
             )
         } else {
@@ -2495,6 +2495,7 @@ private fun DetailsHeroHeader(
                 title = anime.title.display(),
                 logo = artwork?.logo,
                 logoModifier = Modifier.fillMaxWidth(0.78f).height(64.dp),
+                contentAlignment = Alignment.BottomCenter,
             ) { title ->
                 BasicText(
                     text = title,
@@ -2933,13 +2934,14 @@ internal fun HeroTitle(
     logo: String?,
     logoModifier: Modifier,
     surface: TitleArtworkSurface = TitleArtworkSurface.Hero,
+    contentAlignment: Alignment = Alignment.BottomStart,
     textTitle: @Composable (String) -> Unit,
 ) {
     val config = LocalStillThemeConfig.current
     val logoUrl = config.titleArtworkMode.logoFor(surface, logo)
     var logoLoaded by remember(title, logoUrl) { mutableStateOf(false) }
     var logoFailed by remember(title, logoUrl) { mutableStateOf(false) }
-    Box(Modifier.fillMaxWidth()) {
+    Box(Modifier.fillMaxWidth(), contentAlignment = contentAlignment) {
         if (!logoLoaded) textTitle(title)
         if (logoUrl != null && !logoFailed) {
             val context = LocalContext.current
@@ -2954,7 +2956,7 @@ internal fun HeroTitle(
                 contentDescription = title.takeIf { logoLoaded },
                 modifier = logoModifier.graphicsLayer { alpha = if (logoLoaded) 1f else 0f },
                 contentScale = ContentScale.Fit,
-                alignment = Alignment.BottomStart,
+                alignment = contentAlignment,
                 onLoading = { logoLoaded = false },
                 onSuccess = { logoLoaded = true },
                 onError = {

@@ -1720,7 +1720,7 @@ private fun PlayerSubtitleStyleSheet(
     onDismiss: () -> Unit,
 ) {
     val palette = LocalStillPalette.current
-    AlphaSheet(onDismiss = onDismiss, blur = false) {
+    PlayerSheet(onDismiss = onDismiss) {
         SheetHeader("Subtitle appearance", onDismiss)
         Column(
             Modifier.fillMaxWidth().heightIn(max = 360.dp).verticalScroll(rememberScrollState()),

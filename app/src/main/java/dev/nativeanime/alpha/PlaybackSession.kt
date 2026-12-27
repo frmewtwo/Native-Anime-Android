@@ -908,10 +908,15 @@ internal class PlaybackSession(
                 val subtitleConfigs = ArrayList<MediaItem.SubtitleConfiguration>(subtitles.size)
                 val recognizedFormats = LinkedHashSet<String>()
                 subtitles.forEachIndexed { idx, track ->
-                    val resolution = SubtitlePolicy.resolveMimeType(
+                    var resolution = SubtitlePolicy.resolveMimeType(
                         declaredFormat = track.format,
                         uriPath = track.uri.lastPathSegment ?: track.uri.path,
                     )
+                    if (resolution.mimeType == null && track.uri.scheme.equals("https", ignoreCase = true)) {
+                        resolution = withContext(Dispatchers.IO) {
+                            probeSubtitleFormat(track.uri.toString(), resolvedEpisode)
+                        }
+                    }
                     val mime = resolution.mimeType
                     if (mime == null) {
                         diagnosticBuffer.record(
@@ -920,7 +925,7 @@ internal class PlaybackSession(
                                 stage = "subtitle-format-unknown",
                                 resourceType = "subtitle",
                                 redactedUrl = PlaybackDiagnosticBuffer.redactUrl(track.uri.toString()),
-                                detail = "lang=${track.language} declared=${track.format ?: "none"}",
+                                detail = "lang=${track.language} declared=${track.format ?: "none"} source=${resolution.source}",
                             ),
                         )
                         Log.w("StillPlayback", "Unknown subtitle format for lang=${track.language} declared=${track.format ?: "none"}")
@@ -968,5 +973,59 @@ internal class PlaybackSession(
                 else media3Transport.updateError(message, PlayerErrorKind.Unknown)
             }
         }
+    }
+
+    private fun probeSubtitleFormat(urlString: String, episode: PlayableEpisode): SubtitleResolution {
+        val targetUrl = urlString.toHttpUrlOrNull() ?: return SubtitleResolution(null, "invalid-url")
+        if (!targetUrl.isHttps) return SubtitleResolution(null, "non-https")
+        val mediaUrl = episode.uri.toString().toHttpUrlOrNull()
+        val requestBuilder = okhttp3.Request.Builder()
+            .url(targetUrl)
+            .header("Range", "bytes=0-511")
+        if (mediaUrl != null) {
+            PlaybackHeaderPolicy.sanitizeHeaders(episode.headers).forEach { (name, value) ->
+                if (PlaybackHeaderPolicy.shouldAttachHeader(
+                        headerName = name,
+                        headerValue = value,
+                        requestScheme = targetUrl.scheme,
+                        requestHost = targetUrl.host,
+                        requestPort = targetUrl.port,
+                        mediaScheme = mediaUrl.scheme,
+                        mediaHost = mediaUrl.host,
+                        mediaPort = mediaUrl.port,
+                        isExternalSubtitle = true,
+                    )
+                ) {
+                    requestBuilder.header(name, value)
+                }
+            }
+        }
+        return runCatching {
+            okhttp3.OkHttpClient.Builder()
+                .connectTimeout(4, java.util.concurrent.TimeUnit.SECONDS)
+                .readTimeout(4, java.util.concurrent.TimeUnit.SECONDS)
+                .followSslRedirects(false)
+                .build()
+                .newCall(requestBuilder.build())
+                .execute()
+                .use { response ->
+                    if (!response.isSuccessful) {
+                        return@use SubtitleResolution(null, "http-${response.code}")
+                    }
+                    val contentType = response.header("Content-Type")
+                    val bytes = response.body?.byteStream()?.let { stream ->
+                        val buf = ByteArray(512)
+                        val read = stream.read(buf)
+                        if (read > 0) buf.copyOf(read) else ByteArray(0)
+                    } ?: ByteArray(0)
+                    val prefix = bytes.toString(Charsets.UTF_8)
+                    SubtitlePolicy.resolveMimeType(
+                        declaredFormat = null,
+                        uriPath = targetUrl.encodedPath,
+                        contentType = contentType,
+                        contentPrefix = prefix,
+                    )
+                }
+        }.getOrElse { SubtitleResolution(null, "probe-error") }
     }
 }

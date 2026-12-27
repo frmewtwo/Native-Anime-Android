@@ -41,7 +41,7 @@ internal fun SourceSelectorSheet(
     val availableProviders = sources.mapTo(HashSet()) { it.providerId }
     val unresolved = providers.filter { it.first !in availableProviders }
 
-    AlphaSheet(onDismiss = onDismiss, blur = false) {
+    PlayerSheet(onDismiss = onDismiss) {
         Row(
             Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
