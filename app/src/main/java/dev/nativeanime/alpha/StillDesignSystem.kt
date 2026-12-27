@@ -242,6 +242,36 @@ internal fun generateStillPalette(
 
     val (background, surface, surfaceHigh, surfaceHighest, ink, muted, subtle, secondaryButton, error, errorContainer, scrim, navCapsuleBg, navCapsuleFallbackBg, navInactiveInk, sheetBg, sheetFallbackBg, sheetHandle) =
         when {
+            config.surfaceSource == StillSurfaceSource.MaterialYou && dynamicScheme != null -> {
+                val bg = if (config.mode == StillThemeMode.Amoled) Color(0xFF000000) else dynamicScheme.background
+                val surf = if (config.mode == StillThemeMode.Amoled) {
+                    dynamicScheme.surfaceContainerLowest
+                } else {
+                    dynamicScheme.surfaceContainerLow
+                }
+                val surfHigh = dynamicScheme.surfaceContainer
+                val surfHighest = dynamicScheme.surfaceContainerHigh
+                val sheetSolid = dynamicScheme.surfaceContainerHigh.copy(alpha = 1f)
+                StillSurfaceSet(
+                    background = bg,
+                    surface = surf,
+                    surfaceHigh = surfHigh,
+                    surfaceHighest = surfHighest,
+                    ink = dynamicScheme.onSurface,
+                    muted = dynamicScheme.onSurfaceVariant,
+                    subtle = dynamicScheme.outline,
+                    secondaryButton = dynamicScheme.secondaryContainer,
+                    error = dynamicScheme.error,
+                    errorContainer = dynamicScheme.errorContainer,
+                    scrim = Color(if (isDark) 0xA6000000.toInt() else 0x66000000),
+                    navCapsuleBg = surfHigh.copy(alpha = if (isDark) 0.78f else 0.84f),
+                    navCapsuleFallbackBg = surfHigh.copy(alpha = 0.96f),
+                    navInactiveInk = dynamicScheme.onSurfaceVariant,
+                    sheetBg = sheetSolid.copy(alpha = if (isDark) 0.86f else 0.92f),
+                    sheetFallbackBg = sheetSolid,
+                    sheetHandle = dynamicScheme.outline,
+                )
+            }
             config.mode == StillThemeMode.Amoled -> {
                 StillSurfaceSet(
                     background = Color(0xFF000000),
@@ -476,7 +506,8 @@ internal fun StillTheme(
         StillThemeMode.System -> systemDark
     }
     val dynamicScheme = if (
-        themeConfig.accentSource == StillAccentSource.MaterialYou &&
+        (themeConfig.surfaceSource == StillSurfaceSource.MaterialYou ||
+            themeConfig.accentSource == StillAccentSource.MaterialYou) &&
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
     ) {
         remember(context, effectiveDark) {

@@ -16,6 +16,11 @@ internal enum class StillThemeMode(val key: String, val label: String) {
     System("system", "Follow System"),
 }
 
+internal enum class StillSurfaceSource(val key: String, val label: String) {
+    StillOriginal("still_original", "STILL Original"),
+    MaterialYou("material_you", "Material You"),
+}
+
 internal enum class StillAccentSource(val key: String, val label: String) {
     StillMint("mint", "Still Mint"),
     MaterialYou("material_you", "Material You"),
@@ -39,6 +44,7 @@ internal enum class StillAccentPreset(
 @Immutable
 internal data class StillThemeConfig(
     val mode: StillThemeMode = StillThemeMode.StillDark,
+    val surfaceSource: StillSurfaceSource = StillSurfaceSource.StillOriginal,
     val accentSource: StillAccentSource = StillAccentSource.StillMint,
     val accentPreset: StillAccentPreset = StillAccentPreset.Mint,
     val customAccentArgb: Long = 0xFFC4E7DEL,

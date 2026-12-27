@@ -58,6 +58,8 @@ internal class StillPreferencesStore internal constructor(
 
     fun setThemeMode(mode: StillThemeMode) = updateThemeConfig { it.copy(mode = mode) }
 
+    fun setSurfaceSource(source: StillSurfaceSource) = updateThemeConfig { it.copy(surfaceSource = source) }
+
     fun setAccentSource(source: StillAccentSource) = updateThemeConfig { it.copy(accentSource = source) }
 
     fun setAccentPreset(preset: StillAccentPreset) = updateThemeConfig {
@@ -208,6 +210,7 @@ internal class StillPreferencesStore internal constructor(
     private fun readThemeConfig(): StillThemeConfig {
         val defaults = StillThemeConfig()
         val modeKey = appearancePrefs.getString(KEY_THEME_MODE, defaults.mode.key)
+        val surfaceSourceKey = appearancePrefs.getString(KEY_SURFACE_SOURCE, defaults.surfaceSource.key)
         val sourceKey = appearancePrefs.getString(KEY_ACCENT_SOURCE, defaults.accentSource.key)
         val presetKey = appearancePrefs.getString(KEY_ACCENT_PRESET, defaults.accentPreset.key)
         val customArgb = appearancePrefs.getLong(KEY_CUSTOM_ACCENT_ARGB, defaults.customAccentArgb)
@@ -226,6 +229,7 @@ internal class StillPreferencesStore internal constructor(
         return normalizeThemeConfig(
             StillThemeConfig(
                 mode = StillThemeMode.entries.firstOrNull { it.key == modeKey } ?: defaults.mode,
+                surfaceSource = StillSurfaceSource.entries.firstOrNull { it.key == surfaceSourceKey } ?: defaults.surfaceSource,
                 accentSource = StillAccentSource.entries.firstOrNull { it.key == sourceKey } ?: defaults.accentSource,
                 accentPreset = StillAccentPreset.entries.firstOrNull { it.key == presetKey } ?: defaults.accentPreset,
                 customAccentArgb = customArgb,
@@ -251,6 +255,7 @@ internal class StillPreferencesStore internal constructor(
         appearancePrefs.edit()
             .putBoolean(KEY_LEGACY_APPEARANCE_MIGRATED, true)
             .putString(KEY_THEME_MODE, config.mode.key)
+            .putString(KEY_SURFACE_SOURCE, config.surfaceSource.key)
             .putString(KEY_ACCENT_SOURCE, config.accentSource.key)
             .putString(KEY_ACCENT_PRESET, config.accentPreset.key)
             .putLong(KEY_CUSTOM_ACCENT_ARGB, config.customAccentArgb)
@@ -357,6 +362,7 @@ internal class StillPreferencesStore internal constructor(
         private const val KEY_LEGACY_MOTION = "motion"
 
         private const val KEY_THEME_MODE = "theme_mode"
+        private const val KEY_SURFACE_SOURCE = "surface_source"
         private const val KEY_ACCENT_SOURCE = "accent_source"
         private const val KEY_ACCENT_PRESET = "accent_preset"
         private const val KEY_CUSTOM_ACCENT_ARGB = "custom_accent_argb"

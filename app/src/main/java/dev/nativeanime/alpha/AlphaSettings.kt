@@ -1350,6 +1350,25 @@ private fun AppearanceSheetContent(
         }
     }
 
+    SettingRowBlock("appearance.surface_source", highlightedKey) {
+        SettingsText("Surface color source", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
+        val dynamicSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            StillSurfaceSource.entries.forEach { source ->
+                val enabled = source != StillSurfaceSource.MaterialYou || dynamicSupported
+                StillChip(
+                    label = if (source == StillSurfaceSource.MaterialYou && !dynamicSupported) "Material You (12+)" else source.label,
+                    selected = config.surfaceSource == source,
+                    enabled = enabled,
+                    onClick = { store.setSurfaceSource(source) },
+                )
+            }
+        }
+    }
+
     SettingRowBlock("appearance.color_source", highlightedKey) {
         SettingsText("Accent color source", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
         val dynamicSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
