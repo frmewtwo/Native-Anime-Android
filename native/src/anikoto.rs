@@ -496,8 +496,7 @@ async fn fetch_series_payload(
         let has_sub = embed_sub.is_some()
             || candidates
                 .iter()
-                .any(|c| c.audio.eq_ignore_ascii_case("sub"))
-            || (!candidates.is_empty() && candidates.iter().all(|c| c.audio.is_empty()));
+                .any(|c| c.audio.eq_ignore_ascii_case("sub"));
         let has_dub = embed_dub.is_some()
             || candidates
                 .iter()
@@ -799,7 +798,9 @@ fn extract_direct_streams(
                         kind,
                         audio: source
                             .audio
-                            .unwrap_or_else(|| "sub".to_owned())
+                            .as_deref()
+                            .unwrap_or_default()
+                            .trim()
                             .to_ascii_lowercase(),
                         headers,
                         subtitles,
@@ -836,7 +837,7 @@ fn extract_direct_streams(
             out.push(AnikotoResolvedStream {
                 url: url.to_owned(),
                 kind,
-                audio: "sub".to_owned(),
+                audio: String::new(),
                 headers: default_headers.clone(),
                 subtitles: default_subs.clone(),
             });
@@ -1324,6 +1325,18 @@ mod tests {
         ));
 
         server.join().unwrap();
+    }
+
+    #[test]
+    fn unlabeled_native_stream_does_not_claim_a_provider_audio_variant() {
+        let episode: RawEpisode = serde_json::from_value(serde_json::json!({
+            "id": 18,
+            "stream_url": "https://cdn.example.com/episode.mp4"
+        }))
+        .unwrap();
+        let sources = extract_direct_streams(&episode, None, None);
+        assert_eq!(sources.len(), 1);
+        assert!(sources[0].audio.is_empty());
     }
 
     #[test]

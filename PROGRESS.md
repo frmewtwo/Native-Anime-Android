@@ -303,3 +303,7 @@ MPV now reports output readiness separately from verified first-frame evidence a
 Base CI run [52070311771](https://github.com/frmewtwo/Native-Anime-Android/actions/runs/52070311771) passed ARM64 assembly, signing and 16 KiB verification and failed the emulator step. The branch's final APK and engine runtime gates require fresh CI evidence.
 
 MPV caption evidence now comes from subtitle text emitted during playback. Engine stop clears the retired media state, and auto-next stops at gaps in verified episode numbers. Rust formatting, Clippy and 24 host tests passed.
+
+The owner confirmed that an operator-approved native Android contract and authorized test episode are currently unavailable. The owner adapter and Zangetsu remain architectural references. Zangetsu's source repository separates episodes from source resolution and can refresh full playback requests. Neither reference establishes authorized Android playback through the published AniKoto API. Unlabeled native media is eligible only for automatic audio selection.
+
+Local validation passed 25 Rust tests, Rust formatting and Clippy, and 26 Android JVM tests. The Android tests ran on the corrected Kotlin source with the pinned SDK and JDK. CI caches the verified native prefix as soon as compilation succeeds, so later Android failures can reuse it.
