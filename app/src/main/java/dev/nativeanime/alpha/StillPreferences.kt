@@ -79,7 +79,7 @@ internal class StillPreferencesStore internal constructor(
 
     fun setAmbientGlow(enabled: Boolean) = updateThemeConfig { it.copy(ambientGlow = enabled) }
 
-    fun setTitleArtworkEnabled(enabled: Boolean) = updateThemeConfig { it.copy(titleArtworkEnabled = enabled) }
+    fun setTitleArtworkMode(mode: TitleArtworkMode) = updateThemeConfig { it.copy(titleArtworkMode = mode) }
 
     fun setExpressiveMotion(enabled: Boolean) = updateThemeConfig { it.copy(expressiveMotion = enabled) }
 
@@ -216,6 +216,13 @@ internal class StillPreferencesStore internal constructor(
         val glow = appearancePrefs.getBoolean(KEY_AMBIENT_GLOW, defaults.ambientGlow)
         val motion = appearancePrefs.getBoolean(KEY_EXPRESSIVE_MOTION, defaults.expressiveMotion)
         val haptics = appearancePrefs.getBoolean(KEY_HAPTICS_ENABLED, defaults.hapticsEnabled)
+        val titleArtworkKey = appearancePrefs.getString(KEY_TITLE_ARTWORK_MODE, null)
+        val titleArtwork = TitleArtworkMode.entries.firstOrNull { it.key == titleArtworkKey }
+            ?: if (appearancePrefs.getBoolean(KEY_LEGACY_TITLE_ARTWORK, true)) {
+                defaults.titleArtworkMode
+            } else {
+                TitleArtworkMode.TextOnly
+            }
         return normalizeThemeConfig(
             StillThemeConfig(
                 mode = StillThemeMode.entries.firstOrNull { it.key == modeKey } ?: defaults.mode,
@@ -227,7 +234,7 @@ internal class StillPreferencesStore internal constructor(
                 ambientGlow = glow,
                 expressiveMotion = motion,
                 hapticsEnabled = haptics,
-                titleArtworkEnabled = appearancePrefs.getBoolean(KEY_TITLE_ARTWORK, defaults.titleArtworkEnabled),
+                titleArtworkMode = titleArtwork,
             ),
         )
     }
@@ -250,7 +257,8 @@ internal class StillPreferencesStore internal constructor(
             .putBoolean(KEY_BLUR_ENABLED, config.blurEnabled)
             .putFloat(KEY_BLUR_INTENSITY, config.blurIntensity)
             .putBoolean(KEY_AMBIENT_GLOW, config.ambientGlow)
-            .putBoolean(KEY_TITLE_ARTWORK, config.titleArtworkEnabled)
+            .putString(KEY_TITLE_ARTWORK_MODE, config.titleArtworkMode.key)
+            .remove(KEY_LEGACY_TITLE_ARTWORK)
             .putBoolean(KEY_EXPRESSIVE_MOTION, config.expressiveMotion)
             .putBoolean(KEY_HAPTICS_ENABLED, config.hapticsEnabled)
             .apply()
@@ -355,7 +363,8 @@ internal class StillPreferencesStore internal constructor(
         private const val KEY_BLUR_ENABLED = "blur_enabled"
         private const val KEY_BLUR_INTENSITY = "blur_intensity"
         private const val KEY_AMBIENT_GLOW = "ambient_glow"
-        private const val KEY_TITLE_ARTWORK = "title_artwork"
+        private const val KEY_LEGACY_TITLE_ARTWORK = "title_artwork"
+        private const val KEY_TITLE_ARTWORK_MODE = "title_artwork_mode"
         private const val KEY_EXPRESSIVE_MOTION = "expressive_motion"
         private const val KEY_HAPTICS_ENABLED = "haptics_enabled"
 

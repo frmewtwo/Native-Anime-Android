@@ -1538,12 +1538,19 @@ private fun AppearanceSheetContent(
     }
 
     SettingRowBlock("appearance.title_artwork", highlightedKey) {
-        StillSwitchRow(
-            label = "Title artwork",
-            subtitle = "Display title logos from TMDB enhancement when available",
-            checked = config.titleArtworkEnabled,
-            onCheckedChange = store::setTitleArtworkEnabled,
-        )
+        SettingsText("Title artwork", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            TitleArtworkMode.entries.forEach { mode ->
+                StillChip(
+                    label = mode.label,
+                    selected = config.titleArtworkMode == mode,
+                    onClick = { store.setTitleArtworkMode(mode) },
+                )
+            }
+        }
     }
 
     SettingRowBlock("appearance.motion", highlightedKey) {

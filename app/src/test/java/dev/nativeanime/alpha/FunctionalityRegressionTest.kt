@@ -312,7 +312,7 @@ class FunctionalityRegressionTest {
         // Legacy keys migrated cleanly on construction
         assertFalse(store.themeConfig.value.blurEnabled)
         assertFalse(store.themeConfig.value.expressiveMotion)
-        assertTrue(store.themeConfig.value.titleArtworkEnabled)
+        assertEquals(TitleArtworkMode.WhereverAppropriate, store.themeConfig.value.titleArtworkMode)
         assertFalse(store.playbackPreferences.value.autoNext)
         assertFalse(store.playbackPreferences.value.brightnessGestureEnabled)
         assertFalse(store.playbackPreferences.value.volumeGestureEnabled)
@@ -324,7 +324,7 @@ class FunctionalityRegressionTest {
         store.setAccentPreset(StillAccentPreset.OceanBlue)
         store.setBlurIntensity(2.5f) // clamped to MAX_BLUR_INTENSITY (1.2f)
         store.setAmbientGlow(true)
-        store.setTitleArtworkEnabled(false)
+        store.setTitleArtworkMode(TitleArtworkMode.HomeAndDetails)
         store.setHapticsEnabled(false)
         store.setEnginePreference(PlayerEnginePreference.LibMpv)
         store.setQualityPreference("1080p")
@@ -338,7 +338,7 @@ class FunctionalityRegressionTest {
         assertEquals(StillAccentPreset.OceanBlue, store.themeConfig.value.accentPreset)
         assertEquals(StillPreferencesStore.MAX_BLUR_INTENSITY, store.themeConfig.value.blurIntensity, 0.001f)
         assertTrue(store.themeConfig.value.ambientGlow)
-        assertFalse(store.themeConfig.value.titleArtworkEnabled)
+        assertEquals(TitleArtworkMode.HomeAndDetails, store.themeConfig.value.titleArtworkMode)
         assertFalse(store.themeConfig.value.hapticsEnabled)
         assertEquals(PlayerEnginePreference.LibMpv, store.playbackPreferences.value.enginePreference)
         assertEquals("1080p", store.playbackPreferences.value.qualityPreference)
@@ -403,6 +403,26 @@ class FunctionalityRegressionTest {
         )
         assertEquals(listOf(100L, 200L), watchlist.map { it.animeId })
         assertEquals("Show A New", watchlist.first().title)
+    }
+
+    @Test
+    fun titleArtworkModesRespectSurfaceScopeAndRequireAProvidedLogo() {
+        val logo = "https://image.tmdb.org/t/p/w500/logo.png"
+        val hero = TitleArtworkSurface.Hero
+        val featured = TitleArtworkSurface.Featured
+        val compact = TitleArtworkSurface.Compact
+
+        assertEquals(logo, TitleArtworkMode.WhereverAppropriate.logoFor(hero, logo))
+        assertEquals(logo, TitleArtworkMode.WhereverAppropriate.logoFor(featured, logo))
+        assertEquals(logo, TitleArtworkMode.HomeAndDetails.logoFor(hero, logo))
+        assertNull(TitleArtworkMode.HomeAndDetails.logoFor(featured, logo))
+        for (mode in TitleArtworkMode.entries) {
+            assertNull(mode.logoFor(compact, logo))
+            assertNull(mode.logoFor(hero, null))
+            assertNull(mode.logoFor(hero, " "))
+        }
+        assertNull(TitleArtworkMode.TextOnly.logoFor(hero, logo))
+        assertNull(TitleArtworkMode.TextOnly.logoFor(featured, logo))
     }
 
     @Test

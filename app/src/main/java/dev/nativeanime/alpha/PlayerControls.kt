@@ -130,6 +130,7 @@ private enum class PlayerSheetRoute {
 internal fun PlayerControlsOverlay(
     transport: PlayerTransport,
     animeTitle: String,
+    titleLogo: String? = null,
     episodes: List<BrowserEpisodeItem>,
     currentIndex: Int,
     timelineKey: Any,
@@ -395,16 +396,23 @@ internal fun PlayerControlsOverlay(
                         }
 
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            BasicText(
-                                text = primaryHeading,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                style = TextStyle(
-                                    color = PlayerInk,
-                                    fontSize = 15.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                ),
-                            )
+                            HeroTitle(
+                                title = primaryHeading,
+                                logo = titleLogo,
+                                logoModifier = Modifier.widthIn(max = 180.dp).height(28.dp),
+                                surface = TitleArtworkSurface.Featured,
+                            ) { title ->
+                                BasicText(
+                                    text = title,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    style = TextStyle(
+                                        color = PlayerInk,
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                    ),
+                                )
+                            }
                             BasicText(
                                 text = secondarySub,
                                 maxLines = 1,
