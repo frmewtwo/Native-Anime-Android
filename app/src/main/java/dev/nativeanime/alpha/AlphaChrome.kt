@@ -371,11 +371,11 @@ internal fun AlphaNavigation(
                                 }
                             },
                         )
-                        .padding(horizontal = 6.dp, vertical = 10.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                        .padding(horizontal = 4.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    StillIcon(tab.icon, tint, Modifier.size(19.dp), filled = proximity > 0.5f)
+                    StillIcon(tab.icon, tint, Modifier.size(18.dp), filled = proximity > 0.5f)
                     BasicText(
                         tab.label,
                         maxLines = 1,
@@ -383,7 +383,7 @@ internal fun AlphaNavigation(
                         overflow = TextOverflow.Ellipsis,
                         style = TextStyle(
                             color = tint,
-                            fontSize = 13.sp,
+                            fontSize = 12.5.sp,
                             fontWeight = if (proximity > 0.5f) FontWeight.SemiBold else FontWeight.Medium,
                         ),
                     )

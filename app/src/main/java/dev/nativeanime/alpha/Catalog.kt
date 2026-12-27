@@ -968,8 +968,9 @@ private fun HomeHeroShowcase(
                     .matchParentSize()
                     .background(
                         Brush.verticalGradient(
-                            0f to Color(0x990B1012),
-                            0.28f to Color.Transparent,
+                            0f to Color(0xBA090D0F),
+                            0.18f to Color(0x78090D0F),
+                            0.40f to Color.Transparent,
                             0.62f to palette.background.copy(alpha = 0.55f),
                             0.88f to palette.background.copy(alpha = 0.92f),
                             1f to palette.background,

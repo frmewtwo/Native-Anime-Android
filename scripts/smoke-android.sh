@@ -82,11 +82,25 @@ capture() {
 
 start_recording() {
     name=$1
-    secs=${2:-6}
-    if [ -n "$evidence" ]; then
+    secs=${2:-4}
+    if [ -n "$evidence" ] && command -v ffmpeg >/dev/null 2>&1; then
         set_scales 1.0
-        adb shell rm -f "/data/local/tmp/$name.mp4" 2>/dev/null || true
-        adb shell screenrecord --bit-rate 4000000 --time-limit "$secs" "/data/local/tmp/$name.mp4" >/dev/null 2>&1 &
+        rm -rf "$evidence/.frames-$name"
+        mkdir -p "$evidence/.frames-$name"
+        sh -c '
+            dir="$1"; count="$2"; i=1
+            while [ "$i" -le "$count" ]; do
+                idx=$(printf "%03d" "$i")
+                if adb exec-out screencap -p > "$dir/.tmp_$idx.png" 2>/dev/null && [ -s "$dir/.tmp_$idx.png" ]; then
+                    mv "$dir/.tmp_$idx.png" "$dir/frame_$idx.png"
+                else
+                    rm -f "$dir/.tmp_$idx.png"
+                    break
+                fi
+                i=$((i + 1))
+                sleep 0.25
+            done
+        ' _ "$evidence/.frames-$name" $((secs * 2)) >/dev/null 2>&1 &
         record_pid=$!
     fi
 }
@@ -96,9 +110,15 @@ stop_recording() {
     if [ -n "$record_pid" ]; then
         wait "$record_pid" 2>/dev/null || true
         record_pid=
-        adb pull "/data/local/tmp/$name.mp4" "$evidence/$name.mp4" >/dev/null 2>&1 || true
-        adb shell rm -f "/data/local/tmp/$name.mp4" 2>/dev/null || true
         set_scales 0.0
+        if [ -d "$evidence/.frames-$name" ] && command -v ffmpeg >/dev/null 2>&1; then
+            ffmpeg -nostdin -hide_banner -loglevel error -y \
+                -framerate 3 -i "$evidence/.frames-$name/frame_%03d.png" \
+                -vf 'scale=trunc(iw/2)*2:trunc(ih/2)*2' \
+                -c:v libx264 -pix_fmt yuv420p -movflags +faststart \
+                "$evidence/$name.mp4" 2>/dev/null || true
+        fi
+        rm -rf "$evidence/.frames-$name"
     fi
 }
 

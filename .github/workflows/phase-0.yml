@@ -161,10 +161,11 @@ jobs:
           api-level: 36
           arch: x86_64
           target: google_apis_ps16k
+          profile: pixel_6
           disable-animations: true
-          disk-size: 2048M
-          emulator-options: -no-window -gpu swiftshader_indirect -memory 2048 -no-snapshot -noaudio -no-boot-anim -partition-size 2048
-          emulator-boot-timeout: 240
+          disk-size: 3072M
+          emulator-options: -no-window -gpu swiftshader_indirect -memory 4096 -no-snapshot -noaudio -no-boot-anim -partition-size 3072
+          emulator-boot-timeout: 300
           script: scripts/smoke-android.sh app/build/outputs/apk/smoke/app-smoke.apk artifacts/emulator-smoke
       - name: Preserve emulator screens and recordings
         if: always()
