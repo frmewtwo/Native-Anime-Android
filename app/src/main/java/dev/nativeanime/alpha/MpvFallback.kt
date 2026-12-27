@@ -18,8 +18,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.PlaybackException
+import java.io.File
+import java.security.KeyStore
+import java.util.Base64
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import javax.net.ssl.TrustManagerFactory
+import javax.net.ssl.X509TrustManager
 import org.json.JSONArray
 
 internal enum class PlayerEngineKind(val label: String) {
@@ -311,6 +316,10 @@ internal class MpvPlayerTransport(
     private var activeSurfaceWidth: Int = 0
     private var activeSurfaceHeight: Int = 0
 
+    fun recentLogsSnapshot(): List<String> = synchronized(recentErrorLogs) {
+        recentErrorLogs.toList()
+    }
+
     fun ensureCreated(): Boolean {
         if (destroyed.get()) return false
         if (handle != 0L) return true
@@ -382,6 +391,7 @@ internal class MpvPlayerTransport(
         textDisabled: Boolean = this.textDisabled,
         subtitleStyle: SubtitleStyleConfig = SubtitleStyleConfig(),
         fitMode: PlayerFitMode = PlayerFitMode.Fit,
+        caBundlePath: String? = null,
     ) {
         if (destroyed.get()) return
         if (!MpvEngineBridge.isUriEligible(uri)) {
@@ -444,8 +454,14 @@ internal class MpvPlayerTransport(
             MpvNative.nativeSetPropertyString(h, "sid", "auto")
         }
 
+        if (!caBundlePath.isNullOrBlank()) {
+            MpvNative.nativeSetPropertyString(h, "tls-ca-file", caBundlePath)
+        }
+
         val safeHeaders = PlaybackHeaderPolicy.mpvSafeHeaderProperties(headers)
-        MpvNative.nativeSetPropertyString(h, "user-agent", safeHeaders.userAgent.orEmpty())
+        if (!safeHeaders.userAgent.isNullOrBlank()) {
+            MpvNative.nativeSetPropertyString(h, "user-agent", safeHeaders.userAgent)
+        }
         MpvNative.nativeSetPropertyString(h, "referrer", safeHeaders.referrer.orEmpty())
         MpvNative.nativeSetPropertyString(h, "http-header-fields", safeHeaders.extraHeaderFields)
 
@@ -757,7 +773,7 @@ internal class MpvPlayerTransport(
                 MPV_EVENT_START_FILE -> {
                     fileLoaded = false
                     lastLoadError = null
-                    recentErrorLogs.clear()
+                    synchronized(recentErrorLogs) { recentErrorLogs.clear() }
                     playbackRestarted = false
                     snapshot = snapshot.copy(
                         state = PlayerPlaybackState.Buffering,
@@ -807,8 +823,10 @@ internal class MpvPlayerTransport(
                 MPV_EVENT_LOG_MESSAGE -> {
                     val sanitized = PlaybackDiagnosticBuffer.redactText(errorMessage).trim()
                     if (sanitized.isNotEmpty()) {
-                        if (recentErrorLogs.size >= MAX_RECENT_LOG_LINES) recentErrorLogs.removeFirst()
-                        recentErrorLogs.addLast(sanitized.take(240))
+                        synchronized(recentErrorLogs) {
+                            if (recentErrorLogs.size >= MAX_RECENT_LOG_LINES) recentErrorLogs.removeFirst()
+                            recentErrorLogs.addLast(sanitized.take(240))
+                        }
                     }
                     val kind = MpvErrorPolicy.classify(errorMessage)
                     if (kind != PlayerErrorKind.Unknown && (lastLoadError == null ||
@@ -844,7 +862,8 @@ internal class MpvPlayerTransport(
 
     private fun handleMpvFailure(code: Int, detail: String) {
         val kind = lastLoadError ?: MpvErrorPolicy.classify(detail)
-        Log.w(TAG, "libmpv end-file code=$code kind=$kind logs=${recentErrorLogs.size}")
+        val logsSnapshot = recentLogsSnapshot()
+        Log.w(TAG, "libmpv end-file code=$code kind=$kind logs=${logsSnapshot.size}")
         if (kind == PlayerErrorKind.DecoderInit && !hwdecFallbackAttempted && activeHwdecMode != "no") {
             triggerSoftwareDecodeFallback()
             return
@@ -858,7 +877,7 @@ internal class MpvPlayerTransport(
             else -> "Could not open this video."
         }
         val report = PlaybackDiagnosticBuffer().apply {
-            recentErrorLogs.forEach { logLine ->
+            logsSnapshot.forEach { logLine ->
                 record(
                     PlaybackDiagnosticEvent(
                         timestampMs = System.currentTimeMillis(),
@@ -1011,4 +1030,62 @@ internal fun MpvVideoSurface(
             transport.detachSurface(it.holder)
         },
     )
+}
+
+/**
+ * Exports Android's default [X509TrustManager] root CA certificates to a private
+ * PEM bundle in `cacheDir` so libmpv/FFmpeg (MbedTLS) can verify HTTPS streams
+ * with `tls-verify=yes`. Regenerates when missing or when `Build.FINGERPRINT` changes.
+ */
+internal object MpvCaBundleExporter {
+    private const val CA_FILENAME = "mpv_cacert.pem"
+    private const val FINGERPRINT_FILENAME = "mpv_cacert.pem.fingerprint"
+    private val lock = Any()
+
+    fun export(cacheDir: File, fingerprint: String = android.os.Build.FINGERPRINT.orEmpty()): File? =
+        synchronized(lock) {
+            runCatching {
+                cacheDir.mkdirs()
+                val pemFile = File(cacheDir, CA_FILENAME)
+                val fpFile = File(cacheDir, FINGERPRINT_FILENAME)
+                if (pemFile.exists() && pemFile.length() > 0L && fpFile.exists() &&
+                    fpFile.readText(Charsets.UTF_8) == fingerprint
+                ) {
+                    return@runCatching pemFile
+                }
+                val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
+                tmf.init(null as KeyStore?)
+                val trustManager = tmf.trustManagers.filterIsInstance<X509TrustManager>().firstOrNull()
+                    ?: return@runCatching null
+                val issuers = trustManager.acceptedIssuers
+                if (issuers.isEmpty()) return@runCatching null
+                val encoder = Base64.getMimeEncoder(64, byteArrayOf('\n'.code.toByte()))
+                val pem = buildString(issuers.size * 1024) {
+                    issuers.forEach { cert ->
+                        append("-----BEGIN CERTIFICATE-----\n")
+                        append(encoder.encodeToString(cert.encoded))
+                        append("\n-----END CERTIFICATE-----\n")
+                    }
+                }
+                val tmp = File(cacheDir, "$CA_FILENAME.tmp")
+                tmp.writeText(pem, Charsets.UTF_8)
+                applyOwnerOnlyPermissions(tmp)
+                if (!tmp.renameTo(pemFile)) {
+                    pemFile.writeText(pem, Charsets.UTF_8)
+                    tmp.delete()
+                }
+                applyOwnerOnlyPermissions(pemFile)
+                fpFile.writeText(fingerprint, Charsets.UTF_8)
+                applyOwnerOnlyPermissions(fpFile)
+                pemFile
+            }.getOrNull()
+        }
+
+    private fun applyOwnerOnlyPermissions(file: File) {
+        file.setReadable(false, false)
+        file.setReadable(true, true)
+        file.setWritable(false, false)
+        file.setWritable(true, true)
+        file.setExecutable(false, false)
+    }
 }

@@ -603,6 +603,9 @@ internal class PlaybackSession(
                             ExternalPlaybackSubtitle(resolveMpvReadableUri(context, it), "en", "English", true)
                         })
                     }
+                    val caBundlePath = withContext(Dispatchers.IO) {
+                        MpvCaBundleExporter.export(context.cacheDir)?.absolutePath
+                    }
                     if (generation != loadGeneration) return@launch
                     mpvTransport.loadMedia(
                         uri = resolvedUri,
@@ -616,6 +619,7 @@ internal class PlaybackSession(
                         textDisabled = textDisabled,
                         subtitleStyle = playbackPrefs.subtitleStyle,
                         fitMode = fitMode,
+                        caBundlePath = caBundlePath,
                     )
                     return@launch
                 }
@@ -1011,6 +1015,15 @@ internal class PlaybackSession(
             )
             appendLine("textTracks=${textTracks.size} selectedSub=${selectedSub?.label ?: "none"}(${selectedSub?.language ?: "-"})")
             appendLine("textDisabled=$textDisabled cueReceived=${snap.captionReceived} subtitleView=($subViewInfo)")
+            val mpvLogs = mpvTransport.recentLogsSnapshot()
+            if (mpvLogs.isNotEmpty()) {
+                appendLine("mpvRecentLogs:")
+                mpvLogs.forEach { appendLine("  $it") }
+            }
+            if (!snap.diagnosticReport.isNullOrBlank()) {
+                appendLine("activeDiagnosticReport:")
+                appendLine(snap.diagnosticReport)
+            }
         }.trimEnd()
     }
 
