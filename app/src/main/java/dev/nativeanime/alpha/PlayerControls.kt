@@ -49,6 +49,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
@@ -168,6 +169,7 @@ internal fun PlayerControlsOverlay(
     val effectiveMotion = LocalStillMotionEnabled.current
 
     val snapshot = transport.snapshot
+    val videoReady = snapshot.firstFrameRendered || snapshot.videoOutputReady
     val episode = episodes[currentIndex]
     val hasPrevious = currentIndex > 0
     val hasNext = currentIndex < episodes.lastIndex
@@ -327,6 +329,23 @@ internal fun PlayerControlsOverlay(
             else -> 22.dp
         }
 
+        // Keep fixture diagnostics visible when normal controls auto-hide.
+        if (isSmokeBuild && episode.isFixture) {
+            val engine = snapshot.engine.label
+            FlowRow(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .padding(top = 92.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                if (snapshot.videoOutputReady) PlayerStatusBadge("$engine video output ready")
+                if (snapshot.firstFrameRendered) PlayerStatusBadge("$engine video ready")
+                if (snapshot.captionReceived) PlayerStatusBadge("$engine caption received")
+            }
+        }
+
         AnimatedVisibility(
             visible = chromeVisible,
             enter = if (effectiveMotion) fadeIn(tween(220)) else EnterTransition.None,
@@ -458,17 +477,6 @@ internal fun PlayerControlsOverlay(
                             StillIcon(AlphaIcon.Tune, PlayerInk, Modifier.size(21.dp))
                         }
                     }
-
-                    // Internal QA smoke status strictly restricted to .smoke builds + synthetic fixtures.
-                    if (isSmokeBuild && episode.isFixture && (snapshot.firstFrameRendered || snapshot.captionReceived)) {
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            if (snapshot.firstFrameRendered) PlayerStatusBadge("Video ready")
-                            if (snapshot.captionReceived) PlayerStatusBadge("Caption received")
-                        }
-                    }
                 }
             }
 
@@ -545,7 +553,7 @@ internal fun PlayerControlsOverlay(
             val showStandaloneStatus = !chromeVisible &&
                 !locked &&
                 snapshot.errorMessage == null &&
-                (!snapshot.firstFrameRendered || isBuffering)
+                (!videoReady || isBuffering)
 
             Box(
                 Modifier
@@ -628,7 +636,7 @@ internal fun PlayerControlsOverlay(
                         verticalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
                         AnimatedVisibility(
-                            visible = !snapshot.firstFrameRendered || snapshot.state == PlayerPlaybackState.Ended,
+                            visible = !videoReady || snapshot.state == PlayerPlaybackState.Ended,
                             enter = if (effectiveMotion) fadeIn(tween(160)) else EnterTransition.None,
                             exit = if (effectiveMotion) fadeOut(tween(160)) else ExitTransition.None,
                         ) {
@@ -685,7 +693,7 @@ internal fun PlayerControlsOverlay(
                                     },
                                 contentAlignment = Alignment.Center,
                             ) {
-                                if (isBuffering && snapshot.firstFrameRendered) {
+                                if (isBuffering && videoReady) {
                                     LoadingIndicator(
                                         modifier = Modifier.size(32.dp),
                                         color = palette.onAccent,
@@ -739,7 +747,7 @@ internal fun PlayerControlsOverlay(
                     val message = when {
                         snapshot.state == PlayerPlaybackState.Ended -> "Episode ended"
                         !snapshot.loadingStage.isNullOrBlank() -> snapshot.loadingStage
-                        snapshot.firstFrameRendered -> "Buffering…"
+                        videoReady -> "Buffering…"
                         else -> "Loading video…"
                     }
                     PlayerStatusBadge(

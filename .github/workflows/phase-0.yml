@@ -20,7 +20,11 @@ on:
         type: boolean
         default: true
       run_emulator:
-        description: Run the minified JNI smoke test on an Android emulator
+        description: Run JNI, Media3 and libmpv smoke tests on a 16 KiB emulator
+        type: boolean
+        default: true
+      run_catalog_smoke:
+        description: Also exercise live AniList catalog and capture UI evidence on the emulator
         type: boolean
         default: true
 
@@ -96,6 +100,13 @@ jobs:
           cd app/build/outputs/apk/smoke
           mv app-smoke.apk still-phase-3-arm64.apk
           sha256sum still-phase-3-arm64.apk > SHA256SUMS
+          {
+            printf '### Signed ARM64 smoke APK\n\n'
+            printf 'Rust checks, Kotlin unit tests, lint, APK signature, ZIP and ELF 16 KiB alignment, and native dependencies passed.\n\n'
+            printf '```text\n'
+            cat SHA256SUMS
+            printf '```\n'
+          } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: github.event_name != 'workflow_dispatch' || inputs.host_checks_only == false
         with:
@@ -157,15 +168,18 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
       - uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+        env:
+          RUN_CATALOG_SMOKE: ${{ github.event_name != 'workflow_dispatch' || inputs.run_catalog_smoke }}
         with:
           api-level: 36
           arch: x86_64
           target: google_apis_ps16k
+          profile: pixel_6
           disable-animations: true
-          disk-size: 2048M
-          emulator-options: -no-window -gpu swiftshader_indirect -memory 2048 -no-snapshot -noaudio -no-boot-anim -partition-size 2048
-          emulator-boot-timeout: 240
-          script: scripts/smoke-android.sh app/build/outputs/apk/smoke/app-smoke.apk artifacts/emulator-smoke
+          disk-size: 3072M
+          emulator-options: -no-window -gpu swiftshader_indirect -memory 4096 -no-snapshot -noaudio -no-boot-anim -partition-size 3072
+          emulator-boot-timeout: 300
+          script: scripts/smoke-android.sh app/build/outputs/apk/smoke/app-smoke.apk artifacts/emulator-smoke "$RUN_CATALOG_SMOKE"
       - name: Preserve emulator screens and recordings
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
