@@ -450,11 +450,11 @@ internal fun CatalogApp() {
                                                         credential.save(value)
                                                         setTmdbArtworkScope(credential.scope())
                                                     }
+                                                    enhancement = value.isNotEmpty() && (token.isEmpty() || enhancement)
                                                     token = value
-                                                    enhancement = value.isNotEmpty()
                                                     validated = value.isNotEmpty()
                                                     preferences.edit().putBoolean("tmdb_enhanced", enhancement).apply()
-                                                    connection = status
+                                                    connection = if (enhancement) status else ArtworkConnection.Off
                                                 } else {
                                                     connection = previous
                                                 }
@@ -1013,8 +1013,6 @@ private fun HomeHeroShowcase(
                 },
                 label = "Hero title and metadata",
             ) { featured ->
-                val logo = enhancements[featured.id]?.logo
-                var logoLoaded by remember(featured.id, logo) { mutableStateOf(false) }
                 val metadata = heroMetadata(
                     score = featured.averageScore?.toInt(),
                     year = featured.seasonYear?.toInt(),
@@ -1022,35 +1020,16 @@ private fun HomeHeroShowcase(
                     genres = featured.genres,
                 )
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Box(
-                        Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = if (logo == null) 0.dp else 56.dp),
-                    ) {
-                        if (!logoLoaded) {
-                            Label(
-                                text = featured.title.display(),
-                                size = if (isLandscape) 24 else 28,
-                                maxLines = 2,
-                                weight = FontWeight.SemiBold,
-                            )
-                        }
-                        if (logo != null) AsyncImage(
-                            model = ImageRequest.Builder(LocalContext.current)
-                                .data(logo)
-                                .memoryCacheKey(logo)
-                                .diskCacheKey(logo)
-                                .crossfade(160)
-                                .build(),
-                            contentDescription = if (logoLoaded) featured.title.display() else null,
-                            modifier = Modifier
-                                .fillMaxWidth(.76f)
-                                .height(56.dp)
-                                .graphicsLayer { alpha = if (logoLoaded) 1f else 0f },
-                            contentScale = ContentScale.Fit,
-                            alignment = Alignment.BottomStart,
-                            onSuccess = { logoLoaded = true },
-                            onError = { logoLoaded = false },
+                    HeroTitle(
+                        title = featured.title.display(),
+                        logo = enhancements[featured.id]?.logo,
+                        logoModifier = Modifier.fillMaxWidth(.76f).height(56.dp),
+                    ) { title ->
+                        Label(
+                            text = title,
+                            size = if (isLandscape) 24 else 28,
+                            maxLines = 2,
+                            weight = FontWeight.SemiBold,
                         )
                     }
                     if (metadata.isNotEmpty()) {
@@ -1532,6 +1511,7 @@ private fun SearchScreen(
             search.page = 1
             search.completedPage = 0
             search.hasMore = false
+            search.appending = false
             search.appendFailed = false
         }
         search.failed = false
@@ -1551,7 +1531,9 @@ private fun SearchScreen(
     // Pagination effect for page > 1 with isolated append error state.
     val requestedPage = search.page
     LaunchedEffect(cleanTerm, requestedPage, search.retry) {
-        if (cleanTerm.isEmpty() || requestedPage <= 1 || search.completedPage >= requestedPage) {
+        if (cleanTerm != search.activeTerm || requestedPage <= 1 || requestedPage != search.page ||
+            search.completedPage != requestedPage - 1 || !search.hasMore
+        ) {
             return@LaunchedEffect
         }
         search.appendFailed = false
@@ -1570,7 +1552,11 @@ private fun SearchScreen(
     HintDuringScroll(list)
     val thumbPx = with(density) { 60.dp.roundToPx() }
     val exploring = cleanTerm.isEmpty()
-    val entries = if (exploring) remember(exploration) { exploration.distinctBy { it.id } } else search.rows
+    val entries = when {
+        exploring -> remember(exploration) { exploration.distinctBy { it.id } }
+        cleanTerm == search.activeTerm -> search.rows
+        else -> emptyList()
+    }
     var solidHeaderHeightPx by remember { mutableIntStateOf(0) }
     val headerBottomInset = with(density) { solidHeaderHeightPx.toDp() } + 8.dp
     val searchHazeState = rememberHazeState()
@@ -1655,7 +1641,11 @@ private fun SearchScreen(
                         )
                     }
                     search.hasMore -> Box(Modifier.padding(horizontal = 20.dp, vertical = 10.dp)) {
-                        StillChip(label = "Load more results", selected = false, onClick = { search.page++ })
+                        StillChip(
+                            label = "Load more results",
+                            selected = false,
+                            onClick = { search.page = search.completedPage + 1 },
+                        )
                     }
                     !exploring && search.completedPage > 0 && search.rows.isEmpty() -> Box(Modifier.padding(20.dp)) {
                         StillStatusCard(
@@ -2367,8 +2357,6 @@ private fun DetailsHeroHeader(
     val safeBanner = anime.bannerImage?.takeIf { !bannerFailed && it.startsWith("https://") }
     val coverUrl = anime.coverImage?.best()
     val backdropUrl = artwork?.backdrop ?: safeBanner ?: coverUrl
-    val logoUrl = artwork?.logo
-    var logoLoaded by remember(logoUrl) { mutableStateOf(false) }
 
     Column(Modifier.fillMaxWidth()) {
         Box(
@@ -2461,9 +2449,13 @@ private fun DetailsHeroHeader(
                     .padding(top = 38.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                if (!logoLoaded) {
+                HeroTitle(
+                    title = anime.title.display(),
+                    logo = artwork?.logo,
+                    logoModifier = Modifier.fillMaxWidth(.88f).height(48.dp),
+                ) { title ->
                     BasicText(
-                        text = anime.title.display(),
+                        text = title,
                         style = TextStyle(
                             color = palette.ink,
                             fontSize = if (isLandscape) 20.sp else 22.sp,
@@ -2472,25 +2464,6 @@ private fun DetailsHeroHeader(
                         ),
                         maxLines = 3,
                         overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                if (logoUrl != null) {
-                    AsyncImage(
-                        model = ImageRequest.Builder(LocalContext.current)
-                            .data(logoUrl)
-                            .memoryCacheKey(logoUrl)
-                            .diskCacheKey(logoUrl)
-                            .crossfade(160)
-                            .build(),
-                        contentDescription = if (logoLoaded) anime.title.display() else null,
-                        modifier = Modifier
-                            .fillMaxWidth(0.88f)
-                            .height(48.dp)
-                            .graphicsLayer { alpha = if (logoLoaded) 1f else 0f },
-                        contentScale = ContentScale.Fit,
-                        alignment = Alignment.BottomStart,
-                        onSuccess = { logoLoaded = true },
-                        onError = { logoLoaded = false },
                     )
                 }
 
@@ -2937,6 +2910,42 @@ private fun Poster(url: String?, modifier: Modifier, enhancement: String? = null
             .clip(RoundedCornerShape(StillSpacing.posterRadius))
             .background(palette.surfaceHigh),
     )
+}
+
+@Composable
+private fun HeroTitle(
+    title: String,
+    logo: String?,
+    logoModifier: Modifier,
+    textTitle: @Composable (String) -> Unit,
+) {
+    val config = LocalStillThemeConfig.current
+    val logoUrl = logo?.takeIf { config.titleArtworkEnabled && it.isNotBlank() }
+    val crossfade = if (config.expressiveMotion && LocalStillMotionEnabled.current) 160 else 0
+    var logoLoaded by remember(title, logoUrl) { mutableStateOf(false) }
+    Box(Modifier.fillMaxWidth()) {
+        if (!logoLoaded) textTitle(title)
+        if (logoUrl != null) {
+            val context = LocalContext.current
+            AsyncImage(
+                model = remember(context, logoUrl, crossfade) {
+                    ImageRequest.Builder(context)
+                        .data(logoUrl)
+                        .memoryCacheKey(logoUrl)
+                        .diskCacheKey(logoUrl)
+                        .crossfade(crossfade)
+                        .build()
+                },
+                contentDescription = title.takeIf { logoLoaded },
+                modifier = logoModifier.graphicsLayer { alpha = if (logoLoaded) 1f else 0f },
+                contentScale = ContentScale.Fit,
+                alignment = Alignment.BottomStart,
+                onLoading = { logoLoaded = false },
+                onSuccess = { logoLoaded = true },
+                onError = { logoLoaded = false },
+            )
+        }
+    }
 }
 
 @Composable

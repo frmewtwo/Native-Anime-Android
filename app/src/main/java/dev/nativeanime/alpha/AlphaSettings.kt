@@ -294,6 +294,13 @@ internal object StillSettingsIndex {
             keywords = "ambient glow backdrop tint lighting",
         ),
         SettingsSearchEntry(
+            prefKey = "appearance.title_artwork",
+            category = SettingsPage.Appearance,
+            title = "Title artwork",
+            subtitle = "Display title logos from TMDB enhancement when available",
+            keywords = "title logo artwork text tmdb featured hero details",
+        ),
+        SettingsSearchEntry(
             prefKey = "appearance.motion",
             category = SettingsPage.Appearance,
             title = "Expressive motion",
@@ -1530,6 +1537,15 @@ private fun AppearanceSheetContent(
         )
     }
 
+    SettingRowBlock("appearance.title_artwork", highlightedKey) {
+        StillSwitchRow(
+            label = "Title artwork",
+            subtitle = "Display title logos from TMDB enhancement when available",
+            checked = config.titleArtworkEnabled,
+            onCheckedChange = store::setTitleArtworkEnabled,
+        )
+    }
+
     SettingRowBlock("appearance.motion", highlightedKey) {
         StillSwitchRow(
             label = "Expressive motion",
@@ -1656,7 +1672,7 @@ private fun SourcesSheetContent(
     SettingRowBlock("sources.tmdb_enhancement", highlightedKey) {
         SettingsText("Artwork", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
         SettingsText(
-            "AniList artwork is included by default. Optionally add a TMDB read token to enhance verified posters and backdrops.",
+            "AniList artwork is included by default. Optionally add a TMDB read token for verified posters, backdrops, and title logos.",
             size = 12.5f.toInt(),
             color = palette.muted,
         )

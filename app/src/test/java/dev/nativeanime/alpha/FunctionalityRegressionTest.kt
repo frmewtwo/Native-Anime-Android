@@ -312,6 +312,7 @@ class FunctionalityRegressionTest {
         // Legacy keys migrated cleanly on construction
         assertFalse(store.themeConfig.value.blurEnabled)
         assertFalse(store.themeConfig.value.expressiveMotion)
+        assertTrue(store.themeConfig.value.titleArtworkEnabled)
         assertFalse(store.playbackPreferences.value.autoNext)
         assertFalse(store.playbackPreferences.value.brightnessGestureEnabled)
         assertFalse(store.playbackPreferences.value.volumeGestureEnabled)
@@ -323,6 +324,7 @@ class FunctionalityRegressionTest {
         store.setAccentPreset(StillAccentPreset.OceanBlue)
         store.setBlurIntensity(2.5f) // clamped to MAX_BLUR_INTENSITY (1.2f)
         store.setAmbientGlow(true)
+        store.setTitleArtworkEnabled(false)
         store.setHapticsEnabled(false)
         store.setEnginePreference(PlayerEnginePreference.LibMpv)
         store.setQualityPreference("1080p")
@@ -336,6 +338,7 @@ class FunctionalityRegressionTest {
         assertEquals(StillAccentPreset.OceanBlue, store.themeConfig.value.accentPreset)
         assertEquals(StillPreferencesStore.MAX_BLUR_INTENSITY, store.themeConfig.value.blurIntensity, 0.001f)
         assertTrue(store.themeConfig.value.ambientGlow)
+        assertFalse(store.themeConfig.value.titleArtworkEnabled)
         assertFalse(store.themeConfig.value.hapticsEnabled)
         assertEquals(PlayerEnginePreference.LibMpv, store.playbackPreferences.value.enginePreference)
         assertEquals("1080p", store.playbackPreferences.value.qualityPreference)

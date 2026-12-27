@@ -47,6 +47,7 @@ internal data class StillThemeConfig(
     val ambientGlow: Boolean = false,
     val expressiveMotion: Boolean = true,
     val hapticsEnabled: Boolean = true,
+    val titleArtworkEnabled: Boolean = true,
 )
 
 @Immutable

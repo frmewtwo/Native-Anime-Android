@@ -79,6 +79,8 @@ internal class StillPreferencesStore internal constructor(
 
     fun setAmbientGlow(enabled: Boolean) = updateThemeConfig { it.copy(ambientGlow = enabled) }
 
+    fun setTitleArtworkEnabled(enabled: Boolean) = updateThemeConfig { it.copy(titleArtworkEnabled = enabled) }
+
     fun setExpressiveMotion(enabled: Boolean) = updateThemeConfig { it.copy(expressiveMotion = enabled) }
 
     fun setHapticsEnabled(enabled: Boolean) = updateThemeConfig { it.copy(hapticsEnabled = enabled) }
@@ -225,6 +227,7 @@ internal class StillPreferencesStore internal constructor(
                 ambientGlow = glow,
                 expressiveMotion = motion,
                 hapticsEnabled = haptics,
+                titleArtworkEnabled = appearancePrefs.getBoolean(KEY_TITLE_ARTWORK, defaults.titleArtworkEnabled),
             ),
         )
     }
@@ -247,6 +250,7 @@ internal class StillPreferencesStore internal constructor(
             .putBoolean(KEY_BLUR_ENABLED, config.blurEnabled)
             .putFloat(KEY_BLUR_INTENSITY, config.blurIntensity)
             .putBoolean(KEY_AMBIENT_GLOW, config.ambientGlow)
+            .putBoolean(KEY_TITLE_ARTWORK, config.titleArtworkEnabled)
             .putBoolean(KEY_EXPRESSIVE_MOTION, config.expressiveMotion)
             .putBoolean(KEY_HAPTICS_ENABLED, config.hapticsEnabled)
             .apply()
@@ -351,6 +355,7 @@ internal class StillPreferencesStore internal constructor(
         private const val KEY_BLUR_ENABLED = "blur_enabled"
         private const val KEY_BLUR_INTENSITY = "blur_intensity"
         private const val KEY_AMBIENT_GLOW = "ambient_glow"
+        private const val KEY_TITLE_ARTWORK = "title_artwork"
         private const val KEY_EXPRESSIVE_MOTION = "expressive_motion"
         private const val KEY_HAPTICS_ENABLED = "haptics_enabled"
 
