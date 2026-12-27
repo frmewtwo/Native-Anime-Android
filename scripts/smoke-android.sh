@@ -41,9 +41,14 @@ set_scales() {
     adb shell settings put global animator_duration_scale "$scale" 2>/dev/null || true
 }
 
-dismiss_system_anr() {
-    # Recover only from a visible System UI ANR, never from an app ANR.
+dismiss_system_dialog() {
+    # Dismiss Android's one-time immersive education and recover from System UI ANRs.
     xml=$(adb shell cat "$window" 2>/dev/null) || return 1
+    if printf '%s\n' "$xml" | grep -Fq 'com.android.systemui:id/immersive_cling_title' &&
+       printf '%s\n' "$xml" | grep -Fq 'com.android.systemui:id/ok'; then
+        tap_text 'Got it'
+        return $?
+    fi
     if printf '%s\n' "$xml" | grep -Fq 'android:id/aerr_wait' &&
        printf '%s\n' "$xml" | grep -Fq "System UI isn"; then
         printf '%s\n' 'NOTICE: System UI ANR dialog; trying Wait.' >&2
@@ -65,7 +70,7 @@ wait_for_text() {
             if adb shell cat "$window" 2>/dev/null | grep -Fq "$expected"; then
                 return 0
             fi
-            dismiss_system_anr && continue
+            dismiss_system_dialog && continue
         fi
         sleep 2
     done
