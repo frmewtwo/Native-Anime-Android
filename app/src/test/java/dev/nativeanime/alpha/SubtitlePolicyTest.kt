@@ -100,7 +100,7 @@ class SubtitlePolicyTest {
         assertEquals(SubtitleTrackRole.Standard, SubtitlePolicy.classifyRole("English", "en"))
         assertEquals(SubtitleTrackRole.Sdh, SubtitlePolicy.classifyRole("English (CC)", "en"))
         assertEquals(SubtitleTrackRole.Sdh, SubtitlePolicy.classifyRole("English SDH", "en"))
-        assertEquals(SubtitleTrackRole.Forced, SubtitlePolicy.classifyRole("English - Signs & Songs", "en"))
+        assertEquals(SubtitleTrackRole.SignsAndSongs, SubtitlePolicy.classifyRole("English - Signs & Songs", "en"))
         assertEquals(SubtitleTrackRole.Forced, SubtitlePolicy.classifyRole("English Forced", "en"))
     }
 

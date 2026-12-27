@@ -120,11 +120,51 @@ class PlaybackHotfixTest {
                 isExternalSubtitle = false,
             ),
         )
-        // Cross-origin external subtitle must not receive media headers.
-        assertFalse(
+        // Cross-origin HTTPS external subtitle may receive safe non-credential playback headers.
+        assertTrue(
             PlaybackHeaderPolicy.shouldAttachHeader(
                 headerName = "Referer",
                 headerValue = "https://provider.example/",
+                requestScheme = "https",
+                requestHost = "subs.other.example",
+                requestPort = 443,
+                mediaScheme = "https",
+                mediaHost = "manifest.example",
+                mediaPort = 443,
+                isExternalSubtitle = true,
+            ),
+        )
+        assertTrue(
+            PlaybackHeaderPolicy.shouldAttachHeader(
+                headerName = "User-Agent",
+                headerValue = "Still/1.0",
+                requestScheme = "https",
+                requestHost = "subs.other.example",
+                requestPort = 443,
+                mediaScheme = "https",
+                mediaHost = "manifest.example",
+                mediaPort = 443,
+                isExternalSubtitle = true,
+            ),
+        )
+        // Cross-origin external subtitle must NEVER receive Authorization or Cookie.
+        assertFalse(
+            PlaybackHeaderPolicy.shouldAttachHeader(
+                headerName = "Authorization",
+                headerValue = "Bearer secret",
+                requestScheme = "https",
+                requestHost = "subs.other.example",
+                requestPort = 443,
+                mediaScheme = "https",
+                mediaHost = "manifest.example",
+                mediaPort = 443,
+                isExternalSubtitle = true,
+            ),
+        )
+        assertFalse(
+            PlaybackHeaderPolicy.shouldAttachHeader(
+                headerName = "Cookie",
+                headerValue = "sid=secret",
                 requestScheme = "https",
                 requestHost = "subs.other.example",
                 requestPort = 443,
@@ -298,5 +338,44 @@ class PlaybackHotfixTest {
         val resolved = SubtitlePolicy.resolveMimeType(declaredFormat = sub.format, uriPath = "/subs/en-cc")
         assertEquals(MimeTypes.TEXT_VTT, resolved.mimeType)
         assertEquals("declared", resolved.source)
+    }
+
+    @Test
+    fun subtitleRolePreferenceRoundTripAndSelection() {
+        assertEquals("en:standard", SubtitlePolicy.encodePreference("en", "English"))
+        assertEquals("en:sdh", SubtitlePolicy.encodePreference("eng", "English [CC]"))
+        assertEquals("en:signs", SubtitlePolicy.encodePreference("en", "English Signs & Songs"))
+        assertEquals("en:forced", SubtitlePolicy.encodePreference("en", "English Forced"))
+        assertEquals("off", SubtitlePolicy.encodePreference("en", "English", disabled = true))
+
+        val tracks = listOf(
+            Triple("en", "English", true),
+            Triple("en", "English [CC]", false),
+            Triple("en", "English Signs & Songs", false),
+        )
+        assertEquals(1, SubtitlePolicy.selectPreferredTrackIndex(tracks, "en:sdh", textDisabled = false))
+        assertEquals(0, SubtitlePolicy.selectPreferredTrackIndex(tracks, "en:standard", textDisabled = false))
+        assertEquals(2, SubtitlePolicy.selectPreferredTrackIndex(tracks, "en:signs", textDisabled = false))
+        // Legacy code without role still works and prefers Standard.
+        assertEquals(0, SubtitlePolicy.selectPreferredTrackIndex(tracks, "en", textDisabled = false))
+        // Explicit "off" disables selection even if textDisabled flag is false.
+        assertNull(SubtitlePolicy.selectPreferredTrackIndex(tracks, "off", textDisabled = false))
+    }
+
+    @Test
+    fun mpvCaBundleExportProducesValidPem() {
+        val tempDir = kotlin.io.path.createTempDirectory("mpv-ca-test").toFile()
+        try {
+            val pemFile = MpvCaBundleExporter.export(tempDir, fingerprint = "test-fp-1")
+            org.junit.Assert.assertNotNull(pemFile)
+            val content = pemFile!!.readText(Charsets.UTF_8)
+            assertTrue(content.contains("-----BEGIN CERTIFICATE-----"))
+            assertTrue(content.contains("-----END CERTIFICATE-----"))
+            // Re-calling with same fingerprint reuses the existing file.
+            val cached = MpvCaBundleExporter.export(tempDir, fingerprint = "test-fp-1")
+            assertEquals(pemFile.absolutePath, cached?.absolutePath)
+        } finally {
+            tempDir.deleteRecursively()
+        }
     }
 }

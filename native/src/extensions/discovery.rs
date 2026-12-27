@@ -132,12 +132,10 @@ pub fn validate_and_filter_sources(
             }
         }
         if dropped_subs > 0 {
-            log::warn!(
-                "Dropped {} subtitle track(s) for provider={} reason={}",
-                dropped_subs,
-                provider_id,
-                last_drop_reason
-            );
+            let detail = crate::extensions::security::sanitize_log_message(&format!(
+                "Dropped {dropped_subs} subtitle track(s) for provider={provider_id} reason={last_drop_reason}"
+            ));
+            eprintln!("{detail}");
         }
         let canonical = url.to_string();
         if !seen_urls.insert(canonical.clone()) {
