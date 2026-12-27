@@ -124,6 +124,7 @@ private enum class PlayerSheetRoute {
     Quality,
     Engine,
     Episodes,
+    SubtitleStyle,
 }
 
 @OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3ExpressiveApi::class)
@@ -161,10 +162,17 @@ internal fun PlayerControlsOverlay(
     onToggleFullscreen: () -> Unit,
     onSelectEpisode: (Int) -> Unit,
     onSwitchToFallbackEngine: () -> Unit,
-    sourceCount: Int = 0,
-    onOpenSources: () -> Unit = {},
+    onTogglePlayback: () -> Unit,
+    pendingPlayRequested: Boolean,
+    hasSources: Boolean,
+    currentSource: ExtensionSourceOption?,
+    sourceSheetOpen: Boolean,
+    onModalChanged: (Boolean) -> Unit,
+    onOpenSources: () -> Unit,
 ) {
     val context = LocalContext.current
+    val subtitleStyle = LocalStillPlaybackPreferences.current.subtitleStyle
+    val preferences = remember(context.applicationContext) { StillPreferencesStore.get(context.applicationContext) }
     val palette = LocalStillPalette.current
     val hapticsEnabled = LocalStillHapticsEnabled.current
     val haptics = LocalHapticFeedback.current
@@ -175,6 +183,8 @@ internal fun PlayerControlsOverlay(
     val episode = episodes[currentIndex]
     val hasPrevious = currentIndex > 0
     val hasNext = currentIndex < episodes.lastIndex
+    val playRequested = snapshot.state != PlayerPlaybackState.Ended &&
+        (snapshot.playRequested || pendingPlayRequested)
     val safeSeekSec = seekIntervalSeconds.coerceIn(5, 60)
     val seekDeltaMs = safeSeekSec * 1000L
 
@@ -223,13 +233,16 @@ internal fun PlayerControlsOverlay(
 
     val edgeInsetPx = with(LocalDensity.current) { 24.dp.toPx() }
     val touchSlopPx = with(LocalDensity.current) { 12.dp.toPx() }
-    val chromeVisible = controlsVisible && !locked
+    val modalOpen = activeSheet != null || sourceSheetOpen
+    LaunchedEffect(modalOpen) { onModalChanged(modalOpen) }
+    val chromeVisible = controlsVisible && !locked && !modalOpen
     val isSmokeBuild = remember(context) { context.packageName.endsWith(".smoke") }
 
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
-            .pointerInput(locked, doubleTapSeekEnabled, snapshot.seekable, safeSeekSec) {
+            .pointerInput(locked, modalOpen, doubleTapSeekEnabled, snapshot.seekable, safeSeekSec) {
+                if (modalOpen) return@pointerInput
                 detectTapGestures(
                     onTap = {
                         if (locked) onFeedback("Player locked") else onToggleControls()
@@ -266,14 +279,14 @@ internal fun PlayerControlsOverlay(
                             }
                             else -> {
                                 onUserInteraction()
-                                transport.togglePlayPause()
+                                onTogglePlayback()
                             }
                         }
                     },
                 )
             }
-            .pointerInput(locked, brightnessGestureEnabled, volumeGestureEnabled) {
-                if (locked || (!brightnessGestureEnabled && !volumeGestureEnabled)) return@pointerInput
+            .pointerInput(locked, modalOpen, brightnessGestureEnabled, volumeGestureEnabled) {
+                if (locked || modalOpen || (!brightnessGestureEnabled && !volumeGestureEnabled)) return@pointerInput
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = true)
                     val width = size.width.toFloat()
@@ -323,7 +336,7 @@ internal fun PlayerControlsOverlay(
                 }
             },
     ) {
-        val compact = maxWidth < 560.dp
+        val compact = !isFullscreen || maxWidth < 560.dp
         val narrow = maxWidth < 360.dp
         val edgePadding: Dp = when {
             narrow -> 10.dp
@@ -373,7 +386,7 @@ internal fun PlayerControlsOverlay(
                 .safeDrawingPadding()
                 .padding(horizontal = edgePadding, vertical = if (compact) 10.dp else 8.dp),
         ) {
-            // Top bar: Back, Title/Episode info, Quality/Tracks/Options.
+            // Keep title and source controls within the display cutout insets.
             AnimatedVisibility(
                 visible = chromeVisible,
                 modifier = Modifier
@@ -411,7 +424,7 @@ internal fun PlayerControlsOverlay(
                         val displayEpNum = episode.number.takeIf { it > 0 } ?: (currentIndex + 1)
                         val primaryHeading = animeTitle.ifBlank { episode.title }
                         val secondarySub = if (animeTitle.isNotBlank() && !animeTitle.equals(episode.title, ignoreCase = true)) {
-                            "E$displayEpNum · ${episode.title}"
+                            "Episode $displayEpNum · ${episode.title}"
                         } else {
                             "Episode $displayEpNum of ${episodes.size}"
                         }
@@ -435,38 +448,26 @@ internal fun PlayerControlsOverlay(
                                 )
                             }
                             BasicText(
-                                text = secondarySub,
+                                text = if (compact && currentSource != null) {
+                                    "Episode $displayEpNum · ${currentSource.providerName}"
+                                } else secondarySub,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                                 style = TextStyle(color = PlayerMuted, fontSize = 12.sp),
                             )
                         }
 
-                        if (snapshot.qualityOptions.isNotEmpty() || snapshot.activeQualityLabel != null) {
+                        if (hasSources && !compact && currentSource != null) {
                             TopPillButton(
-                                icon = AlphaIcon.HighQuality,
-                                label = snapshot.activeQualityLabel ?: "Auto",
-                                description = "Video quality",
-                                onClick = {
-                                    onUserInteraction()
-                                    activeSheet = PlayerSheetRoute.Quality
-                                },
+                                icon = AlphaIcon.Layers,
+                                label = currentSource.providerName,
+                                description = "Sources",
+                                onClick = onOpenSources,
                             )
-                        }
-
-                        RoundIconButton(
-                            description = "Captions",
-                            onClick = {
-                                onUserInteraction()
-                                tracksKind = PlayerTrackKind.Text
-                                activeSheet = PlayerSheetRoute.Tracks
-                            },
-                        ) {
-                            StillIcon(
-                                icon = if (snapshot.textDisabled) AlphaIcon.SubtitlesOff else AlphaIcon.Captions,
-                                tint = PlayerInk,
-                                modifier = Modifier.size(21.dp),
-                            )
+                        } else if (hasSources) {
+                            RoundIconButton(description = "Sources", onClick = onOpenSources) {
+                                StillIcon(AlphaIcon.Layers, PlayerInk, Modifier.size(20.dp))
+                            }
                         }
 
                         RoundIconButton(
@@ -553,7 +554,7 @@ internal fun PlayerControlsOverlay(
             // Center state (error / loading / Play-Pause + seek buttons).
             val isBuffering = snapshot.state == PlayerPlaybackState.Buffering
             val showStandaloneStatus = !chromeVisible &&
-                !locked &&
+                !locked && !modalOpen &&
                 snapshot.errorMessage == null &&
                 (!videoReady || isBuffering)
 
@@ -564,7 +565,7 @@ internal fun PlayerControlsOverlay(
                 contentAlignment = Alignment.Center,
             ) {
                 AnimatedVisibility(
-                    visible = snapshot.errorMessage != null,
+                    visible = snapshot.errorMessage != null && !modalOpen && !locked,
                     enter = if (effectiveMotion) fadeIn(tween(180)) + scaleIn(initialScale = 0.94f) else EnterTransition.None,
                     exit = if (effectiveMotion) fadeOut(tween(140)) else ExitTransition.None,
                 ) {
@@ -576,7 +577,6 @@ internal fun PlayerControlsOverlay(
                             .widthIn(max = 380.dp)
                             .clip(RoundedCornerShape(18.dp))
                             .background(PlayerBadgeFill)
-                            .border(1.dp, palette.error.copy(alpha = 0.35f), RoundedCornerShape(18.dp))
                             .padding(horizontal = 20.dp, vertical = 16.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -595,17 +595,16 @@ internal fun PlayerControlsOverlay(
                             text = snapshot.errorMessage.orEmpty(),
                             style = TextStyle(color = PlayerMuted, fontSize = 13.sp, textAlign = TextAlign.Center),
                         )
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            SheetPillButton(text = "Retry", selected = !offerMpvSwitch) {
-                                transport.retry()
+                            SheetPillButton(text = "Retry", selected = true) { transport.retry() }
+                            if (hasSources) {
+                                SheetPillButton(text = "Change source", selected = false, onClick = onOpenSources)
                             }
                             if (offerMpvSwitch) {
-                                SheetPillButton(text = "Switch to libmpv", selected = true) {
-                                    onSwitchToFallbackEngine()
-                                }
+                                SheetPillButton(text = "Try libmpv", selected = false, onClick = onSwitchToFallbackEngine)
                             }
                         }
                     }
@@ -629,7 +628,7 @@ internal fun PlayerControlsOverlay(
                 ) {
                     val playInteraction = remember { MutableInteractionSource() }
                     val playCorner by animateDpAsState(
-                        targetValue = if (snapshot.isPlaying) 22.dp else 36.dp,
+                        targetValue = if (playRequested) 21.dp else 32.dp,
                         animationSpec = if (effectiveMotion) StillMotion.dpSpatial else tween(0),
                         label = "Play pause corner morph",
                     )
@@ -638,14 +637,15 @@ internal fun PlayerControlsOverlay(
                         verticalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
                         AnimatedVisibility(
-                            visible = !videoReady || snapshot.state == PlayerPlaybackState.Ended,
+                            visible = !videoReady || isBuffering || snapshot.state == PlayerPlaybackState.Ended,
                             enter = if (effectiveMotion) fadeIn(tween(160)) else EnterTransition.None,
                             exit = if (effectiveMotion) fadeOut(tween(160)) else ExitTransition.None,
                         ) {
                             val message = when {
                                 snapshot.state == PlayerPlaybackState.Ended -> "Episode ended"
                                 !snapshot.loadingStage.isNullOrBlank() -> snapshot.loadingStage
-                                else -> "Loading video…"
+                                isBuffering && videoReady -> "Buffering"
+                                else -> "Preparing video"
                             }
                             PlayerStatusBadge(
                                 text = message,
@@ -655,7 +655,7 @@ internal fun PlayerControlsOverlay(
 
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(if (compact) 28.dp else 64.dp),
+                            horizontalArrangement = Arrangement.spacedBy(if (compact) 18.dp else 34.dp),
                         ) {
                             if (snapshot.seekable) {
                                 SeekStepButton(
@@ -675,7 +675,7 @@ internal fun PlayerControlsOverlay(
 
                             Box(
                                 modifier = Modifier
-                                    .size(72.dp)
+                                    .size(64.dp)
                                     .stillSpringPress(playInteraction, pressedScale = 0.89f)
                                     .clip(RoundedCornerShape(playCorner))
                                     .background(palette.accent)
@@ -688,37 +688,30 @@ internal fun PlayerControlsOverlay(
                                         if (hapticsEnabled) {
                                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                         }
-                                        transport.togglePlayPause()
+                                        onTogglePlayback()
                                     }
                                     .semantics {
-                                        contentDescription = if (snapshot.isPlaying) "Pause" else "Play"
+                                        contentDescription = if (playRequested) "Pause" else "Play"
                                     },
                                 contentAlignment = Alignment.Center,
                             ) {
-                                if (isBuffering && videoReady) {
-                                    LoadingIndicator(
-                                        modifier = Modifier.size(32.dp),
-                                        color = palette.onAccent,
+                                AnimatedContent(
+                                    targetState = playRequested,
+                                    transitionSpec = {
+                                        if (effectiveMotion) {
+                                            (fadeIn(tween(120)) + scaleIn(initialScale = 0.84f)) togetherWith
+                                                (fadeOut(tween(90)) + scaleOut(targetScale = 0.84f))
+                                        } else {
+                                            EnterTransition.None togetherWith ExitTransition.None
+                                        }
+                                    },
+                                    label = "Play pause",
+                                ) { playing ->
+                                    StillIcon(
+                                        icon = if (playing) AlphaIcon.Pause else AlphaIcon.Play,
+                                        tint = palette.onAccent,
+                                        modifier = Modifier.size(27.dp),
                                     )
-                                } else {
-                                    AnimatedContent(
-                                        targetState = snapshot.isPlaying,
-                                        transitionSpec = {
-                                            if (effectiveMotion) {
-                                                (fadeIn(tween(150)) + scaleIn(initialScale = 0.78f)) togetherWith
-                                                    (fadeOut(tween(110)) + scaleOut(targetScale = 0.78f))
-                                            } else {
-                                                EnterTransition.None togetherWith ExitTransition.None
-                                            }
-                                        },
-                                        label = "Play pause icon morph",
-                                    ) { playing ->
-                                        StillIcon(
-                                            icon = if (playing) AlphaIcon.Pause else AlphaIcon.Play,
-                                            tint = palette.onAccent,
-                                            modifier = Modifier.size(30.dp),
-                                        )
-                                    }
                                 }
                             }
 
@@ -750,7 +743,7 @@ internal fun PlayerControlsOverlay(
                         snapshot.state == PlayerPlaybackState.Ended -> "Episode ended"
                         !snapshot.loadingStage.isNullOrBlank() -> snapshot.loadingStage
                         videoReady -> "Buffering…"
-                        else -> "Loading video…"
+                        else -> "Preparing video"
                     }
                     PlayerStatusBadge(
                         text = message,
@@ -860,11 +853,7 @@ internal fun PlayerControlsOverlay(
                         )
                     }
 
-                    val openOptions: () -> Unit = {
-                        onUserInteraction()
-                        activeSheet = PlayerSheetRoute.Options
-                    }
-                    val openAudio: () -> Unit = {
+                    val openTracks: () -> Unit = {
                         onUserInteraction()
                         tracksKind = PlayerTrackKind.Audio
                         activeSheet = PlayerSheetRoute.Tracks
@@ -873,157 +862,38 @@ internal fun PlayerControlsOverlay(
                         onUserInteraction()
                         activeSheet = PlayerSheetRoute.Episodes
                     }
-                    val cycleFit: () -> Unit = {
-                        onUserInteraction()
-                        val entries = PlayerFitMode.entries
-                        val next = entries[(entries.indexOf(fitMode) + 1) % entries.size]
-                        onSetFitMode(next)
-                        onFeedback("Fit: ${next.label}")
-                    }
+                    val fullscreenLabel = if (isFullscreen) "Exit fullscreen" else "Fullscreen"
+                    val fullscreenIcon = if (isFullscreen) AlphaIcon.FullscreenExit else AlphaIcon.Fullscreen
+                    val episodesIcon: @Composable () -> Unit = { StillIcon(AlphaIcon.List, PlayerInk, Modifier.size(20.dp)) }
+                    val audioIcon: @Composable () -> Unit = { StillIcon(AlphaIcon.Captions, PlayerInk, Modifier.size(20.dp)) }
+                    val nextIcon: @Composable () -> Unit = { StillIcon(AlphaIcon.Next, PlayerInk, Modifier.size(20.dp)) }
+                    val expandIcon: @Composable () -> Unit = { StillIcon(fullscreenIcon, PlayerInk, Modifier.size(20.dp)) }
 
                     if (compact) {
-                        Row(
-                            Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            CompactToolButton(
-                                label = "Lock",
-                                description = "Lock player",
-                                modifier = Modifier.weight(1f),
-                                onClick = {
-                                    onToggleLock()
-                                    onFeedback("Player locked")
-                                },
-                                icon = { StillIcon(AlphaIcon.Lock, PlayerInk, Modifier.size(18.dp)) },
-                            )
-                            CompactToolButton(
-                                label = formatPlaybackSpeed(snapshot.speed),
-                                description = "Playback speed and options",
-                                modifier = Modifier.weight(1f),
-                                onClick = openOptions,
-                                icon = { StillIcon(AlphaIcon.Speed, PlayerInk, Modifier.size(18.dp)) },
-                            )
-                            if (hasPrevious) {
-                                CompactToolButton(
-                                    label = "Previous",
-                                    modifier = Modifier.weight(1f),
-                                    onClick = { onSelectEpisode(currentIndex - 1) },
-                                    icon = { StillIcon(AlphaIcon.Previous, PlayerInk, Modifier.size(18.dp)) },
-                                )
-                            }
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            CompactToolButton("Episodes", Modifier.weight(1f), onClick = openEpisodes, icon = episodesIcon)
+                            CompactToolButton("Audio & CC", Modifier.weight(1f), "Audio and subtitles", openTracks, audioIcon)
                             if (hasNext) {
-                                CompactToolButton(
-                                    label = "Next",
-                                    modifier = Modifier.weight(1f),
-                                    onClick = { onSelectEpisode(currentIndex + 1) },
-                                    icon = { StillIcon(AlphaIcon.Next, PlayerInk, Modifier.size(18.dp)) },
-                                )
+                                CompactToolButton("Next", Modifier.weight(1f), onClick = { onSelectEpisode(currentIndex + 1) }, icon = nextIcon)
                             }
                             CompactToolButton(
-                                label = "Audio",
-                                modifier = Modifier.weight(1f),
-                                onClick = openAudio,
-                                icon = { StillIcon(AlphaIcon.Audio, PlayerInk, Modifier.size(18.dp)) },
-                            )
-                            CompactToolButton(
-                                label = "Episodes",
-                                modifier = Modifier.weight(1f),
-                                onClick = openEpisodes,
-                                icon = { StillIcon(AlphaIcon.List, PlayerInk, Modifier.size(18.dp)) },
-                            )
-                            CompactToolButton(
-                                label = fitMode.label,
-                                description = "Screen fit mode",
-                                modifier = Modifier.weight(1f),
-                                onClick = cycleFit,
-                                icon = { StillIcon(AlphaIcon.FitScreen, PlayerInk, Modifier.size(18.dp)) },
-                            )
-                            CompactToolButton(
-                                label = if (isFullscreen) "Exit" else "Full",
-                                description = if (isFullscreen) "Exit fullscreen" else "Fullscreen",
-                                modifier = Modifier.weight(1f),
-                                onClick = onToggleFullscreen,
-                                icon = {
-                                    StillIcon(
-                                        if (isFullscreen) AlphaIcon.FullscreenExit else AlphaIcon.Fullscreen,
-                                        PlayerInk,
-                                        Modifier.size(18.dp),
-                                    )
-                                },
+                                if (isFullscreen) "Exit" else "Fullscreen",
+                                Modifier.weight(1f), fullscreenLabel, onToggleFullscreen, expandIcon,
                             )
                         }
                     } else {
                         Row(
                             Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            ToolButton(
-                                label = "Lock",
-                                description = "Lock player",
-                                compact = false,
-                                onClick = {
-                                    onToggleLock()
-                                    onFeedback("Player locked")
-                                },
-                                icon = { StillIcon(AlphaIcon.Lock, PlayerInk, Modifier.size(20.dp)) },
-                            )
-                            ToolButton(
-                                label = formatPlaybackSpeed(snapshot.speed),
-                                description = "Playback speed and options",
-                                compact = false,
-                                onClick = openOptions,
-                                icon = { StillIcon(AlphaIcon.Speed, PlayerInk, Modifier.size(20.dp)) },
-                            )
-                            if (hasPrevious) {
-                                ToolButton(
-                                    label = "Previous",
-                                    compact = false,
-                                    onClick = { onSelectEpisode(currentIndex - 1) },
-                                    icon = { StillIcon(AlphaIcon.Previous, PlayerInk, Modifier.size(20.dp)) },
-                                )
-                            }
-                            if (hasNext) {
-                                ToolButton(
-                                    label = "Next",
-                                    compact = false,
-                                    onClick = { onSelectEpisode(currentIndex + 1) },
-                                    icon = { StillIcon(AlphaIcon.Next, PlayerInk, Modifier.size(20.dp)) },
-                                )
-                            }
+                            ToolButton("Episodes", compact = false, onClick = openEpisodes, icon = episodesIcon)
+                            ToolButton("Audio & subtitles", compact = false, description = "Audio and subtitles", onClick = openTracks, icon = audioIcon)
                             Spacer(Modifier.weight(1f))
-                            ToolButton(
-                                label = "Audio",
-                                compact = false,
-                                onClick = openAudio,
-                                icon = { StillIcon(AlphaIcon.Audio, PlayerInk, Modifier.size(20.dp)) },
-                            )
-                            ToolButton(
-                                label = "Episodes",
-                                compact = false,
-                                onClick = openEpisodes,
-                                icon = { StillIcon(AlphaIcon.List, PlayerInk, Modifier.size(20.dp)) },
-                            )
-                            ToolButton(
-                                label = fitMode.label,
-                                description = "Screen fit mode",
-                                compact = false,
-                                onClick = cycleFit,
-                                icon = { StillIcon(AlphaIcon.FitScreen, PlayerInk, Modifier.size(20.dp)) },
-                            )
-                            ToolButton(
-                                label = if (isFullscreen) "Exit" else "Fullscreen",
-                                description = if (isFullscreen) "Exit fullscreen" else "Fullscreen",
-                                compact = false,
-                                onClick = onToggleFullscreen,
-                                icon = {
-                                    StillIcon(
-                                        if (isFullscreen) AlphaIcon.FullscreenExit else AlphaIcon.Fullscreen,
-                                        PlayerInk,
-                                        Modifier.size(20.dp),
-                                    )
-                                },
-                            )
+                            if (hasNext) {
+                                ToolButton("Next", compact = false, onClick = { onSelectEpisode(currentIndex + 1) }, icon = nextIcon)
+                            }
+                            RoundIconButton(fullscreenLabel, onToggleFullscreen, expandIcon)
                         }
                     }
                 }
@@ -1050,11 +920,18 @@ internal fun PlayerControlsOverlay(
                 },
                 onOpenQuality = { activeSheet = PlayerSheetRoute.Quality },
                 onOpenEngine = { activeSheet = PlayerSheetRoute.Engine },
-                sourceCount = sourceCount,
-                onOpenSources = {
+                onOpenSubtitleStyle = { activeSheet = PlayerSheetRoute.SubtitleStyle },
+                onLock = {
                     activeSheet = null
-                    onOpenSources()
+                    onToggleLock()
+                    onFeedback("Player locked")
                 },
+                onPrevious = if (hasPrevious) {
+                    {
+                        activeSheet = null
+                        onSelectEpisode(currentIndex - 1)
+                    }
+                } else null,
                 onDismiss = { activeSheet = null },
             )
         }
@@ -1080,6 +957,12 @@ internal fun PlayerControlsOverlay(
                 onDismiss = { activeSheet = null },
             )
         }
+        PlayerSheetRoute.SubtitleStyle -> PlayerSubtitleStyleSheet(
+            style = subtitleStyle,
+            onChange = preferences::setSubtitleStyle,
+            onDismiss = { activeSheet = PlayerSheetRoute.Options },
+        )
+
         PlayerSheetRoute.Quality -> {
             PlayerQualitySheet(
                 snapshot = snapshot,
@@ -1465,8 +1348,10 @@ private fun TopPillButton(
         StillIcon(icon, PlayerInk, Modifier.size(16.dp))
         BasicText(
             text = label,
+            modifier = Modifier.widthIn(max = 104.dp),
             style = TextStyle(color = PlayerInk, fontSize = 12.sp, fontWeight = FontWeight.SemiBold),
             maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }
@@ -1655,7 +1540,7 @@ private fun PlayerStatusBadge(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(7.dp),
     ) {
-        if (showSpinner) {
+        if (showSpinner && LocalStillMotionEnabled.current) {
             LoadingIndicator(
                 modifier = Modifier.size(16.dp),
                 color = palette.accent,
@@ -1704,11 +1589,10 @@ private fun SheetPillButton(
     val tint = if (selected) palette.onAccent else palette.ink
     Box(
         modifier = Modifier
-            .heightIn(min = 44.dp)
+            .heightIn(min = 48.dp)
             .stillSpringPress(interaction, pressedScale = 0.95f)
             .clip(RoundedCornerShape(14.dp))
             .background(background)
-            .border(1.dp, if (selected) palette.accent else palette.border, RoundedCornerShape(14.dp))
             .clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = onClick)
             .semantics { this.selected = selected }
             .padding(horizontal = 16.dp),
@@ -1734,8 +1618,9 @@ internal fun PlayerOptionsSheet(
     onSelectFit: (PlayerFitMode) -> Unit,
     onOpenQuality: () -> Unit,
     onOpenEngine: () -> Unit,
-    sourceCount: Int = 0,
-    onOpenSources: () -> Unit = {},
+    onOpenSubtitleStyle: () -> Unit,
+    onLock: () -> Unit,
+    onPrevious: (() -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
     val palette = LocalStillPalette.current
@@ -1796,7 +1681,6 @@ internal fun PlayerOptionsSheet(
                 title = "Playback engine",
                 value = buildString {
                     append(snapshot.engine.label)
-                    snapshot.decoderName?.takeIf { it.isNotBlank() }?.let { append(" · $it") }
                     if (!mpvAvailable && enginePreference == PlayerEnginePreference.Auto) {
                         append(" (default)")
                     }
@@ -1804,13 +1688,46 @@ internal fun PlayerOptionsSheet(
                 onClick = onOpenEngine,
             )
 
-            if (sourceCount > 0) {
-                SheetActionSummaryRow(
-                    icon = AlphaIcon.Layers,
-                    title = "Playback sources",
-                    value = if (sourceCount == 1) "1 source available" else "$sourceCount sources available",
-                    onClick = onOpenSources,
-                )
+            SheetActionSummaryRow(AlphaIcon.Captions, "Subtitle appearance", "", onOpenSubtitleStyle)
+            SheetActionSummaryRow(AlphaIcon.Lock, "Lock screen", "", onLock)
+            if (onPrevious != null) {
+                SheetActionSummaryRow(AlphaIcon.Previous, "Previous episode", "", onPrevious)
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun PlayerSubtitleStyleSheet(
+    style: SubtitleStyleConfig,
+    onChange: (SubtitleStyleConfig) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val palette = LocalStillPalette.current
+    AlphaSheet(onDismiss = onDismiss, blur = false) {
+        SheetHeader("Subtitle appearance", onDismiss)
+        Column(
+            Modifier.fillMaxWidth().heightIn(max = 360.dp).verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            BasicText("Size", style = TextStyle(color = palette.muted, fontSize = 13.sp))
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                SubtitleSizePreset.entries.forEach { size ->
+                    SheetPillButton(size.label, style.size == size) { onChange(style.copy(size = size)) }
+                }
+            }
+            BasicText("Color", style = TextStyle(color = palette.muted, fontSize = 13.sp))
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                SubtitleColorPreset.entries.forEach { color ->
+                    SheetPillButton(color.label, style.color == color) { onChange(style.copy(color = color)) }
+                }
+            }
+            BasicText("Edge", style = TextStyle(color = palette.muted, fontSize = 13.sp))
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                SubtitleEdgePreset.entries.forEach { edge ->
+                    SheetPillButton(edge.label, style.edge == edge) { onChange(style.copy(edge = edge)) }
+                }
             }
         }
     }
@@ -1831,7 +1748,6 @@ private fun SheetActionSummaryRow(
             .stillSpringPress(interaction, pressedScale = 0.98f)
             .clip(RoundedCornerShape(14.dp))
             .background(palette.surfaceHigh)
-            .border(1.dp, palette.border, RoundedCornerShape(14.dp))
             .clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -1843,12 +1759,14 @@ private fun SheetActionSummaryRow(
                 text = title,
                 style = TextStyle(color = palette.ink, fontSize = 14.5.sp, fontWeight = FontWeight.Medium),
             )
-            BasicText(
-                text = value,
-                style = TextStyle(color = palette.muted, fontSize = 12.sp),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            if (value.isNotBlank()) {
+                BasicText(
+                    text = value,
+                    style = TextStyle(color = palette.muted, fontSize = 12.sp),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
         StillIcon(AlphaIcon.Right, palette.muted, Modifier.size(18.dp))
     }

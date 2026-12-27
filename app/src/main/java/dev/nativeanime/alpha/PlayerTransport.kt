@@ -56,6 +56,7 @@ internal data class PlayerPlaybackSnapshot(
     val errorKind: PlayerErrorKind = PlayerErrorKind.None,
     val loadingStage: String? = null,
     val isFallbackEligible: Boolean = false,
+    val playRequested: Boolean = false,
 ) {
     val audioTracks: List<PlayerTrackOption>
         get() = tracks.filter { it.kind == PlayerTrackKind.Audio }

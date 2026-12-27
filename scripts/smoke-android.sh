@@ -12,6 +12,7 @@ cleanup() {
     if [ -n "$logcat_pid" ]; then kill "$logcat_pid" 2>/dev/null || true; fi
     rm -rf "$scratch"
     adb shell settings put system user_rotation 0 2>/dev/null || true
+    adb shell settings put system font_scale 1.0 2>/dev/null || true
     adb shell settings put global window_animation_scale 0.0 2>/dev/null || true
     adb shell settings put global transition_animation_scale 0.0 2>/dev/null || true
     adb shell settings put global animator_duration_scale 0.0 2>/dev/null || true
@@ -343,8 +344,8 @@ wait_for_text 'text="Media3 ExoPlayer caption received"'
 verify_video_motion media3
 capture player
 
-ensure_controls 'text="Audio"'
-tap_text Audio
+ensure_controls 'content-desc="Audio and subtitles"'
+tap_text 'Audio and subtitles'
 wait_for_text 'content-desc="Close"'
 tap_text Close
 verify_seek
@@ -368,7 +369,7 @@ for rotation in 1 2; do
     ensure_controls 'content-desc="Fullscreen"'
     tap_text Fullscreen
     ensure_controls 'content-desc="Exit fullscreen"'
-    wait_for_text 'text="Synthetic episode 1"'
+    wait_for_text 'Synthetic episode 1'
     if [ "$rotation" -eq 1 ]; then capture player-landscape; fi
     tap_text 'Exit fullscreen'
     ensure_controls 'content-desc="Fullscreen"'
@@ -383,11 +384,18 @@ ensure_controls 'content-desc="Play"'
 test "$(playback_position)" = "$before_rotation"
 test "$(prepare_count)" -eq "$before_prepares"
 report_pass 'A background and foreground round trip retained the paused episode and engine.'
+adb shell settings put system font_scale 1.30
+ensure_controls 'content-desc="Audio and subtitles"'
+capture player-large-text
+adb shell settings put system font_scale 1.0
+ensure_controls 'content-desc="Play"'
+test "$(playback_position)" = "$before_rotation"
+test "$(prepare_count)" -eq "$before_prepares"
 tap_text Play
 
 ensure_controls 'text="Next"'
 tap_text Next
-wait_for_text 'text="Synthetic episode 2"'
+ensure_controls 'Synthetic episode 2'
 wait_for_text 'text="Media3 ExoPlayer caption received"'
 capture player-episode2
 report_pass 'Media3 displayed moving video and received WebVTT cues from the synthetic fixture, exposed audio controls, sought and switched episodes.'
@@ -395,6 +403,7 @@ report_pass 'Media3 displayed moving video and received WebVTT cues from the syn
 ensure_controls 'content-desc="Options"'
 tap_text Options
 wait_for_text 'text="Playback engine"'
+capture player-options
 tap_text 'Playback engine'
 wait_for_text 'text="libmpv (compatibility)"'
 capture player-engine-sheet
@@ -402,7 +411,7 @@ tap_text 'libmpv (compatibility)'
 wait_for_text 'text="libmpv (compatibility) video output ready"'
 wait_for_text 'text="libmpv (compatibility) caption received"'
 verify_video_motion libmpv
-wait_for_text 'text="Synthetic episode 2"'
+ensure_controls 'Synthetic episode 2'
 capture player-libmpv
 verify_seek
 report_pass 'Native LGPL libmpv displayed moving video and received WebVTT cues from the same synthetic episode, and sought accurately on 16 KiB Android.'

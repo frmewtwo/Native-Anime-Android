@@ -4,6 +4,7 @@ import androidx.media3.common.MimeTypes
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import uniffi.native_anime_core.AudioVariant
 import uniffi.native_anime_core.ExtensionException
@@ -142,6 +143,46 @@ class ExtensionPolicyTest {
         assertEquals("ext.b", playable[0].extensionProviderId)
         assertEquals(true, playable[0].isPlayableNatively)
         assertNull(playable[0].providerEpisodeId)
+    }
+
+    @Test
+    fun availabilityReturnsFastProviderWhilePreferredProviderIsWaiting() = kotlinx.coroutines.runBlocking {
+        val slowStarted = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val slowCancelled = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val gateway = object : ProviderCatalog.ExtensionGateway {
+            override suspend fun listEnabledProviders() = listOf("slow" to "Slow", "fast" to "Fast")
+
+            override suspend fun loadEpisodes(
+                providerId: String,
+                anime: uniffi.native_anime_core.Details,
+            ): Result<List<uniffi.native_anime_core.ExtensionEpisode>> {
+                if (providerId == "slow") {
+                    slowStarted.complete(Unit)
+                    try {
+                        kotlinx.coroutines.awaitCancellation()
+                    } finally {
+                        slowCancelled.complete(Unit)
+                    }
+                }
+                slowStarted.await()
+                return Result.success(listOf(uniffi.native_anime_core.ExtensionEpisode(
+                    id = "episode-1",
+                    number = 1u,
+                    title = "Pilot",
+                    thumbnailUrl = null,
+                    hasSub = true,
+                    hasDub = false,
+                    releaseInfo = null,
+                )))
+            }
+        }
+
+        val result = kotlinx.coroutines.withTimeout(2_000) {
+            ProviderCatalog.loadAnimeAvailability(sampleAnime(), gateway, preferredProviderId = "slow")
+        }
+
+        assertEquals("fast", result.activeProviderId)
+        assertTrue(slowCancelled.isCompleted)
     }
 
     @Test

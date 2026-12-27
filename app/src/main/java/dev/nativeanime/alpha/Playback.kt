@@ -257,6 +257,10 @@ internal class Media3PlayerTransport(
         snapshot = snapshot.copy(state = state, loadingStage = stage)
     }
 
+    fun updatePlayRequest(value: Boolean) {
+        snapshot = snapshot.copy(playRequested = value)
+    }
+
     fun updatePlaying(isPlaying: Boolean) {
         snapshot = snapshot.copy(isPlaying = isPlaying)
     }
@@ -654,7 +658,6 @@ internal fun PlaybackScreen(session: PlaybackSession, titleLogo: String? = null,
     val activity = LocalActivity.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val playbackPrefs = LocalStillPlaybackPreferences.current
-    val themeConfig = LocalStillThemeConfig.current
     val database = remember(context.applicationContext) {
         StillDatabase.get(context.applicationContext)
     }
@@ -681,6 +684,7 @@ internal fun PlaybackScreen(session: PlaybackSession, titleLogo: String? = null,
     val episode = episodes[safeIndex]
     val resizeMode = fitMode.toResizeMode()
     var sourceSheetOpen by rememberSaveable { mutableStateOf(false) }
+    var playerModalOpen by remember { mutableStateOf(false) }
     var controlsVisible by rememberSaveable { mutableStateOf(true) }
     var locked by rememberSaveable { mutableStateOf(false) }
     var interactionNonce by remember { mutableIntStateOf(0) }
@@ -843,11 +847,12 @@ internal fun PlaybackScreen(session: PlaybackSession, titleLogo: String? = null,
         firstFrameRendered,
         locked,
         scrubbing,
+        playerModalOpen,
         interactionNonce,
         autoHideMs,
     ) {
         val touchExploration = accessibilityManager?.isTouchExplorationEnabled == true
-        if (!controlsVisible || locked || scrubbing || hasError ||
+        if (!controlsVisible || locked || scrubbing || playerModalOpen || hasError ||
             !isPlaying || playbackState != PlayerPlaybackState.Ready || (!firstFrameRendered && activeEngineKind == PlayerEngineKind.Media3) || touchExploration
         ) {
             return@LaunchedEffect
@@ -927,7 +932,7 @@ internal fun PlaybackScreen(session: PlaybackSession, titleLogo: String? = null,
             volumeGestureEnabled = playbackPrefs.volumeGestureEnabled,
             enginePreference = request.enginePreference,
             mpvAvailable = mpvAvailable,
-            blur = themeConfig.blurEnabled,
+            blur = false,
             feedbackMessage = feedbackMessage,
             feedbackNonce = feedbackNonce,
             onToggleControls = {
@@ -1009,7 +1014,12 @@ internal fun PlaybackScreen(session: PlaybackSession, titleLogo: String? = null,
                 bumpInteraction()
                 switchEngine(PlayerEngineKind.LibMpv, true)
             },
-            sourceCount = availableSources.size,
+            onTogglePlayback = ::togglePlayback,
+            pendingPlayRequested = pendingPlayRequested,
+            hasSources = episode.extensionProviderId != null,
+            currentSource = availableSources.firstOrNull { it.id == selectedSourceId },
+            sourceSheetOpen = sourceSheetOpen,
+            onModalChanged = { playerModalOpen = it },
             onOpenSources = {
                 bumpInteraction()
                 sourceSheetOpen = true
@@ -1020,15 +1030,15 @@ internal fun PlaybackScreen(session: PlaybackSession, titleLogo: String? = null,
             SourceSelectorSheet(
                 sources = availableSources,
                 selectedId = selectedSourceId,
-                blurEnabled = themeConfig.blurEnabled,
+                providers = sourceProviders,
+                outcomes = sourceOutcomes,
+                loading = findingSources,
                 onSelect = { chosen ->
                     sourceSheetOpen = false
                     selectSource(chosen)
                 },
-                onRetry = {
-                    sourceSheetOpen = false
-                    retryResolution()
-                },
+                onTryProvider = ::tryProvider,
+                onRetry = ::retryResolution,
                 onDismiss = { sourceSheetOpen = false },
             )
         }

@@ -38,6 +38,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.native_anime_core.CatalogException
+import uniffi.native_anime_core.ProviderDiscoveryOutcome
 
 @OptIn(UnstableApi::class)
 internal class PlaybackSession(
@@ -60,12 +61,13 @@ internal class PlaybackSession(
     private var forceSourceRefresh = false
     private var fallbackAttemptedForEpisode = false
     private var providerPreference = restored?.getString("provider")
+    private var explicitProviderId: String? = null
     private var requestedPosition = restored?.takeIf { it.containsKey("position") }?.getLong("position")
     private var speed = restored?.getFloat("speed", 1f) ?: 1f
     private var preferAudio: String? = restored?.getString("audio")
     private var preferText: String? = restored?.getString("text")
     private var textDisabled = restored?.getBoolean("textDisabled") ?: false
-    private var userPlayIntent = restored?.getBoolean("play", true) ?: true
+    private var userPlayIntent by mutableStateOf(restored?.getBoolean("play", true) ?: true)
     private val currentEpisode get() = request.episodes[index]
 
     var orientationOverride: Int? = restored?.takeIf { it.containsKey("orientation") }?.getInt("orientation")
@@ -85,6 +87,12 @@ internal class PlaybackSession(
     var availableSources by mutableStateOf<List<ExtensionSourceOption>>(emptyList())
         private set
     var selectedSourceId by mutableStateOf<String?>(null)
+        private set
+    var sourceProviders by mutableStateOf<List<Pair<String, String>>>(emptyList())
+        private set
+    var sourceOutcomes by mutableStateOf<Map<String, ProviderDiscoveryOutcome>>(emptyMap())
+        private set
+    var findingSources by mutableStateOf(false)
         private set
     var feedbackMessage by mutableStateOf<String?>(null)
         private set
@@ -171,6 +179,18 @@ internal class PlaybackSession(
         }
     }
 
+    val pendingPlayRequested: Boolean
+        get() = !hasActiveMedia() && activeTransport.snapshot.state == PlayerPlaybackState.Buffering && userPlayIntent
+
+    private fun hasActiveMedia() = media3Player != null ||
+        (activeEngineKind == PlayerEngineKind.LibMpv && mpvTransport.hasMedia)
+
+    fun togglePlayback() {
+        if (hasActiveMedia()) activeTransport.togglePlayPause()
+        else userPlayIntent = !userPlayIntent
+        persist()
+    }
+
     fun showFeedback(message: String) {
         feedbackMessage = message
         feedbackNonce++
@@ -185,6 +205,8 @@ internal class PlaybackSession(
         cachedEpisode = null
         availableSources = emptyList()
         selectedSourceId = null
+        sourceOutcomes = emptyMap()
+        explicitProviderId = null
         failedSourceIds = emptySet()
         forceSourceRefresh = false
         fallbackAttemptedForEpisode = false
@@ -201,7 +223,10 @@ internal class PlaybackSession(
         }
         if (chosen.id == selectedSourceId) return
         prepareTransition()
-        if (!automatic) failedSourceIds = emptySet()
+        if (!automatic) {
+            failedSourceIds = emptySet()
+            explicitProviderId = null
+        }
         selectedSourceId = chosen.id
         providerPreference = chosen.providerId
         cachedEpisode = ProviderCatalog.applySourceOption(currentEpisode, chosen, availableSources)
@@ -210,12 +235,19 @@ internal class PlaybackSession(
         persist()
     }
 
+    fun tryProvider(providerId: String) {
+        explicitProviderId = providerId
+        providerPreference = providerId
+        retryResolution()
+    }
+
     fun retryResolution() {
         prepareTransition()
         cachedEpisode = null
         availableSources = emptyList()
         failedSourceIds = emptySet()
         selectedSourceId = null
+        sourceOutcomes = emptyMap()
         fallbackAttemptedForEpisode = false
         forceSourceRefresh = true
         open()
@@ -296,6 +328,7 @@ internal class PlaybackSession(
         openJob = null
         discoveryJob?.cancel()
         discoveryJob = null
+        findingSources = false
         val engine = media3Player
         media3Player = null
         if (engine != null) {
@@ -337,18 +370,29 @@ internal class PlaybackSession(
     private suspend fun resolveProgressively(episode: PlayableEpisode, generation: Int): PlayableEpisode {
         val first = CompletableDeferred<PlayableEpisode>()
         val preferred = providerPreference ?: episode.extensionProviderId
+        val requiredProvider = episode.requiredExtensionEpisodeId?.let { episode.extensionProviderId } ?: explicitProviderId
         val refresh = forceSourceRefresh
         forceSourceRefresh = false
+        findingSources = true
+
         fun accept(sources: List<ExtensionSourceOption>) {
             if (loadGeneration != generation || sources.isEmpty()) return
             availableSources = (availableSources + sources).distinctBy(ExtensionSourceOption::id)
             if (first.isCompleted) return
-            val chosen = sources.firstOrNull { it.providerId == preferred } ?: sources.first()
+            val chosen = if (requiredProvider != null) {
+                sources.firstOrNull { it.providerId == requiredProvider } ?: return
+            } else {
+                sources.firstOrNull { it.providerId == preferred } ?: sources.first()
+            }
             selectedSourceId = chosen.id
             providerPreference = chosen.providerId
             first.complete(ProviderCatalog.applySourceOption(episode, chosen, availableSources))
         }
         discoveryJob = scope.launch {
+            val roster = launch {
+                val providers = StillExtensionController.getEnabledExtensionSummaries(context)
+                if (loadGeneration == generation) sourceProviders = providers
+            }
             try {
                 val resolved = ProviderCatalog.resolveExtensionEpisode(
                     context = context,
@@ -356,18 +400,32 @@ internal class PlaybackSession(
                     episode = episode,
                     audioPreference = playbackPrefs.preferredAudio,
                     preferredQuality = playbackPrefs.qualityPreference,
-                    preferredProviderId = preferred,
+                    preferredProviderId = requiredProvider ?: preferred,
                     forceRefresh = refresh,
-                    onSources = { batch ->
-                        scope.launch(Dispatchers.Main) { accept(batch) }
+                    onSources = { outcome, batch ->
+                        scope.launch(Dispatchers.Main) {
+                            if (loadGeneration == generation) {
+                                sourceOutcomes = sourceOutcomes + (outcome.providerId to outcome)
+                                accept(batch)
+                            }
+                        }
                     },
                 )
                 accept(resolved.availableSources)
+                if (!first.isCompleted) {
+                    first.completeExceptionally(ExtensionPlaybackException(
+                        "The selected provider has no compatible source for this episode.",
+                        PlayerErrorKind.NoSource,
+                    ))
+                }
             } catch (error: CancellationException) {
                 first.cancel(error)
                 throw error
             } catch (error: Exception) {
                 first.completeExceptionally(error)
+            } finally {
+                roster.cancel()
+                if (loadGeneration == generation) findingSources = false
             }
         }
         return first.await()
@@ -599,6 +657,10 @@ internal class PlaybackSession(
                                 title = episode.title,
                             )
                         }
+                    }
+
+                    override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                        if (media3Player === engine) media3Transport.updatePlayRequest(playWhenReady)
                     }
 
                     override fun onIsPlayingChanged(isPlaying: Boolean) {

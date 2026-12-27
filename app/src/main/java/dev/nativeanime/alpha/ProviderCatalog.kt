@@ -24,6 +24,7 @@ import uniffi.native_anime_core.CatalogException
 import uniffi.native_anime_core.Details
 import uniffi.native_anime_core.ExtensionEpisode
 import uniffi.native_anime_core.ExtensionException
+import uniffi.native_anime_core.ProviderDiscoveryOutcome
 import uniffi.native_anime_core.TaskPriority
 import uniffi.native_anime_core.loadAnikotoEpisodes
 import uniffi.native_anime_core.lookupAnikotoSeries
@@ -561,7 +562,7 @@ internal object ProviderCatalog {
         audioPreference: String?,
         preferredQuality: String? = null,
         preferredProviderId: String? = null,
-        onSources: ((List<ExtensionSourceOption>) -> Unit)? = null,
+        onSources: ((ProviderDiscoveryOutcome, List<ExtensionSourceOption>) -> Unit)? = null,
         forceRefresh: Boolean = false,
     ): PlayableEpisode {
         val result = StillExtensionController.discoverSourcesForEpisode(
@@ -587,7 +588,7 @@ internal object ProviderCatalog {
             onUpdate = onSources?.let { deliver ->
                 { update ->
                     val sources = update.sources.mapNotNull(ExtensionSourcePolicy::mapPlaybackSource)
-                    if (sources.isNotEmpty()) deliver(sources)
+                    deliver(update.outcome, sources)
                 }
             },
         ) ?: throw ExtensionPlaybackException(

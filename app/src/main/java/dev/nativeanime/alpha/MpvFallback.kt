@@ -426,6 +426,7 @@ internal class MpvPlayerTransport(
         MpvNative.nativeSetPropertyString(h, "hwdec", activeHwdecMode)
         MpvNative.nativeSetPropertyDouble(h, "speed", safeSpeed.toDouble())
         requestedPlay = playWhenReady
+        snapshot = snapshot.copy(playRequested = playWhenReady)
         MpvNative.nativeSetPropertyFlag(h, "pause", !playWhenReady)
         MpvNative.nativeSetPropertyString(h, "start", if (safeStart > 0L) "+${safeStart / 1000.0}" else "none")
         MpvNative.nativeSetPropertyString(h, "alang", preferAudio.orEmpty())
@@ -517,6 +518,7 @@ internal class MpvPlayerTransport(
             MpvNative.nativeCommand(h, arrayOf("seek", "0", "absolute"))
         }
         requestedPlay = true
+        snapshot = snapshot.copy(playRequested = true)
         MpvNative.nativeSetPropertyFlag(h, "pause", false)
     }
 
@@ -524,6 +526,7 @@ internal class MpvPlayerTransport(
         val h = handle
         if (h == 0L || destroyed.get()) return
         requestedPlay = false
+        snapshot = snapshot.copy(playRequested = false)
         MpvNative.nativeSetPropertyFlag(h, "pause", true)
     }
 

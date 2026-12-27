@@ -23,9 +23,17 @@ Branch `codex/playback-overhaul` starts at `2956e9a1c940bdeee38c0ac3e98e7408992f
 - Ten Cloud host fixture runs measured warm JS calls at p50 0.310 ms and p95 3.942 ms, and cached episode/source lookup at p50 0.060 ms and p95 0.125 ms. The starting branch records single samples of 0.604 ms and 0.143 ms on a different host, so these results do not establish a comparable speedup. Physical startup, first-frame latency and 120 Hz frame timing remain unmeasured.
 - The baseline emulator booted and launched the app, then Android's first-use fullscreen dialog covered the UI and blocked the first-frame assertion. The checkpoint APK at `c47d204` verified its debug signature and ZIP and native ELF alignment. Lint flagged the activity cast and `008e532` switched both playback entry points to the activity composition local. `32741de` handles the specific Android fullscreen dialog in the smoke harness. [Baseline runtime log](https://github.com/frmewtwo/Native-Anime-Android/actions/runs/52108974917)
 
+### Checkpoint 3 — STILL Cinema
+
+- Added a compact title, source, and options header. Portrait uses a four-action bottom row and landscape groups episode and track controls separately from fullscreen and next. Video remains the focus, with an expressive play/pause button and wavy timeline.
+- The source sheet shows usable sources progressively with provider, server, audio and quality labels. Pending and unsuccessful providers have distinct states. Selecting a source or asking to try a provider preserves the current playback position.
+- Options include speed, screen fit, quality, engine, subtitle appearance, screen lock and the previous episode. Audio and subtitles share a primary control. Modal sheets suppress background gestures and pause control auto-hide.
+- All 36 Kotlin tests passed. The player smoke script checks the new audio and subtitles control, preserves playback state across repeated fullscreen, background and font-scale changes, and captures portrait, landscape, large-text and options views when Android runtime verification is available.
+- The corrected emulator workflow did not start. GitHub's check annotation reports failed recent account payments or an insufficient spending limit. This workspace has no Android emulator or KVM. [Blocked check](https://github.com/frmewtwo/Native-Anime-Android/actions/runs/52111824487/job/161136392157)
+
 ### Remaining work
 
-1. Finish STILL Cinema controls, adaptive layouts, source browsing and player options. Capture before and after portrait and landscape screenshots and exercise large text and gestures.
+1. Capture before and after player screenshots on Android, exercising portrait, landscape, large text and gestures.
 2. Complete the Android fixture runs. Verify fullscreen and background round trips, HLS, DASH, MP4, libmpv, subtitles and moving frames. Inspect authorized provider response, header and expiry behavior separately from fixture playback.
 3. Run lint and final signed ARM64 verification on the Cinema head. Publish the APK and SHA-256. Compare startup and first-frame measurements against both baselines when comparable Android traces exist. POCO X6 Pro 120 Hz timing, audible device audio and HyperOS behavior require physical-device verification.
 
