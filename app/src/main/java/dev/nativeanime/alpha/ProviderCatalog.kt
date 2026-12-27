@@ -637,6 +637,9 @@ internal object ProviderCatalog {
         externalSubtitles = source.subtitles,
         extensionProviderId = source.providerId,
         availableSources = allSources,
+        expiresAtMs = source.expiresAtMs,
+        canRefresh = source.canRefresh,
+        refreshToken = source.refreshToken,
     )
 
     /**

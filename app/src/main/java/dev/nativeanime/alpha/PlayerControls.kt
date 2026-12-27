@@ -606,6 +606,15 @@ internal fun PlayerControlsOverlay(
                             if (offerMpvSwitch) {
                                 SheetPillButton(text = "Try libmpv", selected = false, onClick = onSwitchToFallbackEngine)
                             }
+                            val report = snapshot.diagnosticReport
+                            if (!report.isNullOrBlank()) {
+                                val errorContext = androidx.compose.ui.platform.LocalContext.current
+                                SheetPillButton(text = "Copy diagnostics", selected = false) {
+                                    val clipboard = errorContext.getSystemService(android.content.ClipboardManager::class.java)
+                                    clipboard?.setPrimaryClip(android.content.ClipData.newPlainText("STILL playback diagnostics", report))
+                                    onFeedback("Diagnostics copied")
+                                }
+                            }
                         }
                     }
                 }

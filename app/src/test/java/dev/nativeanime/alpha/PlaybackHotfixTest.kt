@@ -1,0 +1,269 @@
+package dev.nativeanime.alpha
+
+import androidx.media3.common.C
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import uniffi.native_anime_core.AudioVariant
+import uniffi.native_anime_core.ExtensionHeader
+import uniffi.native_anime_core.PlaybackSource
+import uniffi.native_anime_core.StreamTransport
+
+class PlaybackHotfixTest {
+
+    @Test
+    fun mapsAuthorizedHlsAndMp4WithRefreshMetadata() {
+        val hls = PlaybackSource(
+            providerId = "provider.test",
+            providerName = "Test Provider",
+            url = "https://cdn.example/video/master.m3u8",
+            transport = StreamTransport.HLS,
+            audio = AudioVariant.SUB,
+            serverId = "s1",
+            serverName = "Main",
+            quality = "1080p",
+            headers = listOf(ExtensionHeader("Referer", "https://provider.example/")),
+            subtitles = emptyList(),
+            expiresAtMs = 9_999_999_999_999uL,
+            refreshToken = "opaque-refresh-token-123",
+            canRefresh = true,
+        )
+        val mappedHls = ExtensionSourcePolicy.mapPlaybackSource(hls)!!
+        assertEquals(MimeTypes.APPLICATION_M3U8, mappedHls.mimeType)
+        assertEquals("HLS", mappedHls.transportLabel)
+        assertEquals(9_999_999_999_999uL, mappedHls.expiresAtMs)
+        assertTrue(mappedHls.canRefresh)
+        assertEquals("opaque-refresh-token-123", mappedHls.refreshToken)
+
+        val mp4 = hls.copy(
+            url = "https://cdn.example/video/episode.mp4",
+            transport = StreamTransport.MP4,
+            canRefresh = false,
+            refreshToken = null,
+        )
+        val mappedMp4 = ExtensionSourcePolicy.mapPlaybackSource(mp4)!!
+        assertEquals(MimeTypes.VIDEO_MP4, mappedMp4.mimeType)
+        assertEquals("MP4", mappedMp4.transportLabel)
+        assertFalse(mappedMp4.canRefresh)
+        assertNull(mappedMp4.refreshToken)
+    }
+
+    @Test
+    fun scopesSensitiveHeadersStrictlyToSameOrigin() {
+        assertTrue(
+            PlaybackHeaderPolicy.shouldAttachHeader(
+                headerName = "Authorization",
+                headerValue = "Bearer secret",
+                requestScheme = "https",
+                requestHost = "media.example",
+                requestPort = 443,
+                mediaScheme = "https",
+                mediaHost = "media.example",
+                mediaPort = 443,
+            ),
+        )
+        assertFalse(
+            PlaybackHeaderPolicy.shouldAttachHeader(
+                headerName = "Authorization",
+                headerValue = "Bearer secret",
+                requestScheme = "https",
+                requestHost = "cdn2.example",
+                requestPort = 443,
+                mediaScheme = "https",
+                mediaHost = "media.example",
+                mediaPort = 443,
+            ),
+        )
+        assertFalse(
+            PlaybackHeaderPolicy.shouldAttachHeader(
+                headerName = "Cookie",
+                headerValue = "sid=abc",
+                requestScheme = "https",
+                requestHost = "cdn2.example",
+                requestPort = 443,
+                mediaScheme = "https",
+                mediaHost = "media.example",
+                mediaPort = 443,
+            ),
+        )
+        assertFalse(
+            PlaybackHeaderPolicy.shouldAttachHeader(
+                headerName = "X-Auth-Token",
+                headerValue = "tok",
+                requestScheme = "https",
+                requestHost = "cdn2.example",
+                requestPort = 443,
+                mediaScheme = "https",
+                mediaHost = "media.example",
+                mediaPort = 443,
+            ),
+        )
+    }
+
+    @Test
+    fun allowsPlaybackContextHeadersOnCrossOriginHttpsSegmentsButNotDowngradesOrSubtitles() {
+        // Cross-origin HTTPS segment may receive Referer/Origin/User-Agent.
+        assertTrue(
+            PlaybackHeaderPolicy.shouldAttachHeader(
+                headerName = "Referer",
+                headerValue = "https://provider.example/",
+                requestScheme = "https",
+                requestHost = "cdn.other.example",
+                requestPort = 443,
+                mediaScheme = "https",
+                mediaHost = "manifest.example",
+                mediaPort = 443,
+                isExternalSubtitle = false,
+            ),
+        )
+        // Cross-origin external subtitle must not receive media headers.
+        assertFalse(
+            PlaybackHeaderPolicy.shouldAttachHeader(
+                headerName = "Referer",
+                headerValue = "https://provider.example/",
+                requestScheme = "https",
+                requestHost = "subs.other.example",
+                requestPort = 443,
+                mediaScheme = "https",
+                mediaHost = "manifest.example",
+                mediaPort = 443,
+                isExternalSubtitle = true,
+            ),
+        )
+        // HTTPS -> HTTP downgrade must never receive headers.
+        assertFalse(
+            PlaybackHeaderPolicy.shouldAttachHeader(
+                headerName = "Referer",
+                headerValue = "https://provider.example/",
+                requestScheme = "http",
+                requestHost = "manifest.example",
+                requestPort = 80,
+                mediaScheme = "https",
+                mediaHost = "manifest.example",
+                mediaPort = 443,
+            ),
+        )
+    }
+
+    @Test
+    fun selectsCompatibleEngineBasedOnHeaderSecurityContract() {
+        val sensitive = mapOf("Authorization" to "Bearer secret", "Referer" to "https://provider.example/")
+        val contextOnly = mapOf("Referer" to "https://provider.example/", "User-Agent" to "Still/1.0 (Android)")
+
+        assertTrue(PlaybackHeaderPolicy.requiresOriginScopedClient(sensitive))
+        assertFalse(PlaybackHeaderPolicy.requiresOriginScopedClient(contextOnly))
+
+        assertEquals(
+            PlayerEngineKind.Media3,
+            PlaybackEngineSelector.resolveCompatibleEngine(PlayerEngineKind.LibMpv, true, sensitive),
+        )
+        assertEquals(
+            PlayerEngineKind.LibMpv,
+            PlaybackEngineSelector.resolveCompatibleEngine(PlayerEngineKind.LibMpv, true, contextOnly),
+        )
+        assertEquals(
+            PlayerEngineKind.Media3,
+            PlaybackEngineSelector.resolveCompatibleEngine(PlayerEngineKind.LibMpv, false, contextOnly),
+        )
+    }
+
+    @Test
+    fun extractsMpvSafeHeaderPropertiesWithoutSensitiveHeadersOrCommaBugs() {
+        val props = PlaybackHeaderPolicy.mpvSafeHeaderProperties(
+            mapOf(
+                "User-Agent" to "Mozilla/5.0 (Linux; Android 14)",
+                "Referer" to "https://provider.example/",
+                "Origin" to "https://provider.example",
+                "Accept" to "text/html,application/xhtml+xml",
+                "Authorization" to "Bearer secret",
+                "Cookie" to "session=xyz",
+                "Host" to "evil.example",
+            ),
+        )
+        assertEquals("Mozilla/5.0 (Linux; Android 14)", props.userAgent)
+        assertEquals("https://provider.example/", props.referrer)
+        assertEquals("Origin: https://provider.example", props.extraHeaderFields)
+    }
+
+    @Test
+    fun detectsExpiredSourcesCorrectly() {
+        assertFalse(PlaybackHeaderPolicy.isSourceExpired(null, nowMs = 1_000L))
+        assertTrue(PlaybackHeaderPolicy.isSourceExpired(999uL, nowMs = 1_000L))
+        assertTrue(PlaybackHeaderPolicy.isSourceExpired(1_000uL, nowMs = 1_000L))
+        assertFalse(PlaybackHeaderPolicy.isSourceExpired(1_001uL, nowMs = 1_000L))
+        assertTrue(PlaybackHeaderPolicy.isSourceExpired(1_050uL, nowMs = 1_000L, skewMs = 100L))
+    }
+
+    @Test
+    fun classifiesHttpErrorsAccurately() {
+        assertEquals(
+            PlayerErrorKind.Unauthorized,
+            PlaybackErrorPolicy.classifyErrorKind(PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS, 401),
+        )
+        assertEquals(
+            PlayerErrorKind.Unauthorized,
+            PlaybackErrorPolicy.classifyErrorKind(PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS, 403),
+        )
+        assertEquals(
+            PlayerErrorKind.Expired,
+            PlaybackErrorPolicy.classifyErrorKind(PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS, 404),
+        )
+        assertEquals(
+            PlayerErrorKind.Expired,
+            PlaybackErrorPolicy.classifyErrorKind(PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS, 410),
+        )
+        assertEquals(
+            PlayerErrorKind.Network,
+            PlaybackErrorPolicy.classifyErrorKind(PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS, 429),
+        )
+        assertTrue(PlaybackErrorPolicy.isPermanentHttpStatus(403))
+        assertTrue(PlaybackErrorPolicy.isPermanentHttpStatus(410))
+        assertFalse(PlaybackErrorPolicy.isPermanentHttpStatus(503))
+    }
+
+    @Test
+    fun redactsUrlsTokensAndSensitiveHeadersInDiagnostics() {
+        val redacted = PlaybackDiagnosticBuffer.redactUrl(
+            "https://user:pass@cdn.example/a1b2c3d4e5f6a1b2c3d4e5f6a1b2/seg_001.ts?token=secret123&sig=abc#frag",
+        )
+        assertEquals("https://cdn.example/<redacted>/seg_001.ts?<redacted>", redacted)
+        assertFalse(redacted.contains("secret123"))
+        assertFalse(redacted.contains("user:pass"))
+
+        assertEquals("subtitle", PlaybackDiagnosticBuffer.classifyResourceType(C.DATA_TYPE_MEDIA, C.TRACK_TYPE_TEXT))
+        assertEquals("manifest", PlaybackDiagnosticBuffer.classifyResourceType(C.DATA_TYPE_MANIFEST, C.TRACK_TYPE_UNKNOWN))
+        assertEquals("segment", PlaybackDiagnosticBuffer.classifyResourceType(C.DATA_TYPE_MEDIA, C.TRACK_TYPE_VIDEO))
+        assertEquals("init-segment", PlaybackDiagnosticBuffer.classifyResourceType(C.DATA_TYPE_MEDIA_INITIALIZATION, C.TRACK_TYPE_VIDEO))
+
+        val buffer = PlaybackDiagnosticBuffer()
+        buffer.record(
+            PlaybackDiagnosticEvent(
+                timestampMs = 1L,
+                stage = "load-error",
+                resourceType = "segment",
+                httpStatus = 403,
+                redactedUrl = redacted,
+                crossOrigin = true,
+                detail = "Authorization: Bearer supersecret",
+            ),
+        )
+        val report = buffer.formatReport(
+            engine = PlayerEngineKind.Media3,
+            errorKind = PlayerErrorKind.Unauthorized,
+            errorCodeName = "ERROR_CODE_IO_BAD_HTTP_STATUS",
+            httpStatus = 403,
+            message = "Playback authorization failed.",
+            providerId = "provider.test",
+            canRefresh = false,
+        )
+        assertTrue(report.contains("status=403"))
+        assertTrue(report.contains("type=segment"))
+        assertTrue(report.contains("crossOrigin=true"))
+        assertFalse(report.contains("supersecret"))
+        assertFalse(report.contains("secret123"))
+    }
+}

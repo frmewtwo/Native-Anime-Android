@@ -437,10 +437,10 @@ internal class MpvPlayerTransport(
             MpvNative.nativeSetPropertyString(h, "sid", "auto")
         }
 
-        val headerList = headers.entries
-            .filter { (k, v) -> k.isNotBlank() && '\n' !in k && '\r' !in k && '\n' !in v && '\r' !in v }
-            .joinToString(",") { (k, v) -> "${k.trim()}: ${v.trim()}" }
-        MpvNative.nativeSetPropertyString(h, "http-header-fields", headerList)
+        val safeHeaders = PlaybackHeaderPolicy.mpvSafeHeaderProperties(headers)
+        MpvNative.nativeSetPropertyString(h, "user-agent", safeHeaders.userAgent.orEmpty())
+        MpvNative.nativeSetPropertyString(h, "referrer", safeHeaders.referrer.orEmpty())
+        MpvNative.nativeSetPropertyString(h, "http-header-fields", safeHeaders.extraHeaderFields)
 
         applySubtitleStyle(subtitleStyle)
         setFitMode(fitMode)
@@ -807,11 +807,16 @@ internal class MpvPlayerTransport(
         )
     }
 
-    fun showSourceError(message: String, kind: PlayerErrorKind) {
+    fun showSourceError(
+        message: String,
+        kind: PlayerErrorKind,
+        diagnosticReport: String? = null,
+    ) {
         snapshot = PlayerPlaybackSnapshot(
             engine = PlayerEngineKind.LibMpv,
             errorMessage = message,
             errorKind = kind,
+            diagnosticReport = diagnosticReport,
         )
     }
 
@@ -830,12 +835,29 @@ internal class MpvPlayerTransport(
             PlayerErrorKind.UnsupportedFormat -> "The video format is unsupported."
             else -> "Could not open this video."
         }
+        val report = PlaybackDiagnosticBuffer().apply {
+            record(
+                PlaybackDiagnosticEvent(
+                    timestampMs = System.currentTimeMillis(),
+                    stage = "mpv-end-file",
+                    resourceType = "media",
+                    redactedUrl = currentUri?.let { PlaybackDiagnosticBuffer.redactUrl(it.toString()) },
+                    detail = "code=$code ${PlaybackDiagnosticBuffer.redactText(detail)}",
+                ),
+            )
+        }.formatReport(
+            engine = PlayerEngineKind.LibMpv,
+            errorKind = kind,
+            errorCodeName = "MPV_END_FILE_$code",
+            message = message,
+        )
         snapshot = snapshot.copy(
             state = PlayerPlaybackState.Idle,
             isPlaying = false,
             loadingStage = null,
             errorMessage = message,
             errorKind = kind,
+            diagnosticReport = report,
         )
     }
 

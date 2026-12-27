@@ -54,7 +54,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import okhttp3.OkHttpClient
-import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
@@ -95,6 +95,9 @@ internal data class PlayableEpisode(
     val extensionProviderId: String? = null,
     val requiredExtensionEpisodeId: String? = null,
     val availableSources: List<ExtensionSourceOption> = emptyList(),
+    val expiresAtMs: ULong? = null,
+    val canRefresh: Boolean = false,
+    val refreshToken: String? = null,
 )
 
 private val playbackHttpClient by lazy {
@@ -102,20 +105,85 @@ private val playbackHttpClient by lazy {
 }
 
 @OptIn(UnstableApi::class)
-internal fun resolvedMediaDataSource(context: Context, episode: PlayableEpisode): DefaultDataSource.Factory {
+internal fun resolvedMediaDataSource(
+    context: Context,
+    episode: PlayableEpisode,
+    diagnostics: PlaybackDiagnosticBuffer? = null,
+): DefaultDataSource.Factory {
     if (episode.providerEpisode == null && episode.extensionProviderId == null) {
         return DefaultDataSource.Factory(context)
     }
-    val media = episode.uri.toString().toHttpUrl()
+    val media = episode.uri.toString().toHttpUrlOrNull()
+        ?: return DefaultDataSource.Factory(context)
+    val subtitleUrls = buildSet {
+        episode.subtitle?.toString()?.toHttpUrlOrNull()?.let { add(it.scheme to it.host.lowercase()) }
+        episode.externalSubtitles.forEach { track ->
+            track.uri.toString().toHttpUrlOrNull()?.let { add(it.scheme to it.host.lowercase()) }
+        }
+    }
+    val sanitizedHeaders = PlaybackHeaderPolicy.sanitizeHeaders(episode.headers)
     val client = playbackHttpClient.newBuilder().addInterceptor { chain ->
-        if (!chain.request().url.isHttps) throw java.io.IOException("Playback requires HTTPS")
-        chain.proceed(chain.request())
+        val req = chain.request()
+        if (!req.url.isHttps) {
+            diagnostics?.record(
+                PlaybackDiagnosticEvent(
+                    timestampMs = System.currentTimeMillis(),
+                    stage = "blocked-insecure-request",
+                    resourceType = "request",
+                    redactedUrl = PlaybackDiagnosticBuffer.redactUrl(req.url.toString()),
+                    crossOrigin = !PlaybackHeaderPolicy.isSameOrigin(
+                        req.url.scheme, req.url.host, req.url.port,
+                        media.scheme, media.host, media.port,
+                    ),
+                    detail = "non-https blocked",
+                ),
+            )
+            throw java.io.IOException("Playback requires HTTPS")
+        }
+        val response = chain.proceed(req)
+        if (response.isRedirect) {
+            val location = response.header("Location")
+            diagnostics?.record(
+                PlaybackDiagnosticEvent(
+                    timestampMs = System.currentTimeMillis(),
+                    stage = "redirect",
+                    resourceType = "redirect",
+                    httpStatus = response.code,
+                    redactedUrl = PlaybackDiagnosticBuffer.redactUrl(location ?: req.url.toString()),
+                    crossOrigin = location?.toHttpUrlOrNull()?.let { target ->
+                        !PlaybackHeaderPolicy.isSameOrigin(
+                            target.scheme, target.host, target.port,
+                            media.scheme, media.host, media.port,
+                        )
+                    } ?: false,
+                ),
+            )
+        }
+        response
     }.addNetworkInterceptor { chain ->
         val request = chain.request()
         val url = request.url
         val builder = request.newBuilder()
-        if (url.scheme == media.scheme && url.host == media.host && url.port == media.port) {
-            episode.headers.forEach { (name, value) -> builder.header(name, value) }
+        val sameOrigin = PlaybackHeaderPolicy.isSameOrigin(
+            url.scheme, url.host, url.port,
+            media.scheme, media.host, media.port,
+        )
+        val isExternalSubtitle = !sameOrigin && (url.scheme to url.host.lowercase()) in subtitleUrls
+        sanitizedHeaders.forEach { (name, value) ->
+            if (PlaybackHeaderPolicy.shouldAttachHeader(
+                    headerName = name,
+                    headerValue = value,
+                    requestScheme = url.scheme,
+                    requestHost = url.host,
+                    requestPort = url.port,
+                    mediaScheme = media.scheme,
+                    mediaHost = media.host,
+                    mediaPort = media.port,
+                    isExternalSubtitle = isExternalSubtitle,
+                )
+            ) {
+                builder.header(name, value)
+            }
         }
         chain.proceed(builder.build())
     }.build()
@@ -288,6 +356,7 @@ internal class Media3PlayerTransport(
         errorKind: PlayerErrorKind = PlayerErrorKind.None,
         fallbackAvailable: Boolean = false,
         fallbackEligible: Boolean = fallbackAvailable,
+        diagnosticReport: String? = null,
     ) {
         snapshot = snapshot.copy(
             errorMessage = message,
@@ -295,6 +364,7 @@ internal class Media3PlayerTransport(
             fallbackAvailable = fallbackAvailable,
             isFallbackEligible = fallbackEligible,
             loadingStage = null,
+            diagnosticReport = diagnosticReport,
         )
     }
 
@@ -601,6 +671,21 @@ internal object PlaybackEngineSelector {
     ): PlayerEngineKind = when (preference) {
         PlayerEnginePreference.Auto, PlayerEnginePreference.Media3 -> PlayerEngineKind.Media3
         PlayerEnginePreference.LibMpv -> if (mpvAvailable) PlayerEngineKind.LibMpv else PlayerEngineKind.Media3
+    }
+
+    /**
+     * Ensures the selected engine is compatible with the resolved source's header
+     * security contract before initializing playback.
+     */
+    fun resolveCompatibleEngine(
+        requestedEngine: PlayerEngineKind,
+        mpvAvailable: Boolean,
+        headers: Map<String, String>,
+    ): PlayerEngineKind {
+        if (requestedEngine != PlayerEngineKind.LibMpv) return PlayerEngineKind.Media3
+        if (!mpvAvailable) return PlayerEngineKind.Media3
+        if (PlaybackHeaderPolicy.requiresOriginScopedClient(headers)) return PlayerEngineKind.Media3
+        return PlayerEngineKind.LibMpv
     }
 }
 

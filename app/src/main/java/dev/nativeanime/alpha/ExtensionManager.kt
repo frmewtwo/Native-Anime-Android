@@ -70,6 +70,8 @@ internal data class ExtensionSourceOption(
     val headers: Map<String, String>,
     val subtitles: List<ExternalPlaybackSubtitle>,
     val expiresAtMs: ULong? = null,
+    val canRefresh: Boolean = false,
+    val refreshToken: String? = null,
 )
 
 @Immutable
@@ -185,6 +187,8 @@ internal object ExtensionSourcePolicy {
             headers = headers,
             subtitles = subs,
             expiresAtMs = source.expiresAtMs,
+            canRefresh = source.canRefresh,
+            refreshToken = source.refreshToken,
         )
     }
 
@@ -522,6 +526,61 @@ internal object StillExtensionController {
     fun cancelDiscovery(requestKey: String) {
         if (!initialized) return
         runCatching { cancelExtensionRequest(requestKey) }
+    }
+
+    suspend fun refreshSource(
+        context: Context,
+        option: ExtensionSourceOption,
+    ): Result<ExtensionSourceOption> = withContext(Dispatchers.IO) {
+        if (!option.canRefresh) {
+            return@withContext Result.failure(
+                ExtensionException.ExpiredStream("Provider does not support refreshing expired streams"),
+            )
+        }
+        ensureInitialized(context)
+        if (!initialized) {
+            return@withContext Result.failure(
+                ExtensionException.InitFailed("Extension runtime is not initialized"),
+            )
+        }
+        try {
+            val transport = when (option.transportLabel.uppercase()) {
+                "DASH" -> StreamTransport.DASH
+                "MP4" -> StreamTransport.MP4
+                else -> StreamTransport.HLS
+            }
+            val audio = ExtensionSourcePolicy.audioVariantForPreference(option.audioLabel)
+            val requestSource = PlaybackSource(
+                providerId = option.providerId,
+                providerName = option.providerName,
+                url = option.url,
+                transport = transport,
+                audio = audio,
+                serverId = option.serverLabel,
+                serverName = option.serverLabel,
+                quality = option.qualityLabel,
+                headers = option.headers.entries.map { uniffi.native_anime_core.ExtensionHeader(it.key, it.value) },
+                subtitles = option.subtitles.map {
+                    uniffi.native_anime_core.SubtitleTrack(
+                        url = it.uri.toString(),
+                        language = it.language,
+                        label = it.label,
+                        isDefault = it.isDefault,
+                    )
+                },
+                expiresAtMs = option.expiresAtMs,
+                refreshToken = option.refreshToken,
+                canRefresh = option.canRefresh,
+            )
+            val refreshed = uniffi.native_anime_core.refreshExtensionStream(option.providerId, requestSource)
+            val mapped = ExtensionSourcePolicy.mapPlaybackSource(refreshed)
+                ?: return@withContext Result.failure(
+                    ExtensionException.UnsupportedMedia("Refreshed stream URL is invalid"),
+                )
+            Result.success(mapped)
+        } catch (error: Throwable) {
+            Result.failure(error)
+        }
     }
 
     suspend fun getEnabledExtensionSummaries(context: Context): List<Pair<String, String>> =
