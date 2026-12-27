@@ -115,7 +115,7 @@ impl SchedulerState {
             let item = self.queues[chosen.rank() as usize].pop_front()?;
             if item.cancel.is_cancelled() {
                 let _ = item.granted.send(Err(ExtensionError::Cancelled {
-                    message: "Queued extension task was cancelled".to_owned(),
+                    detail: "Queued extension task was cancelled".to_owned(),
                 }));
                 continue;
             }
@@ -226,7 +226,7 @@ impl PriorityScheduler {
     ) -> Result<WorkerPermit, ExtensionError> {
         if cancel.is_cancelled() {
             return Err(ExtensionError::Cancelled {
-                message: "Task cancelled before enqueue".to_owned(),
+                detail: "Task cancelled before enqueue".to_owned(),
             });
         }
         let rx = {
@@ -242,7 +242,7 @@ impl PriorityScheduler {
             }
             if guard.queued_len() >= MAX_QUEUED_TASKS {
                 return Err(ExtensionError::QueueFull {
-                    message: "Extension worker queue is full; try again shortly".to_owned(),
+                    detail: "Extension worker queue is full; try again shortly".to_owned(),
                 });
             }
             let (tx, rx) = oneshot::channel();
@@ -259,7 +259,7 @@ impl PriorityScheduler {
                 if cancel.is_cancelled() {
                     self.release_slot();
                     return Err(ExtensionError::Cancelled {
-                        message: "Task cancelled after acquiring worker".to_owned(),
+                        detail: "Task cancelled after acquiring worker".to_owned(),
                     });
                 }
                 Ok(WorkerPermit {
@@ -268,7 +268,7 @@ impl PriorityScheduler {
             }
             Ok(Err(err)) => Err(err),
             Err(_) => Err(ExtensionError::Cancelled {
-                message: "Scheduler dropped queued task".to_owned(),
+                detail: "Scheduler dropped queued task".to_owned(),
             }),
         }
     }

@@ -71,10 +71,10 @@ impl ExtensionManager {
         cache_dir: PathBuf,
     ) -> Result<(), ExtensionError> {
         fs::create_dir_all(&storage_dir).map_err(|e| ExtensionError::Internal {
-            message: format!("Failed creating extension storage dir: {e}"),
+            detail: format!("Failed creating extension storage dir: {e}"),
         })?;
         fs::create_dir_all(&cache_dir).map_err(|e| ExtensionError::Internal {
-            message: format!("Failed creating extension cache dir: {e}"),
+            detail: format!("Failed creating extension cache dir: {e}"),
         })?;
         self.cache.configure_root(cache_dir);
         let state_path = storage_dir.join(STATE_FILE);
@@ -149,14 +149,14 @@ impl ExtensionManager {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
             .ok_or_else(|| ExtensionError::InitFailed {
-                message: "Extension storage directories are not configured".to_owned(),
+                detail: "Extension storage directories are not configured".to_owned(),
             })
     }
 
     fn persist_state_locked(&self, state: &PersistedState) -> Result<(), ExtensionError> {
         let root = self.require_root()?;
         let raw = serde_json::to_vec_pretty(state).map_err(|e| ExtensionError::Internal {
-            message: format!("Failed serializing extension state: {e}"),
+            detail: format!("Failed serializing extension state: {e}"),
         })?;
         atomic_write_json(&root.join(STATE_FILE), &raw)
     }
@@ -258,8 +258,8 @@ impl ExtensionManager {
             .iter()
             .any(|r| r.id == rec.id || r.url == rec.url)
         {
-            return Err(ExtensionError::RepositoryError {
-                message: format!("Repository '{}' is already added", rec.name),
+            return Err(ExtensionError::RepositoryFailed {
+                detail: format!("Repository '{}' is already added", rec.name),
             });
         }
         // Mark available updates for already-installed extensions from this repo.
@@ -284,13 +284,13 @@ impl ExtensionManager {
         trusted: bool,
     ) -> Result<RepositoryRecord, ExtensionError> {
         let parsed =
-            url::Url::parse(repo_url.trim()).map_err(|_| ExtensionError::RepositoryError {
-                message: "Invalid repository URL".to_owned(),
+            url::Url::parse(repo_url.trim()).map_err(|_| ExtensionError::RepositoryFailed {
+                detail: "Invalid repository URL".to_owned(),
             })?;
         let host = parsed
             .host_str()
-            .ok_or_else(|| ExtensionError::RepositoryError {
-                message: "Repository URL missing host".to_owned(),
+            .ok_or_else(|| ExtensionError::RepositoryFailed {
+                detail: "Repository URL missing host".to_owned(),
             })?;
         let perms = NetworkPermissions {
             domains: vec![host.to_owned()],
@@ -311,8 +311,8 @@ impl ExtensionManager {
             )
             .await?;
         if resp.status < 200 || resp.status >= 300 {
-            return Err(ExtensionError::RepositoryError {
-                message: format!("Repository returned HTTP {}", resp.status),
+            return Err(ExtensionError::RepositoryFailed {
+                detail: format!("Repository returned HTTP {}", resp.status),
             });
         }
         self.add_repository_from_json(repo_url, &resp.body, trusted)
@@ -329,12 +329,12 @@ impl ExtensionManager {
                 .iter()
                 .find(|r| r.id == repo_id)
                 .map(|r| r.url.clone())
-                .ok_or_else(|| ExtensionError::RepositoryError {
-                    message: "Repository not found".to_owned(),
+                .ok_or_else(|| ExtensionError::RepositoryFailed {
+                    detail: "Repository not found".to_owned(),
                 })?
         };
-        let parsed = url::Url::parse(&url).map_err(|_| ExtensionError::RepositoryError {
-            message: "Invalid stored repository URL".to_owned(),
+        let parsed = url::Url::parse(&url).map_err(|_| ExtensionError::RepositoryFailed {
+            detail: "Invalid stored repository URL".to_owned(),
         })?;
         let host = parsed.host_str().unwrap_or_default().to_owned();
         let perms = NetworkPermissions {
@@ -373,8 +373,8 @@ impl ExtensionManager {
                     .repositories
                     .iter()
                     .position(|r| r.id == repo_id)
-                    .ok_or_else(|| ExtensionError::RepositoryError {
-                        message: "Repository removed during refresh".to_owned(),
+                    .ok_or_else(|| ExtensionError::RepositoryFailed {
+                        detail: "Repository removed during refresh".to_owned(),
                     })?;
                 guard.repositories[idx].name = manifest.name.clone();
                 guard.repositories[idx].description = manifest.description.clone();
@@ -393,8 +393,8 @@ impl ExtensionManager {
                     r.last_error = Some(msg.clone());
                     let _ = self.persist_state_locked(&guard);
                 }
-                Err(ExtensionError::RepositoryError {
-                    message: format!(
+                Err(ExtensionError::RepositoryFailed {
+                    detail: format!(
                         "Repository unavailable ({msg}); installed extensions remain active"
                     ),
                 })
@@ -419,8 +419,8 @@ impl ExtensionManager {
             .repositories
             .iter_mut()
             .find(|r| r.id == repo_id)
-            .ok_or_else(|| ExtensionError::RepositoryError {
-                message: "Repository not found".to_owned(),
+            .ok_or_else(|| ExtensionError::RepositoryFailed {
+                detail: "Repository not found".to_owned(),
             })?;
         repo.trust_state = trust_state;
         for inst in guard.installed.values_mut() {
@@ -452,7 +452,7 @@ impl ExtensionManager {
     ) -> Result<InstalledExtensionRecord, ExtensionError> {
         if trust_state == ExtensionTrustState::Revoked {
             return Err(ExtensionError::Untrusted {
-                message: "Extension publisher/repository is revoked".to_owned(),
+                detail: "Extension publisher/repository is revoked".to_owned(),
             });
         }
         verify_extension_package(&manifest, script_bytes, pinned_key_hex, require_signature)?;
@@ -535,12 +535,12 @@ impl ExtensionManager {
                 .repositories
                 .iter()
                 .find(|r| r.id == repo_id)
-                .ok_or_else(|| ExtensionError::RepositoryError {
-                    message: "Repository not found".to_owned(),
+                .ok_or_else(|| ExtensionError::RepositoryFailed {
+                    detail: "Repository not found".to_owned(),
                 })?;
             let repo_manifest = guard.repo_manifests.get(repo_id).ok_or_else(|| {
-                ExtensionError::RepositoryError {
-                    message: "Repository manifest not cached; refresh first".to_owned(),
+                ExtensionError::RepositoryFailed {
+                    detail: "Repository manifest not cached; refresh first".to_owned(),
                 }
             })?;
             let ext = repo_manifest
@@ -548,8 +548,8 @@ impl ExtensionManager {
                 .iter()
                 .find(|e| e.id == extension_id)
                 .cloned()
-                .ok_or_else(|| ExtensionError::RepositoryError {
-                    message: format!("Extension '{extension_id}' not found in repository"),
+                .ok_or_else(|| ExtensionError::RepositoryFailed {
+                    detail: format!("Extension '{extension_id}' not found in repository"),
                 })?;
             (
                 repo.url.clone(),
@@ -559,8 +559,8 @@ impl ExtensionManager {
             )
         };
         let entry_url = resolve_entry_url(&repo_url, &manifest.entry_point)?;
-        let parsed = url::Url::parse(&entry_url).map_err(|_| ExtensionError::RepositoryError {
-            message: "Invalid extension entry URL".to_owned(),
+        let parsed = url::Url::parse(&entry_url).map_err(|_| ExtensionError::RepositoryFailed {
+            detail: "Invalid extension entry URL".to_owned(),
         })?;
         let host = parsed.host_str().unwrap_or_default().to_owned();
         let perms = NetworkPermissions {
@@ -582,8 +582,8 @@ impl ExtensionManager {
             )
             .await?;
         if resp.status < 200 || resp.status >= 300 {
-            return Err(ExtensionError::RepositoryError {
-                message: format!("Failed downloading extension (HTTP {})", resp.status),
+            return Err(ExtensionError::RepositoryFailed {
+                detail: format!("Failed downloading extension (HTTP {})", resp.status),
             });
         }
         self.install_extension_bytes(
@@ -605,13 +605,13 @@ impl ExtensionManager {
         let prev_manifest = guard
             .previous_manifests
             .remove(extension_id)
-            .ok_or_else(|| ExtensionError::RepositoryError {
-                message: "No previous version metadata available for rollback".to_owned(),
+            .ok_or_else(|| ExtensionError::RepositoryFailed {
+                detail: "No previous version metadata available for rollback".to_owned(),
             })?;
         rollback_script(&root, extension_id)?;
         let rec = guard.installed.get_mut(extension_id).ok_or_else(|| {
-            ExtensionError::RepositoryError {
-                message: "Extension is not installed".to_owned(),
+            ExtensionError::RepositoryFailed {
+                detail: "Extension is not installed".to_owned(),
             }
         })?;
         rec.manifest = prev_manifest;
@@ -664,13 +664,13 @@ impl ExtensionManager {
     ) -> Result<(), ExtensionError> {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let rec = guard.installed.get_mut(extension_id).ok_or_else(|| {
-            ExtensionError::RepositoryError {
-                message: "Extension is not installed".to_owned(),
+            ExtensionError::RepositoryFailed {
+                detail: "Extension is not installed".to_owned(),
             }
         })?;
         if enabled && rec.trust_state != ExtensionTrustState::Trusted {
             return Err(ExtensionError::Untrusted {
-                message: "Trust this extension's repository before enabling it".to_owned(),
+                detail: "Trust this extension's repository before enabling it".to_owned(),
             });
         }
         rec.enabled = enabled;
@@ -695,8 +695,8 @@ impl ExtensionManager {
     ) -> Result<(), ExtensionError> {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let rec = guard.installed.get_mut(extension_id).ok_or_else(|| {
-            ExtensionError::RepositoryError {
-                message: "Extension is not installed".to_owned(),
+            ExtensionError::RepositoryFailed {
+                detail: "Extension is not installed".to_owned(),
             }
         })?;
         rec.priority = priority;
@@ -710,13 +710,13 @@ impl ExtensionManager {
     ) -> Result<(), ExtensionError> {
         serde_json::from_str::<serde_json::Value>(settings_json).map_err(|_| {
             ExtensionError::InvalidManifest {
-                message: "Settings must be valid JSON".to_owned(),
+                detail: "Settings must be valid JSON".to_owned(),
             }
         })?;
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let rec = guard.installed.get_mut(extension_id).ok_or_else(|| {
-            ExtensionError::RepositoryError {
-                message: "Extension is not installed".to_owned(),
+            ExtensionError::RepositoryFailed {
+                detail: "Extension is not installed".to_owned(),
             }
         })?;
         rec.settings_json = settings_json.to_owned();
@@ -810,7 +810,7 @@ impl ExtensionManager {
                 .into_iter()
                 .next()
                 .ok_or_else(|| ExtensionError::ProviderUnavailable {
-                    message: format!("Extension '{provider_id}' is not enabled or trusted"),
+                    detail: format!("Extension '{provider_id}' is not enabled or trusted"),
                 })?;
         let cancel = self.register_cancel(&format!("ep:{provider_id}"));
         let _permit = self.scheduler.acquire(priority, cancel.clone()).await?;
@@ -833,7 +833,7 @@ impl ExtensionManager {
             .ok()
             .flatten()
             .ok_or_else(|| ExtensionError::AnimeNotFound {
-                message: format!("{} did not match '{}'", provider.manifest.name, query.title),
+                detail: format!("{} did not match '{}'", provider.manifest.name, query.title),
             })?;
 
         let ep_arg = serde_json::to_string(&matched).unwrap_or_else(|_| "{}".to_owned());
@@ -851,7 +851,7 @@ impl ExtensionManager {
             .await?;
         let episodes: Vec<ExtensionEpisode> =
             serde_json::from_str(&raw_eps).map_err(|_| ExtensionError::EpisodeUnavailable {
-                message: "Invalid episode list JSON".to_owned(),
+                detail: "Invalid episode list JSON".to_owned(),
             })?;
         Ok((matched, episodes))
     }
@@ -902,11 +902,11 @@ impl ExtensionManager {
                 .into_iter()
                 .next()
                 .ok_or_else(|| ExtensionError::ProviderUnavailable {
-                    message: format!("Extension '{provider_id}' is not enabled"),
+                    detail: format!("Extension '{provider_id}' is not enabled"),
                 })?;
         if !provider.manifest.capabilities.refresh_stream {
             return Err(ExtensionError::ExpiredStream {
-                message: "Provider does not support refreshing expired streams".to_owned(),
+                detail: "Provider does not support refreshing expired streams".to_owned(),
             });
         }
         let cancel = self.register_cancel(&format!("refresh:{provider_id}"));
@@ -939,7 +939,7 @@ impl ExtensionManager {
         list.into_iter()
             .next()
             .ok_or_else(|| ExtensionError::ExpiredStream {
-                message: "Refreshed stream did not pass native playback validation".to_owned(),
+                detail: "Refreshed stream did not pass native playback validation".to_owned(),
             })
     }
 

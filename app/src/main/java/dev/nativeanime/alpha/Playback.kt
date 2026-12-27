@@ -109,6 +109,8 @@ internal data class PlayableEpisode(
     val providerAudio: String? = null,
     val mimeType: String? = null,
     val externalSubtitles: List<ExternalPlaybackSubtitle> = emptyList(),
+    val extensionProviderId: String? = null,
+    val availableSources: List<ExtensionSourceOption> = emptyList(),
 )
 
 private val playbackHttpClient by lazy {
@@ -893,6 +895,14 @@ internal fun PlaybackScreen(request: PlaybackSessionRequest, titleLogo: String? 
         }
     }
 
+    // Throttle nonessential extension workers while video playback is active.
+    DisposableEffect(Unit) {
+        StillExtensionController.setActivePlaybackIfInitialized(true)
+        onDispose {
+            StillExtensionController.setActivePlaybackIfInitialized(false)
+        }
+    }
+
     // Single active engine lifecycle tied to (lifecycle, episode, activeEngineKind).
     DisposableEffect(lifecycle, episode, activeEngineKind, resolveAttempt) {
         val safeInitialSpeed = sanitizePlaybackSpeed(speed)
@@ -949,9 +959,9 @@ internal fun PlaybackScreen(request: PlaybackSessionRequest, titleLogo: String? 
                 if (disposed || !started) return@launch
 
                 if (activeEngineKind == PlayerEngineKind.LibMpv) {
-                    if (resolvedEpisode.providerEpisode != null) {
+                    if (resolvedEpisode.providerEpisode != null && !isValidStreamUri(resolvedEpisode.uri.toString())) {
                         mpvTransport.showSourceError(
-                            "Use Media3 for this AniKoto stream.",
+                            "Invalid native stream URL.",
                             PlayerErrorKind.UnsupportedFormat,
                         )
                         openJob = null

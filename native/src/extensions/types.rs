@@ -7,51 +7,51 @@ pub const REPO_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, uniffi::Error)]
 pub enum ExtensionError {
-    InitFailed { message: String },
-    IncompatibleSdk { message: String },
-    InvalidManifest { message: String },
-    Untrusted { message: String },
-    PermissionViolation { message: String },
-    Timeout { message: String },
-    MemoryLimit { message: String },
-    NetworkTimeout { message: String },
-    RateLimited { message: String },
-    ProviderUnavailable { message: String },
-    AnimeNotFound { message: String },
-    EpisodeUnavailable { message: String },
-    AudioUnavailable { message: String },
-    UnsupportedMedia { message: String },
-    ExpiredStream { message: String },
-    IntegrityMismatch { message: String },
-    RepositoryError { message: String },
-    QueueFull { message: String },
-    Cancelled { message: String },
-    Internal { message: String },
+    InitFailed { detail: String },
+    IncompatibleSdk { detail: String },
+    InvalidManifest { detail: String },
+    Untrusted { detail: String },
+    PermissionViolation { detail: String },
+    Timeout { detail: String },
+    MemoryLimit { detail: String },
+    NetworkTimeout { detail: String },
+    RateLimited { detail: String },
+    ProviderUnavailable { detail: String },
+    AnimeNotFound { detail: String },
+    EpisodeUnavailable { detail: String },
+    AudioUnavailable { detail: String },
+    UnsupportedMedia { detail: String },
+    ExpiredStream { detail: String },
+    IntegrityMismatch { detail: String },
+    RepositoryFailed { detail: String },
+    QueueFull { detail: String },
+    Cancelled { detail: String },
+    Internal { detail: String },
 }
 
 impl fmt::Display for ExtensionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InitFailed { message }
-            | Self::IncompatibleSdk { message }
-            | Self::InvalidManifest { message }
-            | Self::Untrusted { message }
-            | Self::PermissionViolation { message }
-            | Self::Timeout { message }
-            | Self::MemoryLimit { message }
-            | Self::NetworkTimeout { message }
-            | Self::RateLimited { message }
-            | Self::ProviderUnavailable { message }
-            | Self::AnimeNotFound { message }
-            | Self::EpisodeUnavailable { message }
-            | Self::AudioUnavailable { message }
-            | Self::UnsupportedMedia { message }
-            | Self::ExpiredStream { message }
-            | Self::IntegrityMismatch { message }
-            | Self::RepositoryError { message }
-            | Self::QueueFull { message }
-            | Self::Cancelled { message }
-            | Self::Internal { message } => f.write_str(message),
+            Self::InitFailed { detail }
+            | Self::IncompatibleSdk { detail }
+            | Self::InvalidManifest { detail }
+            | Self::Untrusted { detail }
+            | Self::PermissionViolation { detail }
+            | Self::Timeout { detail }
+            | Self::MemoryLimit { detail }
+            | Self::NetworkTimeout { detail }
+            | Self::RateLimited { detail }
+            | Self::ProviderUnavailable { detail }
+            | Self::AnimeNotFound { detail }
+            | Self::EpisodeUnavailable { detail }
+            | Self::AudioUnavailable { detail }
+            | Self::UnsupportedMedia { detail }
+            | Self::ExpiredStream { detail }
+            | Self::IntegrityMismatch { detail }
+            | Self::RepositoryFailed { detail }
+            | Self::QueueFull { detail }
+            | Self::Cancelled { detail }
+            | Self::Internal { detail } => f.write_str(detail),
         }
     }
 }

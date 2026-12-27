@@ -123,6 +123,7 @@ class StillApplication : Application(), SingletonImageLoader.Factory {
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
+        StillExtensionController.onMemoryPressureIfInitialized(level)
         val memoryCache = SingletonImageLoader.get(this).memoryCache ?: return
         when {
             level >= ComponentCallbacks2.TRIM_MEMORY_COMPLETE ||

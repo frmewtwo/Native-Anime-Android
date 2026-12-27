@@ -17,6 +17,10 @@ cargo build --locked --lib
 cargo run --locked --features bindgen --bin generate-bindings -- \
     generate --language kotlin --no-format --out-dir "$generated/kotlin" \
     target/debug/libnative_anime_core.so
+if [ -n "${ANDROID_NDK_HOME:-}" ] && [ -z "${LIBCLANG_PATH:-}" ]; then
+    LIBCLANG_PATH="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/lib"
+    export LIBCLANG_PATH
+fi
 CARGO_NDK_PLATFORM=28 cargo ndk -t "$abi" -o "$generated/jniLibs" build --locked --release --lib
 
 if [ "${STILL_SKIP_MPV:-0}" != "1" ]; then

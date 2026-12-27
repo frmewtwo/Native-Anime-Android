@@ -18,7 +18,7 @@ pub fn parse_and_validate_extension_manifest(
 ) -> Result<ExtensionManifest, ExtensionError> {
     let manifest: ExtensionManifest =
         serde_json::from_str(raw_json).map_err(|e| ExtensionError::InvalidManifest {
-            message: format!("Invalid extension manifest JSON: {e}"),
+            detail: format!("Invalid extension manifest JSON: {e}"),
         })?;
     validate_extension_manifest(&manifest)?;
     Ok(manifest)
@@ -27,7 +27,7 @@ pub fn parse_and_validate_extension_manifest(
 pub fn validate_extension_manifest(manifest: &ExtensionManifest) -> Result<(), ExtensionError> {
     if manifest.schema_version != MANIFEST_SCHEMA_VERSION {
         return Err(ExtensionError::InvalidManifest {
-            message: format!(
+            detail: format!(
                 "Unsupported manifest schema version {} (expected {})",
                 manifest.schema_version, MANIFEST_SCHEMA_VERSION
             ),
@@ -36,12 +36,12 @@ pub fn validate_extension_manifest(manifest: &ExtensionManifest) -> Result<(), E
     validate_extension_id(&manifest.id)?;
     if manifest.name.trim().is_empty() {
         return Err(ExtensionError::InvalidManifest {
-            message: "Extension name must not be empty".to_owned(),
+            detail: "Extension name must not be empty".to_owned(),
         });
     }
     semver::Version::parse(manifest.version.trim()).map_err(|_| {
         ExtensionError::InvalidManifest {
-            message: format!("Invalid extension semver version: {}", manifest.version),
+            detail: format!("Invalid extension semver version: {}", manifest.version),
         }
     })?;
     validate_sdk_compatibility(&manifest.sdk_version)?;
@@ -54,7 +54,7 @@ pub fn validate_extension_manifest(manifest: &ExtensionManifest) -> Result<(), E
             .all(|c| c.is_ascii_hexdigit())
     {
         return Err(ExtensionError::InvalidManifest {
-            message: "Manifest must provide a 64-character hex sha256 checksum".to_owned(),
+            detail: "Manifest must provide a 64-character hex sha256 checksum".to_owned(),
         });
     }
     Ok(())
@@ -65,11 +65,11 @@ pub fn parse_and_validate_repo_manifest(
 ) -> Result<RepositoryManifest, ExtensionError> {
     let repo: RepositoryManifest =
         serde_json::from_str(raw_json).map_err(|e| ExtensionError::InvalidManifest {
-            message: format!("Invalid repository manifest JSON: {e}"),
+            detail: format!("Invalid repository manifest JSON: {e}"),
         })?;
     if repo.schema_version != REPO_SCHEMA_VERSION {
         return Err(ExtensionError::InvalidManifest {
-            message: format!(
+            detail: format!(
                 "Unsupported repository schema version {} (expected {})",
                 repo.schema_version, REPO_SCHEMA_VERSION
             ),
@@ -78,14 +78,14 @@ pub fn parse_and_validate_repo_manifest(
     validate_extension_id(&repo.id)?;
     if repo.name.trim().is_empty() {
         return Err(ExtensionError::InvalidManifest {
-            message: "Repository name must not be empty".to_owned(),
+            detail: "Repository name must not be empty".to_owned(),
         });
     }
     let mut seen_ids = HashSet::new();
     for ext in &repo.extensions {
         if !seen_ids.insert(ext.id.clone()) {
             return Err(ExtensionError::InvalidManifest {
-                message: format!("Duplicate extension ID '{}' in repository manifest", ext.id),
+                detail: format!("Duplicate extension ID '{}' in repository manifest", ext.id),
             });
         }
         // Validate per-extension metadata lazily except ID/entry/sha256 so one incompatible
@@ -105,17 +105,17 @@ pub fn verify_extension_package(
     validate_extension_manifest(manifest)?;
     if script_bytes.is_empty() {
         return Err(ExtensionError::IntegrityMismatch {
-            message: "Extension script is empty".to_owned(),
+            detail: "Extension script is empty".to_owned(),
         });
     }
     if script_bytes.len() > 1024 * 1024 {
         return Err(ExtensionError::InvalidManifest {
-            message: "Extension script exceeds 1 MiB size limit".to_owned(),
+            detail: "Extension script exceeds 1 MiB size limit".to_owned(),
         });
     }
     if std::str::from_utf8(script_bytes).is_err() {
         return Err(ExtensionError::IntegrityMismatch {
-            message: "Extension script must be valid UTF-8 JavaScript".to_owned(),
+            detail: "Extension script must be valid UTF-8 JavaScript".to_owned(),
         });
     }
     verify_sha256(script_bytes, &manifest.sha256)?;
@@ -126,12 +126,12 @@ pub fn verify_extension_package(
         }
         (None, Some(pinned), _) if !pinned.trim().is_empty() => {
             return Err(ExtensionError::Untrusted {
-                message: "Repository pins a publisher key, but extension is unsigned".to_owned(),
+                detail: "Repository pins a publisher key, but extension is unsigned".to_owned(),
             });
         }
         (None, _, true) => {
             return Err(ExtensionError::Untrusted {
-                message: "Extension package signature is required".to_owned(),
+                detail: "Extension package signature is required".to_owned(),
             });
         }
         (None, _, false) => {}
@@ -148,7 +148,7 @@ pub fn check_update_allowed(
     let ord = compare_versions(new_version, current_version)?;
     if ord == std::cmp::Ordering::Less {
         return Err(ExtensionError::InvalidManifest {
-            message: format!(
+            detail: format!(
                 "Downgrading extension from {current_version} to {new_version} is not allowed"
             ),
         });
@@ -160,7 +160,7 @@ pub fn check_update_allowed(
             Some(next) if next.trim().eq_ignore_ascii_case(pinned.trim()) => {}
             _ => {
                 return Err(ExtensionError::Untrusted {
-                    message: "Extension update signing key does not match installed publisher"
+                    detail: "Extension update signing key does not match installed publisher"
                         .to_owned(),
                 });
             }
@@ -175,17 +175,17 @@ pub fn resolve_entry_url(
 ) -> Result<String, ExtensionError> {
     validate_relative_entry_path(entry_point)?;
     let base =
-        Url::parse(repo_manifest_url.trim()).map_err(|_| ExtensionError::RepositoryError {
-            message: "Invalid repository URL".to_owned(),
+        Url::parse(repo_manifest_url.trim()).map_err(|_| ExtensionError::RepositoryFailed {
+            detail: "Invalid repository URL".to_owned(),
         })?;
     let resolved = base
         .join(entry_point)
-        .map_err(|_| ExtensionError::RepositoryError {
-            message: "Could not resolve extension entry URL".to_owned(),
+        .map_err(|_| ExtensionError::RepositoryFailed {
+            detail: "Could not resolve extension entry URL".to_owned(),
         })?;
     if resolved.host_str() != base.host_str() || resolved.scheme() != base.scheme() {
         return Err(ExtensionError::PermissionViolation {
-            message: "Extension entry point must stay on the same origin as its repository"
+            detail: "Extension entry point must stay on the same origin as its repository"
                 .to_owned(),
         });
     }
@@ -211,7 +211,7 @@ pub fn atomic_install_script(
 ) -> Result<(), ExtensionError> {
     let dir = script_dir_for(storage_root, ext_id);
     fs::create_dir_all(&dir).map_err(|e| ExtensionError::Internal {
-        message: format!("Failed creating extension directory: {e}"),
+        detail: format!("Failed creating extension directory: {e}"),
     })?;
     let tmp = dir.join("staging.mjs.tmp");
     let active = active_script_path(storage_root, ext_id);
@@ -224,14 +224,14 @@ pub fn atomic_install_script(
             .write(true)
             .open(&tmp)
             .map_err(|e| ExtensionError::Internal {
-                message: format!("Failed staging extension script: {e}"),
+                detail: format!("Failed staging extension script: {e}"),
             })?;
         f.write_all(script_bytes)
             .and_then(|()| f.sync_all())
             .map_err(|e| {
                 let _ = fs::remove_file(&tmp);
                 ExtensionError::Internal {
-                    message: format!("Failed writing staged script: {e}"),
+                    detail: format!("Failed writing staged script: {e}"),
                 }
             })?;
     }
@@ -242,7 +242,7 @@ pub fn atomic_install_script(
     fs::rename(&tmp, &active).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         ExtensionError::Internal {
-            message: format!("Atomic extension install failed: {e}"),
+            detail: format!("Atomic extension install failed: {e}"),
         }
     })?;
     Ok(())
@@ -252,18 +252,18 @@ pub fn rollback_script(storage_root: &Path, ext_id: &str) -> Result<(), Extensio
     let active = active_script_path(storage_root, ext_id);
     let backup = backup_script_path(storage_root, ext_id);
     if !backup.exists() {
-        return Err(ExtensionError::RepositoryError {
-            message: "No previous version available for rollback".to_owned(),
+        return Err(ExtensionError::RepositoryFailed {
+            detail: "No previous version available for rollback".to_owned(),
         });
     }
     let tmp = script_dir_for(storage_root, ext_id).join("rollback.mjs.tmp");
     fs::copy(&backup, &tmp).map_err(|e| ExtensionError::Internal {
-        message: format!("Failed preparing rollback: {e}"),
+        detail: format!("Failed preparing rollback: {e}"),
     })?;
     fs::rename(&tmp, &active).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         ExtensionError::Internal {
-            message: format!("Failed committing rollback: {e}"),
+            detail: format!("Failed committing rollback: {e}"),
         }
     })?;
     let _ = fs::remove_file(&backup);
@@ -273,7 +273,7 @@ pub fn rollback_script(storage_root: &Path, ext_id: &str) -> Result<(), Extensio
 pub fn atomic_write_json(path: &Path, raw: &[u8]) -> Result<(), ExtensionError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| ExtensionError::Internal {
-            message: format!("Failed creating state directory: {e}"),
+            detail: format!("Failed creating state directory: {e}"),
         })?;
     }
     let tmp = path.with_extension("json.tmp");
@@ -284,19 +284,19 @@ pub fn atomic_write_json(path: &Path, raw: &[u8]) -> Result<(), ExtensionError> 
             .write(true)
             .open(&tmp)
             .map_err(|e| ExtensionError::Internal {
-                message: format!("Failed writing temp state file: {e}"),
+                detail: format!("Failed writing temp state file: {e}"),
             })?;
         f.write_all(raw).and_then(|()| f.sync_all()).map_err(|e| {
             let _ = fs::remove_file(&tmp);
             ExtensionError::Internal {
-                message: format!("Failed syncing state file: {e}"),
+                detail: format!("Failed syncing state file: {e}"),
             }
         })?;
     }
     fs::rename(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         ExtensionError::Internal {
-            message: format!("Failed renaming state file: {e}"),
+            detail: format!("Failed renaming state file: {e}"),
         }
     })
 }

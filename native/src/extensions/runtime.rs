@@ -338,10 +338,10 @@ impl ExtensionRuntimeHost {
         self.tx
             .send(WorkerCommand::Call(Box::new(call)))
             .map_err(|_| ExtensionError::InitFailed {
-                message: "QuickJS worker thread is unavailable".to_owned(),
+                detail: "QuickJS worker thread is unavailable".to_owned(),
             })?;
         reply_rx.await.map_err(|_| ExtensionError::Internal {
-            message: "QuickJS worker dropped response channel".to_owned(),
+            detail: "QuickJS worker dropped response channel".to_owned(),
         })?
     }
 
@@ -425,7 +425,7 @@ fn run_worker_loop(
 
                 let Some(slot) = slots.get_mut(&ext_id) else {
                     let _ = call.reply.send(Err(ExtensionError::InitFailed {
-                        message: "Extension context failed to initialize".to_owned(),
+                        detail: "Extension context failed to initialize".to_owned(),
                     }));
                     continue;
                 };
@@ -477,7 +477,7 @@ fn create_and_init_slot(
     tokio_handle: &tokio::runtime::Handle,
 ) -> Result<LoadedSlot, ExtensionError> {
     let runtime = Runtime::new().map_err(|e| ExtensionError::InitFailed {
-        message: format!("Failed creating QuickJS runtime: {e}"),
+        detail: format!("Failed creating QuickJS runtime: {e}"),
     })?;
     runtime.set_memory_limit(memory_limit);
     runtime.set_max_stack_size(DEFAULT_STACK_LIMIT_BYTES);
@@ -488,7 +488,7 @@ fn create_and_init_slot(
     runtime.set_interrupt_handler(Some(Box::new(move || int_ref.should_interrupt())));
 
     let context = Context::full(&runtime).map_err(|e| ExtensionError::InitFailed {
-        message: format!("Failed creating QuickJS context: {e}"),
+        detail: format!("Failed creating QuickJS context: {e}"),
     })?;
 
     let slot = LoadedSlot {
@@ -665,7 +665,7 @@ fn execute_call_on_slot(
         let done: bool = globals.get("__active_done").unwrap_or(false);
         if !done {
             return Err(ExtensionError::Timeout {
-                message: format!("Extension call '{method}' did not settle before deadline"),
+                detail: format!("Extension call '{method}' did not settle before deadline"),
             });
         }
         let ok: bool = globals.get("__active_ok").unwrap_or(false);
@@ -676,21 +676,21 @@ fn execute_call_on_slot(
         } else if let Some((code, msg)) = val.split_once("::") {
             Err(match code {
                 "PermissionViolation" => ExtensionError::PermissionViolation {
-                    message: msg.to_owned(),
+                    detail: msg.to_owned(),
                 },
                 "RateLimited" => ExtensionError::RateLimited {
-                    message: msg.to_owned(),
+                    detail: msg.to_owned(),
                 },
                 "NetworkTimeout" => ExtensionError::NetworkTimeout {
-                    message: msg.to_owned(),
+                    detail: msg.to_owned(),
                 },
                 "ProviderUnavailable" => ExtensionError::ProviderUnavailable {
-                    message: msg.to_owned(),
+                    detail: msg.to_owned(),
                 },
-                _ => ExtensionError::ProviderUnavailable { message: val },
+                _ => ExtensionError::ProviderUnavailable { detail: val },
             })
         } else {
-            Err(ExtensionError::ProviderUnavailable { message: val })
+            Err(ExtensionError::ProviderUnavailable { detail: val })
         }
     })
 }
@@ -706,12 +706,12 @@ fn drive_event_loop(
     loop {
         if cancel.load(Ordering::Acquire) {
             return Err(ExtensionError::Cancelled {
-                message: "Extension execution cancelled".to_owned(),
+                detail: "Extension execution cancelled".to_owned(),
             });
         }
         if Instant::now() >= deadline {
             return Err(ExtensionError::Timeout {
-                message: "Extension execution timed out".to_owned(),
+                detail: "Extension execution timed out".to_owned(),
             });
         }
 
@@ -720,20 +720,20 @@ fn drive_event_loop(
                 ctx.drain_jobs().map_err(|err| {
                     if slot.interrupt_state.cancelled.load(Ordering::Acquire) {
                         ExtensionError::Cancelled {
-                            message: "Extension execution cancelled".to_owned(),
+                            detail: "Extension execution cancelled".to_owned(),
                         }
                     } else if slot.interrupt_state.out_of_time.load(Ordering::Acquire) {
                         ExtensionError::Timeout {
-                            message: "Extension exceeded execution deadline".to_owned(),
+                            detail: "Extension exceeded execution deadline".to_owned(),
                         }
                     } else {
                         let detail = format!("{err:?}");
                         if detail.to_ascii_lowercase().contains("out of memory") {
                             ExtensionError::MemoryLimit {
-                                message: "Extension exceeded runtime memory limit".to_owned(),
+                                detail: "Extension exceeded runtime memory limit".to_owned(),
                             }
                         } else {
-                            ExtensionError::ProviderUnavailable { message: detail }
+                            ExtensionError::ProviderUnavailable { detail }
                         }
                     }
                 })
@@ -741,12 +741,12 @@ fn drive_event_loop(
             drain_res?;
             if cancel.load(Ordering::Acquire) {
                 return Err(ExtensionError::Cancelled {
-                    message: "Extension execution cancelled".to_owned(),
+                    detail: "Extension execution cancelled".to_owned(),
                 });
             }
             if Instant::now() >= deadline {
                 return Err(ExtensionError::Timeout {
-                    message: "Extension execution timed out".to_owned(),
+                    detail: "Extension execution timed out".to_owned(),
                 });
             }
         }
@@ -842,7 +842,7 @@ fn install_host_bridge<'js>(
     cancel: &Arc<AtomicBool>,
 ) -> Result<(), ExtensionError> {
     let host = Object::new(ctx.clone()).map_err(|e| ExtensionError::InitFailed {
-        message: format!("Host object creation failed: {e}"),
+        detail: format!("Host object creation failed: {e}"),
     })?;
     let sdk = STILL_SDK_VERSION.to_owned();
     host.set(
@@ -850,7 +850,7 @@ fn install_host_bridge<'js>(
         Function::new(ctx.clone(), move || sdk.clone()),
     )
     .map_err(|e| ExtensionError::InitFailed {
-        message: e.to_string(),
+        detail: e.to_string(),
     })?;
     let cfg = settings_json.to_owned();
     host.set(
@@ -858,21 +858,21 @@ fn install_host_bridge<'js>(
         Function::new(ctx.clone(), move || cfg.clone()),
     )
     .map_err(|e| ExtensionError::InitFailed {
-        message: e.to_string(),
+        detail: e.to_string(),
     })?;
     host.set(
         "sha256",
         Function::new(ctx.clone(), |s: String| sha256_hex(s.as_bytes())),
     )
     .map_err(|e| ExtensionError::InitFailed {
-        message: e.to_string(),
+        detail: e.to_string(),
     })?;
     host.set(
         "b64Encode",
         Function::new(ctx.clone(), |s: String| BASE64.encode(s.as_bytes())),
     )
     .map_err(|e| ExtensionError::InitFailed {
-        message: e.to_string(),
+        detail: e.to_string(),
     })?;
     host.set(
         "b64Decode",
@@ -885,7 +885,7 @@ fn install_host_bridge<'js>(
         }),
     )
     .map_err(|e| ExtensionError::InitFailed {
-        message: e.to_string(),
+        detail: e.to_string(),
     })?;
     host.set(
         "log",
@@ -895,7 +895,7 @@ fn install_host_bridge<'js>(
         }),
     )
     .map_err(|e| ExtensionError::InitFailed {
-        message: e.to_string(),
+        detail: e.to_string(),
     })?;
 
     let ext_id = manifest.id.clone();
@@ -905,7 +905,7 @@ fn install_host_bridge<'js>(
         Function::new(ctx.clone(), move |key: String| st_get.get(&ext_id, &key)),
     )
     .map_err(|e| ExtensionError::InitFailed {
-        message: e.to_string(),
+        detail: e.to_string(),
     })?;
 
     let ext_id = manifest.id.clone();
@@ -917,7 +917,7 @@ fn install_host_bridge<'js>(
         }),
     )
     .map_err(|e| ExtensionError::InitFailed {
-        message: e.to_string(),
+        detail: e.to_string(),
     })?;
 
     let ext_id = manifest.id.clone();
@@ -927,7 +927,7 @@ fn install_host_bridge<'js>(
         Function::new(ctx.clone(), move |key: String| st_rm.remove(&ext_id, &key)),
     )
     .map_err(|e| ExtensionError::InitFailed {
-        message: e.to_string(),
+        detail: e.to_string(),
     })?;
 
     attach_fetch_and_timer_fns(
@@ -944,7 +944,7 @@ fn install_host_bridge<'js>(
     globals
         .set("__host", host)
         .map_err(|e| ExtensionError::InitFailed {
-            message: e.to_string(),
+            detail: e.to_string(),
         })?;
     Ok(())
 }
@@ -963,7 +963,7 @@ fn install_fetch_and_timer_rebind<'js>(
     cancel: &Arc<AtomicBool>,
 ) -> Result<(), ExtensionError> {
     let rebind = Object::new(ctx.clone()).map_err(|e| ExtensionError::InitFailed {
-        message: e.to_string(),
+        detail: e.to_string(),
     })?;
     attach_fetch_and_timer_fns(
         ctx,
@@ -979,7 +979,7 @@ fn install_fetch_and_timer_rebind<'js>(
     globals
         .set("__rebind", rebind)
         .map_err(|e| ExtensionError::InitFailed {
-            message: e.to_string(),
+            detail: e.to_string(),
         })?;
     ctx.eval::<(), _>(
         "(function(){\
@@ -989,7 +989,7 @@ fn install_fetch_and_timer_rebind<'js>(
         })();",
     )
     .map_err(|e| ExtensionError::InitFailed {
-        message: e.to_string(),
+        detail: e.to_string(),
     })?;
     Ok(())
 }
@@ -1027,13 +1027,13 @@ fn attach_fetch_and_timer_fns<'js>(
                 handle.spawn(async move {
                     let result = if cancel_f.load(Ordering::Acquire) {
                         Err(ExtensionError::Cancelled {
-                            message: "Fetch cancelled".to_owned(),
+                            detail: "Fetch cancelled".to_owned(),
                         })
                     } else {
                         match serde_json::from_str::<HttpRequest>(&req_json) {
                             Ok(req) => net.fetch(&provider_id, &perms, req).await,
                             Err(_) => Err(ExtensionError::PermissionViolation {
-                                message: "Malformed fetch request object".to_owned(),
+                                detail: "Malformed fetch request object".to_owned(),
                             }),
                         }
                     };
@@ -1044,7 +1044,7 @@ fn attach_fetch_and_timer_fns<'js>(
             }),
         )
         .map_err(|e| ExtensionError::InitFailed {
-            message: e.to_string(),
+            detail: e.to_string(),
         })?;
 
     let handle_t = tokio_handle.clone();
@@ -1071,7 +1071,7 @@ fn attach_fetch_and_timer_fns<'js>(
             }),
         )
         .map_err(|e| ExtensionError::InitFailed {
-            message: e.to_string(),
+            detail: e.to_string(),
         })?;
     Ok(())
 }
@@ -1084,12 +1084,12 @@ fn classify_qjs_error(
 ) -> ExtensionError {
     if interrupt.cancelled.load(Ordering::Acquire) {
         return ExtensionError::Cancelled {
-            message: "Extension execution cancelled".to_owned(),
+            detail: "Extension execution cancelled".to_owned(),
         };
     }
     if interrupt.out_of_time.load(Ordering::Acquire) {
         return ExtensionError::Timeout {
-            message: "Extension exceeded execution deadline".to_owned(),
+            detail: "Extension exceeded execution deadline".to_owned(),
         };
     }
     let detail = if matches!(err, rquickjs::Error::Exception) {
@@ -1103,12 +1103,12 @@ fn classify_qjs_error(
     };
     if detail.to_ascii_lowercase().contains("out of memory") {
         return ExtensionError::MemoryLimit {
-            message: "Extension exceeded runtime memory limit".to_owned(),
+            detail: "Extension exceeded runtime memory limit".to_owned(),
         };
     }
     if is_init {
-        ExtensionError::InitFailed { message: detail }
+        ExtensionError::InitFailed { detail }
     } else {
-        ExtensionError::ProviderUnavailable { message: detail }
+        ExtensionError::ProviderUnavailable { detail }
     }
 }

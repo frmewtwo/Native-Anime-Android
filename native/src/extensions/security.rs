@@ -34,13 +34,13 @@ pub fn verify_sha256(bytes: &[u8], expected_hex: &str) -> Result<(), ExtensionEr
     let expected = expected_hex.trim().to_ascii_lowercase();
     if expected.len() != 64 || !expected.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(ExtensionError::InvalidManifest {
-            message: "Manifest sha256 must be a 64-character hex string".to_owned(),
+            detail: "Manifest sha256 must be a 64-character hex string".to_owned(),
         });
     }
     let actual = sha256_hex(bytes);
     if !constant_time_eq(actual.as_bytes(), expected.as_bytes()) {
         return Err(ExtensionError::IntegrityMismatch {
-            message: format!(
+            detail: format!(
                 "SHA-256 checksum mismatch (expected {}…, got {}…)",
                 &expected[..8],
                 &actual[..8]
@@ -80,7 +80,7 @@ pub fn verify_ed25519_signature(
 ) -> Result<(), ExtensionError> {
     if !sig.algorithm.eq_ignore_ascii_case("ed25519") {
         return Err(ExtensionError::Untrusted {
-            message: format!("Unsupported signature algorithm: {}", sig.algorithm),
+            detail: format!("Unsupported signature algorithm: {}", sig.algorithm),
         });
     }
     let key_hex = sig.public_key_hex.trim().to_ascii_lowercase();
@@ -90,7 +90,7 @@ pub fn verify_ed25519_signature(
             && !constant_time_eq(key_hex.as_bytes(), pinned_clean.as_bytes())
         {
             return Err(ExtensionError::Untrusted {
-                message: "Publisher signing key does not match pinned key".to_owned(),
+                detail: "Publisher signing key does not match pinned key".to_owned(),
             });
         }
     }
@@ -98,30 +98,30 @@ pub fn verify_ed25519_signature(
         .ok()
         .and_then(|v| v.try_into().ok())
         .ok_or_else(|| ExtensionError::Untrusted {
-            message: "Invalid Ed25519 public key encoding".to_owned(),
+            detail: "Invalid Ed25519 public key encoding".to_owned(),
         })?;
     let sig_bytes: [u8; 64] = hex::decode(sig.signature_hex.trim())
         .ok()
         .and_then(|v| v.try_into().ok())
         .ok_or_else(|| ExtensionError::Untrusted {
-            message: "Invalid Ed25519 signature encoding".to_owned(),
+            detail: "Invalid Ed25519 signature encoding".to_owned(),
         })?;
     let verifying_key =
         VerifyingKey::from_bytes(&key_bytes).map_err(|_| ExtensionError::Untrusted {
-            message: "Invalid Ed25519 public key".to_owned(),
+            detail: "Invalid Ed25519 public key".to_owned(),
         })?;
     let signature = Signature::from_bytes(&sig_bytes);
     verifying_key
         .verify(payload, &signature)
         .map_err(|_| ExtensionError::Untrusted {
-            message: "Ed25519 signature verification failed".to_owned(),
+            detail: "Ed25519 signature verification failed".to_owned(),
         })
 }
 
 pub fn validate_extension_id(id: &str) -> Result<(), ExtensionError> {
     if id.is_empty() || id.len() > MAX_EXTENSION_ID_LEN {
         return Err(ExtensionError::InvalidManifest {
-            message: "Extension ID must be 1..64 characters".to_owned(),
+            detail: "Extension ID must be 1..64 characters".to_owned(),
         });
     }
     let valid = id
@@ -130,9 +130,8 @@ pub fn validate_extension_id(id: &str) -> Result<(), ExtensionError> {
         && id.chars().next().is_some_and(|c| c.is_ascii_alphanumeric());
     if !valid {
         return Err(ExtensionError::InvalidManifest {
-            message:
-                "Extension ID must contain only lowercase ASCII letters, digits, '.', '-', '_'"
-                    .to_owned(),
+            detail: "Extension ID must contain only lowercase ASCII letters, digits, '.', '-', '_'"
+                .to_owned(),
         });
     }
     Ok(())
@@ -141,7 +140,7 @@ pub fn validate_extension_id(id: &str) -> Result<(), ExtensionError> {
 pub fn validate_relative_entry_path(entry: &str) -> Result<(), ExtensionError> {
     if entry.is_empty() || entry.len() > 200 || entry.contains('\\') || entry.starts_with('/') {
         return Err(ExtensionError::InvalidManifest {
-            message: "Entry point must be a safe relative path".to_owned(),
+            detail: "Entry point must be a safe relative path".to_owned(),
         });
     }
     let path = Path::new(entry);
@@ -150,7 +149,7 @@ pub fn validate_relative_entry_path(entry: &str) -> Result<(), ExtensionError> {
             Component::Normal(_) => {}
             _ => {
                 return Err(ExtensionError::InvalidManifest {
-                    message: "Entry point must not contain parent traversals or roots".to_owned(),
+                    detail: "Entry point must not contain parent traversals or roots".to_owned(),
                 });
             }
         }
@@ -162,7 +161,7 @@ pub fn validate_relative_entry_path(entry: &str) -> Result<(), ExtensionError> {
         .to_ascii_lowercase();
     if ext != "js" && ext != "mjs" {
         return Err(ExtensionError::InvalidManifest {
-            message: "Entry point must be a .js or .mjs file".to_owned(),
+            detail: "Entry point must be a .js or .mjs file".to_owned(),
         });
     }
     Ok(())
@@ -170,17 +169,15 @@ pub fn validate_relative_entry_path(entry: &str) -> Result<(), ExtensionError> {
 
 pub fn validate_sdk_compatibility(required_sdk: &str) -> Result<(), ExtensionError> {
     let host = Version::parse(STILL_SDK_VERSION).map_err(|e| ExtensionError::Internal {
-        message: format!("Invalid host SDK version: {e}"),
+        detail: format!("Invalid host SDK version: {e}"),
     })?;
     let required =
         Version::parse(required_sdk.trim()).map_err(|_| ExtensionError::IncompatibleSdk {
-            message: format!("Invalid SDK version string: {required_sdk}"),
+            detail: format!("Invalid SDK version string: {required_sdk}"),
         })?;
     if required.major != host.major || required > host {
         return Err(ExtensionError::IncompatibleSdk {
-            message: format!(
-                "Extension requires SDK {required}, host supports {host} (same major)"
-            ),
+            detail: format!("Extension requires SDK {required}, host supports {host} (same major)"),
         });
     }
     Ok(())
@@ -188,10 +185,10 @@ pub fn validate_sdk_compatibility(required_sdk: &str) -> Result<(), ExtensionErr
 
 pub fn compare_versions(a: &str, b: &str) -> Result<std::cmp::Ordering, ExtensionError> {
     let va = Version::parse(a.trim()).map_err(|_| ExtensionError::InvalidManifest {
-        message: format!("Invalid semver version: {a}"),
+        detail: format!("Invalid semver version: {a}"),
     })?;
     let vb = Version::parse(b.trim()).map_err(|_| ExtensionError::InvalidManifest {
-        message: format!("Invalid semver version: {b}"),
+        detail: format!("Invalid semver version: {b}"),
     })?;
     Ok(va.cmp(&vb))
 }
@@ -249,17 +246,17 @@ pub fn validate_extension_fetch_url(
     allow_loopback_test: bool,
 ) -> Result<Url, ExtensionError> {
     let url = Url::parse(raw_url.trim()).map_err(|_| ExtensionError::PermissionViolation {
-        message: "Malformed URL".to_owned(),
+        detail: "Malformed URL".to_owned(),
     })?;
     if !url.username().is_empty() || url.password().is_some() {
         return Err(ExtensionError::PermissionViolation {
-            message: "URL credentials are not permitted".to_owned(),
+            detail: "URL credentials are not permitted".to_owned(),
         });
     }
     let host = url
         .host_str()
         .ok_or_else(|| ExtensionError::PermissionViolation {
-            message: "URL is missing a host".to_owned(),
+            detail: "URL is missing a host".to_owned(),
         })?;
     let is_loopback = host.eq_ignore_ascii_case("localhost")
         || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
@@ -270,7 +267,7 @@ pub fn validate_extension_fetch_url(
             if allow_loopback_test && permissions.allow_http_loopback_for_tests && is_loopback => {}
         other => {
             return Err(ExtensionError::PermissionViolation {
-                message: format!("Disallowed URL scheme '{other}'; HTTPS is required"),
+                detail: format!("Disallowed URL scheme '{other}'; HTTPS is required"),
             });
         }
     }
@@ -280,18 +277,18 @@ pub fn validate_extension_fetch_url(
             && is_private_or_special_ip(ip)
         {
             return Err(ExtensionError::PermissionViolation {
-                message: "Requests to private or reserved IP ranges are blocked".to_owned(),
+                detail: "Requests to private or reserved IP ranges are blocked".to_owned(),
             });
         }
     } else if !(allow_loopback_test && permissions.allow_http_loopback_for_tests) {
         return Err(ExtensionError::PermissionViolation {
-            message: "Requests to loopback addresses are blocked".to_owned(),
+            detail: "Requests to loopback addresses are blocked".to_owned(),
         });
     }
 
     if !is_domain_permitted(host, permissions) {
         return Err(ExtensionError::PermissionViolation {
-            message: format!("Domain '{host}' is not declared in extension network permissions"),
+            detail: format!("Domain '{host}' is not declared in extension network permissions"),
         });
     }
     Ok(url)
@@ -299,17 +296,17 @@ pub fn validate_extension_fetch_url(
 
 pub fn validate_media_url(raw_url: &str, allow_loopback_test: bool) -> Result<Url, ExtensionError> {
     let url = Url::parse(raw_url.trim()).map_err(|_| ExtensionError::UnsupportedMedia {
-        message: "Invalid media URL".to_owned(),
+        detail: "Invalid media URL".to_owned(),
     })?;
     if !url.username().is_empty() || url.password().is_some() {
         return Err(ExtensionError::UnsupportedMedia {
-            message: "Media URL must not embed credentials".to_owned(),
+            detail: "Media URL must not embed credentials".to_owned(),
         });
     }
     let host = url
         .host_str()
         .ok_or_else(|| ExtensionError::UnsupportedMedia {
-            message: "Media URL missing host".to_owned(),
+            detail: "Media URL missing host".to_owned(),
         })?;
     let is_loopback = host.eq_ignore_ascii_case("localhost")
         || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
@@ -318,7 +315,7 @@ pub fn validate_media_url(raw_url: &str, allow_loopback_test: bool) -> Result<Ur
         "http" if allow_loopback_test && is_loopback => {}
         _ => {
             return Err(ExtensionError::UnsupportedMedia {
-                message: "Native playback requires HTTPS media URLs".to_owned(),
+                detail: "Native playback requires HTTPS media URLs".to_owned(),
             });
         }
     }
@@ -330,7 +327,7 @@ pub fn validate_media_url(raw_url: &str, allow_loopback_test: bool) -> Result<Ur
         || lower_path.contains("/player/")
     {
         return Err(ExtensionError::UnsupportedMedia {
-            message: "HTML embed/player URLs cannot be passed to native playback".to_owned(),
+            detail: "HTML embed/player URLs cannot be passed to native playback".to_owned(),
         });
     }
     Ok(url)
@@ -353,7 +350,7 @@ pub fn sanitize_headers(
 ) -> Result<Vec<ExtensionHeader>, ExtensionError> {
     if headers.len() > 16 {
         return Err(ExtensionError::PermissionViolation {
-            message: "Too many custom request headers (max 16)".to_owned(),
+            detail: "Too many custom request headers (max 16)".to_owned(),
         });
     }
     let mut out = Vec::with_capacity(headers.len());
@@ -362,13 +359,13 @@ pub fn sanitize_headers(
         let value = h.value.trim();
         if !is_valid_header_name(name) || !is_valid_header_value(value) {
             return Err(ExtensionError::PermissionViolation {
-                message: format!("Invalid HTTP header '{name}'"),
+                detail: format!("Invalid HTTP header '{name}'"),
             });
         }
         let lower = name.to_ascii_lowercase();
         if TRANSPORT_HEADERS.contains(&lower.as_str()) {
             return Err(ExtensionError::PermissionViolation {
-                message: format!("Header '{name}' is restricted"),
+                detail: format!("Header '{name}' is restricted"),
             });
         }
         out.push(ExtensionHeader {

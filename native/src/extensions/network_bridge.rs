@@ -117,13 +117,13 @@ impl ExtensionNetworkBridge {
                 .timeout(REQUEST_TIMEOUT)
                 .build()
                 .map_err(|e| ExtensionError::Internal {
-                    message: format!("Failed building extension HTTP client: {e}"),
+                    detail: format!("Failed building extension HTTP client: {e}"),
                 })?
         } else {
             // Reuse STILL's persistent, rustls-backed, redirect-disabled Reqwest client.
             crate::network::client()
                 .map_err(|e| ExtensionError::ProviderUnavailable {
-                    message: e.to_string(),
+                    detail: e.to_string(),
                 })?
                 .clone()
         };
@@ -204,7 +204,7 @@ impl ExtensionNetworkBridge {
         {
             let secs = until.saturating_duration_since(now).as_secs().max(1);
             return Err(ExtensionError::RateLimited {
-                message: format!("Provider '{provider_id}' is cooling down ({secs}s remaining)"),
+                detail: format!("Provider '{provider_id}' is cooling down ({secs}s remaining)"),
             });
         }
         while state
@@ -216,7 +216,7 @@ impl ExtensionNetworkBridge {
         }
         if state.requests.len() >= state.rpm_limit {
             return Err(ExtensionError::RateLimited {
-                message: format!("Provider '{provider_id}' request budget reached"),
+                detail: format!("Provider '{provider_id}' request budget reached"),
             });
         }
         state.requests.push_back(now);
@@ -298,11 +298,11 @@ impl ExtensionNetworkBridge {
     ) -> Result<HttpResponse, ExtensionError> {
         let method = Method::from_bytes(request.method.trim().to_ascii_uppercase().as_bytes())
             .map_err(|_| ExtensionError::PermissionViolation {
-                message: format!("Unsupported HTTP method: {}", request.method),
+                detail: format!("Unsupported HTTP method: {}", request.method),
             })?;
         if !matches!(method, Method::GET | Method::HEAD | Method::POST) {
             return Err(ExtensionError::PermissionViolation {
-                message: format!("HTTP method {method} is not permitted for extensions"),
+                detail: format!("HTTP method {method} is not permitted for extensions"),
             });
         }
         let safe_headers = sanitize_headers(&request.headers)?;
@@ -359,7 +359,7 @@ impl ExtensionNetworkBridge {
         )
         .await
         .map_err(|_| ExtensionError::NetworkTimeout {
-            message: format!("Network request timed out after {} ms", timeout.as_millis()),
+            detail: format!("Network request timed out after {} ms", timeout.as_millis()),
         })?;
 
         let elapsed = unix_ms().saturating_sub(started);
@@ -403,7 +403,7 @@ impl ExtensionNetworkBridge {
                 .to_ascii_lowercase();
             let _global = EXT_GLOBAL_SLOTS.acquire().await.map_err(|_| {
                 ExtensionError::ProviderUnavailable {
-                    message: "Extension network pool unavailable".to_owned(),
+                    detail: "Extension network pool unavailable".to_owned(),
                 }
             })?;
             let host_sem = Self::host_semaphore(&host);
@@ -412,7 +412,7 @@ impl ExtensionNetworkBridge {
                     .acquire()
                     .await
                     .map_err(|_| ExtensionError::ProviderUnavailable {
-                        message: "Host slot unavailable".to_owned(),
+                        detail: "Host slot unavailable".to_owned(),
                     })?;
 
             self.admit(provider_id)?;
@@ -442,7 +442,7 @@ impl ExtensionNetworkBridge {
                 {
                     if b.len() > 256 * 1024 {
                         return Err(ExtensionError::PermissionViolation {
-                            message: "Request body exceeds 256 KiB limit".to_owned(),
+                            detail: "Request body exceeds 256 KiB limit".to_owned(),
                         });
                     }
                     req = req.body(b.clone());
@@ -475,11 +475,11 @@ impl ExtensionNetworkBridge {
                     Err(err) => {
                         return Err(if err.is_timeout() {
                             ExtensionError::NetworkTimeout {
-                                message: "HTTP request timed out".to_owned(),
+                                detail: "HTTP request timed out".to_owned(),
                             }
                         } else {
                             ExtensionError::ProviderUnavailable {
-                                message: format!("HTTP request failed: {err}"),
+                                detail: format!("HTTP request failed: {err}"),
                             }
                         });
                     }
@@ -495,7 +495,7 @@ impl ExtensionNetworkBridge {
                     .unwrap_or(60);
                 self.cool_down(provider_id, secs);
                 return Err(ExtensionError::RateLimited {
-                    message: format!("HTTP 429 received; retry after {secs}s"),
+                    detail: format!("HTTP 429 received; retry after {secs}s"),
                 });
             }
 
@@ -509,7 +509,7 @@ impl ExtensionNetworkBridge {
             if status.is_redirection() {
                 if redirects >= MAX_REDIRECTS {
                     return Err(ExtensionError::PermissionViolation {
-                        message: "Too many redirects".to_owned(),
+                        detail: "Too many redirects".to_owned(),
                     });
                 }
                 let loc = response
@@ -517,13 +517,13 @@ impl ExtensionNetworkBridge {
                     .get(reqwest::header::LOCATION)
                     .and_then(|v| v.to_str().ok())
                     .ok_or_else(|| ExtensionError::ProviderUnavailable {
-                        message: "Redirect missing Location header".to_owned(),
+                        detail: "Redirect missing Location header".to_owned(),
                     })?;
                 let next =
                     current_url
                         .join(loc)
                         .map_err(|_| ExtensionError::PermissionViolation {
-                            message: "Malformed redirect URL".to_owned(),
+                            detail: "Malformed redirect URL".to_owned(),
                         })?;
                 // Re-validate every redirect target against permissions, HTTPS, and SSRF rules.
                 current_url = validate_extension_fetch_url(
@@ -548,7 +548,7 @@ impl ExtensionNetworkBridge {
                 .is_some_and(|len| len > MAX_EXTENSION_BODY_BYTES as u64)
             {
                 return Err(ExtensionError::PermissionViolation {
-                    message: "Response body exceeds 2 MiB limit".to_owned(),
+                    detail: "Response body exceeds 2 MiB limit".to_owned(),
                 });
             }
 
@@ -570,12 +570,12 @@ impl ExtensionNetworkBridge {
                 resp.chunk()
                     .await
                     .map_err(|e| ExtensionError::ProviderUnavailable {
-                        message: format!("Failed reading response body: {e}"),
+                        detail: format!("Failed reading response body: {e}"),
                     })?
             {
                 if chunk.len() > MAX_EXTENSION_BODY_BYTES - buf.len() {
                     return Err(ExtensionError::PermissionViolation {
-                        message: "Response body exceeded 2 MiB limit while streaming".to_owned(),
+                        detail: "Response body exceeded 2 MiB limit while streaming".to_owned(),
                     });
                 }
                 buf.extend_from_slice(&chunk);

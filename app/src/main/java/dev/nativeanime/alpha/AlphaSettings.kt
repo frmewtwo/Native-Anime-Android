@@ -121,6 +121,7 @@ internal enum class SettingsPage(
     Tracks("Watching", "Audio & Subtitles", "Languages, subtitle size, color and edge", AlphaIcon.Captions),
     Appearance("Customization", "Appearance", "Theme mode, accent, blur, motion, haptics", AlphaIcon.Palette),
     Sources("Customization", "Sources & Artwork", "AniKoto status, AniList and optional TMDB", AlphaIcon.Layers),
+    Extensions("Customization", "Extensions", "Repositories, native JS providers and runtime", AlphaIcon.Tune),
     Storage("Customization", "Storage", "Artwork cache, metadata cache and history", AlphaIcon.Storage),
     About("Customization", "About", "Version, credits and open source licenses", AlphaIcon.Info),
 }
@@ -342,6 +343,28 @@ internal object StillSettingsIndex {
             title = "TMDB API read token",
             subtitle = "Add, replace, or remove your encrypted TMDB credential",
             keywords = "tmdb token key credential encrypted keystore",
+        ),
+        // Extensions
+        SettingsSearchEntry(
+            prefKey = "extensions.installed",
+            category = SettingsPage.Extensions,
+            title = "Installed extensions",
+            subtitle = "Enable, prioritize, configure, roll back, or remove providers",
+            keywords = "extension plugin provider source js quickjs enable disable priority rollback",
+        ),
+        SettingsSearchEntry(
+            prefKey = "extensions.repositories",
+            category = SettingsPage.Extensions,
+            title = "Extension repositories",
+            subtitle = "Add, trust, refresh, or remove extension repositories",
+            keywords = "repository repo manifest url trust refresh update extension",
+        ),
+        SettingsSearchEntry(
+            prefKey = "extensions.runtime",
+            category = SettingsPage.Extensions,
+            title = "Extension runtime",
+            subtitle = "QuickJS-NG worker pool status and extension cache control",
+            keywords = "quickjs worker pool runtime cache memory throttle",
         ),
         // Storage
         SettingsSearchEntry(
@@ -565,7 +588,7 @@ internal fun AlphaSettings(
     val groups = remember {
         listOf(
             "Watching" to listOf(SettingsPage.Watching, SettingsPage.Controls, SettingsPage.Tracks),
-            "Customization & Data" to listOf(SettingsPage.Appearance, SettingsPage.Sources, SettingsPage.Storage, SettingsPage.About),
+            "Customization & Data" to listOf(SettingsPage.Appearance, SettingsPage.Sources, SettingsPage.Extensions, SettingsPage.Storage, SettingsPage.About),
         )
     }
 
@@ -859,6 +882,9 @@ internal fun AlphaSettings(
                     tokenResult = tokenResult,
                     highlightedKey = highlightedPrefKey,
                 )
+                SettingsPage.Extensions -> ExtensionsSheetContent(
+                    highlightedKey = highlightedPrefKey,
+                )
                 SettingsPage.Storage -> StorageSheetContent(
                     artworkCacheBytes = artworkCacheBytes,
                     metadataCacheBytes = metadataCacheBytes,
@@ -914,7 +940,7 @@ internal fun AlphaSettings(
 }
 
 @Composable
-private fun SettingRowBlock(
+internal fun SettingRowBlock(
     prefKey: String,
     highlightedKey: String?,
     modifier: Modifier = Modifier,
@@ -1918,6 +1944,7 @@ private fun AboutSheetContent(
                     "Haze Blur" to "Apache License 2.0",
                     "Material Symbols Rounded" to "Apache License 2.0",
                     "Rust core & UniFFI bindings" to "Mozilla Public License 2.0 / Apache-2.0 / MIT",
+                    "QuickJS-NG & rquickjs runtime" to "MIT License",
                     "mpv & FFmpeg (optional LGPL build)" to "LGPL-2.1+ / MIT wrapper",
                 )
                 notices.forEach { (lib, license) ->
@@ -1933,7 +1960,7 @@ private fun AboutSheetContent(
 }
 
 @Composable
-private fun SettingsActionButton(
+internal fun SettingsActionButton(
     label: String,
     accent: Boolean = false,
     enabled: Boolean = true,
@@ -1966,7 +1993,7 @@ private fun SettingsActionButton(
 }
 
 @Composable
-private fun SettingsField(
+internal fun SettingsField(
     value: String,
     onChange: (String) -> Unit,
     hint: String,

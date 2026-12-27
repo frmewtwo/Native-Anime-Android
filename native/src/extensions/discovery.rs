@@ -86,7 +86,7 @@ pub fn validate_and_filter_sources(
 ) -> Result<Vec<PlaybackSource>, ExtensionError> {
     let raw_list: Vec<RawPlaybackSource> =
         serde_json::from_str(raw_json).map_err(|_| ExtensionError::UnsupportedMedia {
-            message: "Extension returned invalid playback sources JSON".to_owned(),
+            detail: "Extension returned invalid playback sources JSON".to_owned(),
         })?;
     let now_ms = unix_ms();
     let mut out = Vec::new();
@@ -247,14 +247,14 @@ pub async fn resolve_single_provider_streams(
                 .await?;
             let matched: Option<AnimeMatch> =
                 serde_json::from_str(&raw).map_err(|_| ExtensionError::AnimeNotFound {
-                    message: format!("{} returned invalid anime match", provider.manifest.name),
+                    detail: format!("{} returned invalid anime match", provider.manifest.name),
                 })?;
             let matched = matched.ok_or_else(|| ExtensionError::AnimeNotFound {
-                message: format!("{} did not match '{}'", provider.manifest.name, query.title),
+                detail: format!("{} did not match '{}'", provider.manifest.name, query.title),
             })?;
             if !anime_match_is_compatible(query, &matched) {
                 return Err(ExtensionError::AnimeNotFound {
-                    message: format!(
+                    detail: format!(
                         "{} matched a different anime/season/year",
                         provider.manifest.name
                     ),
@@ -297,7 +297,7 @@ pub async fn resolve_single_provider_streams(
             .await?;
         let list: Vec<ExtensionEpisode> =
             serde_json::from_str(&raw).map_err(|_| ExtensionError::EpisodeUnavailable {
-                message: format!("{} returned invalid episode list", provider.manifest.name),
+                detail: format!("{} returned invalid episode list", provider.manifest.name),
             })?;
         cache.put(
             CacheNamespace::Episodes,
@@ -314,19 +314,19 @@ pub async fn resolve_single_provider_streams(
         .into_iter()
         .find(|e| e.number == episode_number)
         .ok_or_else(|| ExtensionError::EpisodeUnavailable {
-            message: format!(
+            detail: format!(
                 "Episode {episode_number} is unavailable on {}",
                 provider.manifest.name
             ),
         })?;
     if prefs.audio == AudioVariant::Sub && !target_ep.has_sub {
         return Err(ExtensionError::AudioUnavailable {
-            message: format!("SUB is unavailable on {}", provider.manifest.name),
+            detail: format!("SUB is unavailable on {}", provider.manifest.name),
         });
     }
     if prefs.audio == AudioVariant::Dub && !target_ep.has_dub {
         return Err(ExtensionError::AudioUnavailable {
-            message: format!("DUB is unavailable on {}", provider.manifest.name),
+            detail: format!("DUB is unavailable on {}", provider.manifest.name),
         });
     }
 
@@ -354,7 +354,7 @@ pub async fn resolve_single_provider_streams(
     )?;
     if sources.is_empty() {
         return Err(ExtensionError::AudioUnavailable {
-            message: format!(
+            detail: format!(
                 "No valid native {} streams from {}",
                 prefs.audio.as_str(),
                 provider.manifest.name
@@ -580,7 +580,7 @@ pub fn error_kind_label(err: &ExtensionError) -> &'static str {
         ExtensionError::UnsupportedMedia { .. } => "UnsupportedMedia",
         ExtensionError::ExpiredStream { .. } => "ExpiredStream",
         ExtensionError::IntegrityMismatch { .. } => "IntegrityMismatch",
-        ExtensionError::RepositoryError { .. } => "RepositoryError",
+        ExtensionError::RepositoryFailed { .. } => "RepositoryFailed",
         ExtensionError::QueueFull { .. } => "QueueFull",
         ExtensionError::Cancelled { .. } => "Cancelled",
         ExtensionError::Internal { .. } => "Internal",
