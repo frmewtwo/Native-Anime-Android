@@ -508,7 +508,7 @@ internal class Media3PlayerTransport(
         when (option.kind) {
             PlayerTrackKind.Audio -> preferAudio = handle.language
             PlayerTrackKind.Text -> {
-                preferText = handle.language
+                preferText = SubtitlePolicy.encodePreference(handle.language, option.label)
                 textDisabled = false
             }
         }
@@ -978,6 +978,9 @@ internal fun PlaybackScreen(session: PlaybackSession, titleLogo: String? = null,
                         this.player = media3Player
                         this.resizeMode = resizeMode
                         subtitleView?.apply {
+                            visibility = android.view.View.VISIBLE
+                            setApplyEmbeddedStyles(false)
+                            setApplyEmbeddedFontSizes(false)
                             setFractionalTextSize(fractionalTextSize)
                             setStyle(captionStyle)
                             setBottomPaddingFraction(if (controlsVisible && !locked) 0.16f else 0.06f)
@@ -988,9 +991,14 @@ internal fun PlaybackScreen(session: PlaybackSession, titleLogo: String? = null,
                 update = {
                     if (it.player !== media3Player) it.player = media3Player
                     if (it.resizeMode != resizeMode) it.resizeMode = resizeMode
-                    it.subtitleView?.setFractionalTextSize(fractionalTextSize)
-                    it.subtitleView?.setStyle(captionStyle)
-                    it.subtitleView?.setBottomPaddingFraction(if (controlsVisible && !locked) 0.16f else 0.06f)
+                    it.subtitleView?.apply {
+                        visibility = android.view.View.VISIBLE
+                        setApplyEmbeddedStyles(false)
+                        setApplyEmbeddedFontSizes(false)
+                        setFractionalTextSize(fractionalTextSize)
+                        setStyle(captionStyle)
+                        setBottomPaddingFraction(if (controlsVisible && !locked) 0.16f else 0.06f)
+                    }
                 },
                 onRelease = {
                     it.player = null

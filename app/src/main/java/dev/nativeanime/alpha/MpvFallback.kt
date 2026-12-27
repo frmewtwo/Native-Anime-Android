@@ -590,7 +590,7 @@ internal class MpvPlayerTransport(
                 MpvNative.nativeSetPropertyString(h, "aid", trackId)
             }
             PlayerTrackKind.Text -> {
-                preferText = option.language
+                preferText = SubtitlePolicy.encodePreference(option.language, option.label)
                 textDisabled = false
                 MpvNative.nativeSetPropertyString(h, "sid", trackId)
             }
@@ -795,12 +795,15 @@ internal class MpvPlayerTransport(
                             val selected = preferredIdx == idx
                             val normalizedLang = SubtitlePolicy.normalizeLanguage(track.language) ?: track.language
                             val rc = MpvNative.nativeCommand(handle, arrayOf(
-                                "sub-add", track.uri.toString(), if (selected) "select" else "auto",
+                                "sub-add", track.uri.toString(), if (selected) "select" else "cached",
                                 track.label, normalizedLang,
                             ))
                             if (rc < 0) {
                                 Log.w(TAG, "libmpv sub-add failed rc=$rc lang=$normalizedLang")
                             }
+                        }
+                        if (textDisabled) {
+                            MpvNative.nativeSetPropertyString(handle, "sid", "no")
                         }
                     }
                     recomputePlaybackState()

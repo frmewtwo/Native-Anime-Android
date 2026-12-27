@@ -3,11 +3,18 @@ package dev.nativeanime.alpha
 import androidx.media3.common.MimeTypes
 import java.util.Locale
 
-internal enum class SubtitleTrackRole(val badge: String) {
-    Standard(""),
-    Sdh("CC"),
-    Forced("Forced"),
+internal enum class SubtitleTrackRole(val key: String, val badge: String) {
+    Standard("standard", ""),
+    Sdh("sdh", "CC"),
+    Forced("forced", "Forced"),
+    SignsAndSongs("signs", "Signs/Songs"),
 }
+
+internal data class ParsedSubtitlePreference(
+    val language: String?,
+    val role: SubtitleTrackRole?,
+    val disabled: Boolean,
+)
 
 internal data class SubtitleResolution(
     val mimeType: String?,
@@ -99,7 +106,7 @@ internal object SubtitlePolicy {
      */
     fun normalizeLanguage(raw: String?): String? {
         val value = raw?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() } ?: return null
-        val primary = value.substringBefore('-').substringBefore('_').trim()
+        val primary = value.substringBefore(':').substringBefore('-').substringBefore('_').trim()
         return when (primary) {
             "en", "eng", "english" -> "en"
             "ja", "jpn", "jp", "japanese" -> "ja"
@@ -125,11 +132,11 @@ internal object SubtitlePolicy {
     fun classifyRole(label: String?, language: String? = null): SubtitleTrackRole {
         val combined = listOfNotNull(label, language).joinToString(" ").lowercase(Locale.US)
         return when {
-            combined.contains("forced") ||
-                combined.contains("signs") ||
+            combined.contains("signs") ||
                 combined.contains("songs") ||
                 combined.contains("sign/song") ||
-                combined.contains("signs & songs") -> SubtitleTrackRole.Forced
+                combined.contains("signs & songs") -> SubtitleTrackRole.SignsAndSongs
+            combined.contains("forced") -> SubtitleTrackRole.Forced
             combined.contains("sdh") ||
                 combined.contains("[cc]") ||
                 Regex("""\bcc\b""").containsMatchIn(combined) ||
@@ -137,6 +144,28 @@ internal object SubtitlePolicy {
                 combined.contains("hearing impaired") -> SubtitleTrackRole.Sdh
             else -> SubtitleTrackRole.Standard
         }
+    }
+
+    fun encodePreference(language: String?, label: String? = null, disabled: Boolean = false): String? {
+        if (disabled) return "off"
+        val normalized = normalizeLanguage(language) ?: normalizeLanguage(label) ?: return null
+        val role = classifyRole(label, language)
+        return "$normalized:${role.key}"
+    }
+
+    fun decodePreference(raw: String?): ParsedSubtitlePreference {
+        val trimmed = raw?.trim()?.lowercase(Locale.US).orEmpty()
+        if (trimmed.isEmpty() || trimmed == "auto") {
+            return ParsedSubtitlePreference(language = null, role = null, disabled = false)
+        }
+        if (trimmed == "off" || trimmed == "none") {
+            return ParsedSubtitlePreference(language = null, role = null, disabled = true)
+        }
+        val langPart = trimmed.substringBefore(':')
+        val rolePart = trimmed.substringAfter(':', "").takeIf { it.isNotEmpty() }
+        val lang = normalizeLanguage(langPart)
+        val role = rolePart?.let { key -> SubtitleTrackRole.entries.firstOrNull { it.key == key } }
+        return ParsedSubtitlePreference(language = lang, role = role, disabled = false)
     }
 
     fun languagesMatch(a: String?, b: String?): Boolean {
@@ -147,8 +176,9 @@ internal object SubtitlePolicy {
 
     /**
      * Selects the best subtitle index for [tracks] according to preference:
-     * - Returns null when [textDisabled] is true or no suitable track exists.
-     * - Matches normalized [preferredLanguage], preferring Standard > SDH/CC > Forced.
+     * - Returns null when [textDisabled] is true (or preference is `"off"`) or no suitable track exists.
+     * - Matches normalized [preferredLanguage] and optional role (e.g. `"en:sdh"` vs `"en:standard"`).
+     * - Legacy values like `"en"` still work, preferring Standard > SDH/CC > Forced > SignsAndSongs.
      * - When no preference is set, honors explicit `isDefault` first, otherwise falls
      *   back to English Standard/SDH if present. Never picks an arbitrary unrelated language.
      */
@@ -167,19 +197,23 @@ internal object SubtitlePolicy {
         preferredLanguage: String?,
         textDisabled: Boolean,
     ): Int? {
-        if (textDisabled || tracks.isEmpty()) return null
-        val normalizedPref = normalizeLanguage(preferredLanguage)
+        val parsed = decodePreference(preferredLanguage)
+        if (textDisabled || parsed.disabled || tracks.isEmpty()) return null
+        val normalizedPref = parsed.language
         if (normalizedPref != null) {
             return tracks.withIndex()
                 .filter { languagesMatch(it.value.first, normalizedPref) || languagesMatch(it.value.second, normalizedPref) }
                 .minByOrNull { (_, track) ->
-                    val roleRank = when (classifyRole(track.second, track.first)) {
+                    val role = classifyRole(track.second, track.first)
+                    val exactRolePenalty = if (parsed.role != null && role != parsed.role) 100 else 0
+                    val roleRank = when (role) {
                         SubtitleTrackRole.Standard -> 0
                         SubtitleTrackRole.Sdh -> 1
                         SubtitleTrackRole.Forced -> 2
+                        SubtitleTrackRole.SignsAndSongs -> 3
                     }
                     val defaultRank = if (track.third) 0 else 1
-                    roleRank * 10 + defaultRank
+                    exactRolePenalty + roleRank * 10 + defaultRank
                 }?.index
         }
         val explicitDefault = tracks.indexOfFirst { it.third }
@@ -191,6 +225,7 @@ internal object SubtitlePolicy {
                     SubtitleTrackRole.Standard -> 0
                     SubtitleTrackRole.Sdh -> 1
                     SubtitleTrackRole.Forced -> 2
+                    SubtitleTrackRole.SignsAndSongs -> 3
                 }
             }?.index
     }

@@ -333,6 +333,61 @@ pub fn validate_media_url(raw_url: &str, allow_loopback_test: bool) -> Result<Ur
     Ok(url)
 }
 
+/// Validates external subtitle URLs with HTTPS, non-empty host, no embedded
+/// credentials, and no private/SSRF targets (except loopback in test mode),
+/// without applying video-only `/embed/` or `.php` path rejections.
+pub fn validate_subtitle_url(
+    raw_url: &str,
+    allow_loopback_test: bool,
+) -> Result<Url, ExtensionError> {
+    let url = Url::parse(raw_url.trim()).map_err(|_| ExtensionError::UnsupportedMedia {
+        detail: "Invalid subtitle URL".to_owned(),
+    })?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(ExtensionError::UnsupportedMedia {
+            detail: "Subtitle URL must not embed credentials".to_owned(),
+        });
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| ExtensionError::UnsupportedMedia {
+            detail: "Subtitle URL missing host".to_owned(),
+        })?;
+    let is_loopback = host.eq_ignore_ascii_case("localhost")
+        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    match url.scheme() {
+        "https" => {}
+        "http" if allow_loopback_test && is_loopback => {}
+        _ => {
+            return Err(ExtensionError::UnsupportedMedia {
+                detail: "Subtitles require HTTPS URLs".to_owned(),
+            });
+        }
+    }
+    if !is_loopback && is_blocked_ip_literal(host) {
+        return Err(ExtensionError::UnsupportedMedia {
+            detail: "Subtitle URL host is blocked".to_owned(),
+        });
+    }
+    Ok(url)
+}
+
+fn is_blocked_ip_literal(host: &str) -> bool {
+    let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() else {
+        return false;
+    };
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_unspecified()
+        }
+        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified(),
+    }
+}
+
 pub fn is_valid_header_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64

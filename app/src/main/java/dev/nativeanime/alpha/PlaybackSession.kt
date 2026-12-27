@@ -717,10 +717,11 @@ internal class PlaybackSession(
                         }
                         val redactedUrl = PlaybackDiagnosticBuffer.redactUrl(loadEventInfo.uri.toString())
                         val detail = PlaybackDiagnosticBuffer.redactText(error.javaClass.simpleName)
+                        val stage = if (mediaLoadData.trackType == C.TRACK_TYPE_TEXT) "subtitle-load-error" else "load-error"
                         diagnosticBuffer.record(
                             PlaybackDiagnosticEvent(
                                 timestampMs = System.currentTimeMillis(),
-                                stage = "load-error",
+                                stage = stage,
                                 resourceType = resourceType,
                                 httpStatus = httpStatus,
                                 redactedUrl = redactedUrl,
@@ -730,7 +731,7 @@ internal class PlaybackSession(
                         )
                         Log.w(
                             "StillPlayback",
-                            "Media3 loadError type=$resourceType status=${httpStatus ?: -1} crossOrigin=$crossOrigin url=$redactedUrl err=$detail",
+                            "Media3 $stage type=$resourceType status=${httpStatus ?: -1} crossOrigin=$crossOrigin url=$redactedUrl err=$detail",
                         )
                     }
                 })
@@ -759,9 +760,31 @@ internal class PlaybackSession(
                         }
                     }
 
+                    private var lastLoggedCueCount = 0
+
                     override fun onCues(cueGroup: CueGroup) {
-                        if (media3Player === engine && cueGroup.cues.isNotEmpty()) {
+                        if (media3Player !== engine) return
+                        val count = cueGroup.cues.size
+                        if (count > 0) {
+                            val firstCue = !media3Transport.snapshot.captionReceived
                             media3Transport.updateCaptionReceived()
+                            if (firstCue || count != lastLoggedCueCount) {
+                                lastLoggedCueCount = count
+                                val sv = videoView?.subtitleView
+                                val bounds = if (sv != null) {
+                                    "vis=${sv.visibility == android.view.View.VISIBLE} size=${sv.width}x${sv.height}"
+                                } else {
+                                    "attached=false"
+                                }
+                                diagnosticBuffer.record(
+                                    PlaybackDiagnosticEvent(
+                                        timestampMs = System.currentTimeMillis(),
+                                        stage = "subtitle-cues",
+                                        resourceType = "subtitle",
+                                        detail = "count=$count $bounds",
+                                    ),
+                                )
+                            }
                         }
                     }
 
@@ -1054,10 +1077,20 @@ internal class PlaybackSession(
         }
         return runCatching {
             subtitleProbeClient.newCall(requestBuilder.build()).execute().use { response ->
+                val contentType = response.header("Content-Type")
+                diagnosticBuffer.record(
+                    PlaybackDiagnosticEvent(
+                        timestampMs = System.currentTimeMillis(),
+                        stage = "subtitle-probe",
+                        resourceType = "subtitle",
+                        httpStatus = response.code,
+                        redactedUrl = PlaybackDiagnosticBuffer.redactUrl(urlString),
+                        detail = "contentType=${contentType ?: "none"}",
+                    ),
+                )
                 if (!response.isSuccessful) {
                     return@use SubtitleResolution(null, "http-${response.code}")
                 }
-                val contentType = response.header("Content-Type")
                 val buf = ByteArray(512)
                 var total = 0
                 response.body?.byteStream()?.let { stream ->

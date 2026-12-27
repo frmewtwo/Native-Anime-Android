@@ -116,11 +116,29 @@ pub fn validate_and_filter_sources(
             Ok(h) => h,
             Err(_) => continue,
         };
-        let safe_subs: Vec<SubtitleTrack> = item
-            .subtitles
-            .into_iter()
-            .filter(|sub| validate_media_url(&sub.url, allow_loopback_tests).is_ok())
-            .collect();
+        let mut safe_subs = Vec::with_capacity(item.subtitles.len());
+        let mut dropped_subs = 0usize;
+        let mut last_drop_reason = "";
+        for sub in item.subtitles {
+            match crate::extensions::security::validate_subtitle_url(&sub.url, allow_loopback_tests) {
+                Ok(_) => safe_subs.push(sub),
+                Err(err) => {
+                    dropped_subs += 1;
+                    last_drop_reason = match err {
+                        ExtensionError::UnsupportedMedia { .. } => "unsupported-url",
+                        _ => "rejected",
+                    };
+                }
+            }
+        }
+        if dropped_subs > 0 {
+            log::warn!(
+                "Dropped {} subtitle track(s) for provider={} reason={}",
+                dropped_subs,
+                provider_id,
+                last_drop_reason
+            );
+        }
         let canonical = url.to_string();
         if !seen_urls.insert(canonical.clone()) {
             continue;

@@ -669,7 +669,13 @@ internal object ProviderCatalog {
             providerAudio = stream.audio,
             headers = stream.headers.associate { it.name to it.value },
             externalSubtitles = stream.subtitles.map { track ->
-                ExternalPlaybackSubtitle(Uri.parse(track.url), track.language, track.label, track.isDefault)
+                ExternalPlaybackSubtitle(
+                    uri = Uri.parse(track.url),
+                    language = track.language,
+                    label = track.label,
+                    isDefault = track.isDefault,
+                    format = track.format,
+                )
             },
         )
     }
