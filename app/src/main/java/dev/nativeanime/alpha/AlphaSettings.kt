@@ -120,7 +120,7 @@ internal enum class SettingsPage(
     Controls("Watching", "Player Controls", "Seek interval, auto-hide, gestures, fit", AlphaIcon.Sliders),
     Tracks("Watching", "Audio & Subtitles", "Languages, subtitle size, color and edge", AlphaIcon.Captions),
     Appearance("Customization", "Appearance", "Theme mode, accent, blur, motion, haptics", AlphaIcon.Palette),
-    Sources("Customization", "Sources & Artwork", "AniKoto status, AniList and optional TMDB", AlphaIcon.Layers),
+    Sources("Customization", "Sources & Artwork", "Metadata status, AniList and optional TMDB", AlphaIcon.Layers),
     Extensions("Customization", "Extensions", "Repositories, native JS providers and runtime", AlphaIcon.Tune),
     Storage("Customization", "Storage", "Artwork cache, metadata cache and history", AlphaIcon.Storage),
     About("Customization", "About", "Version, credits and open source licenses", AlphaIcon.Info),
@@ -1823,7 +1823,7 @@ private fun StorageSheetContent(
     SettingRowBlock("storage.clear_cache", highlightedKey) {
         SettingsText("Image & metadata cache", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
         SettingsText(
-            "Clears cached posters, backdrops, and AniList/AniKoto responses. Playback progress, watchlist, and history stay intact.",
+            "Clears cached posters, backdrops, and metadata responses. Playback progress, watchlist, and history stay intact.",
             size = 12.5f.toInt(),
             color = palette.muted,
         )

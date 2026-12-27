@@ -161,6 +161,8 @@ internal fun PlayerControlsOverlay(
     onToggleFullscreen: () -> Unit,
     onSelectEpisode: (Int) -> Unit,
     onSwitchToFallbackEngine: () -> Unit,
+    sourceCount: Int = 0,
+    onOpenSources: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val palette = LocalStillPalette.current
@@ -1048,6 +1050,11 @@ internal fun PlayerControlsOverlay(
                 },
                 onOpenQuality = { activeSheet = PlayerSheetRoute.Quality },
                 onOpenEngine = { activeSheet = PlayerSheetRoute.Engine },
+                sourceCount = sourceCount,
+                onOpenSources = {
+                    activeSheet = null
+                    onOpenSources()
+                },
                 onDismiss = { activeSheet = null },
             )
         }
@@ -1724,6 +1731,8 @@ internal fun PlayerOptionsSheet(
     onSelectFit: (PlayerFitMode) -> Unit,
     onOpenQuality: () -> Unit,
     onOpenEngine: () -> Unit,
+    sourceCount: Int = 0,
+    onOpenSources: () -> Unit = {},
     onDismiss: () -> Unit,
 ) {
     val palette = LocalStillPalette.current
@@ -1791,6 +1800,15 @@ internal fun PlayerOptionsSheet(
                 },
                 onClick = onOpenEngine,
             )
+
+            if (sourceCount > 0) {
+                SheetActionSummaryRow(
+                    icon = AlphaIcon.Layers,
+                    title = "Playback sources",
+                    value = if (sourceCount == 1) "1 source available" else "$sourceCount sources available",
+                    onClick = onOpenSources,
+                )
+            }
         }
     }
 }

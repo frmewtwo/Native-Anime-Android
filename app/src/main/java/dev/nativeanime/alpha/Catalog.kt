@@ -1891,7 +1891,7 @@ private fun DetailsScreen(
             status = PlaybackAvailabilityStatus.Loading,
             statusMessage = "Checking episode availability…",
         )
-        availability = ProviderCatalog.loadAnimeAvailability(anime)
+        availability = ProviderCatalog.loadAnimeAvailability(context, anime)
     }
 
     val anime = details
@@ -2253,10 +2253,10 @@ private fun DetailsScreen(
                                 item("episodes-notice", contentType = "status") {
                                     Box(Modifier.padding(horizontal = 20.dp)) {
                                         StillStatusCard(
-                                            title = if (availability.status == PlaybackAvailabilityStatus.EmbedOnlyBlocked) {
-                                                "Direct native playback unavailable"
-                                            } else {
-                                                "Playback currently unavailable"
+                                            title = when {
+                                                !availability.hasEnabledExtensions -> "No extensions enabled"
+                                                availability.status == PlaybackAvailabilityStatus.EmbedOnlyBlocked -> "No playable native source"
+                                                else -> "Episodes unavailable"
                                             },
                                             subtitle = availability.statusMessage,
                                         )
@@ -2649,7 +2649,7 @@ private fun DetailsActionDock(
                 }
                 PlaybackAvailabilityStatus.Unavailable -> {
                     DockStatusPill(
-                        label = "Currently unavailable",
+                        label = if (!availability.hasEnabledExtensions) "No extensions" else "Currently unavailable",
                         icon = AlphaIcon.Info,
                         modifier = Modifier.weight(1f),
                     )

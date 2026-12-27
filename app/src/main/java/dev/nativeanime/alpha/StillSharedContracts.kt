@@ -197,6 +197,9 @@ internal data class ProviderEpisodeItem(
     val providerSeriesId: Int? = null,
     val providerEpisodeId: Int? = null,
     val isPlayableNatively: Boolean = false,
+    val extensionProviderId: String? = null,
+    val extensionProviderName: String? = null,
+    val extensionEpisodeId: String? = null,
 )
 
 @Immutable
@@ -207,6 +210,10 @@ internal data class ProviderAnimeAvailability(
     val episodes: List<ProviderEpisodeItem> = emptyList(),
     val isMovieOrSingle: Boolean = false,
     val anikotoMatched: Boolean = false,
+    val activeProviderId: String? = null,
+    val activeProviderName: String? = null,
+    val hasEnabledExtensions: Boolean = false,
+    val availableProviders: List<String> = emptyList(),
 )
 
 @Immutable

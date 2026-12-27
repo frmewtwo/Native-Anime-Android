@@ -119,7 +119,9 @@ private val playbackHttpClient by lazy {
 
 @OptIn(UnstableApi::class)
 private fun resolvedMediaDataSource(context: Context, episode: PlayableEpisode): DefaultDataSource.Factory {
-    if (episode.providerEpisode == null) return DefaultDataSource.Factory(context)
+    if (episode.providerEpisode == null && episode.extensionProviderId == null) {
+        return DefaultDataSource.Factory(context)
+    }
     val media = episode.uri.toString().toHttpUrl()
     val client = playbackHttpClient.newBuilder().addInterceptor { chain ->
         if (!chain.request().url.isHttps) throw java.io.IOException("Playback requires HTTPS")
@@ -703,6 +705,10 @@ internal fun PlaybackScreen(request: PlaybackSessionRequest, titleLogo: String? 
     var resolveAttempt by remember(episode.key) { mutableIntStateOf(0) }
     var fallbackAttemptedForEpisode by remember(episode.key) { mutableStateOf(false) }
     var pendingResumePositionMs by remember(episode.key) { mutableStateOf<Long?>(null) }
+    var availableSources by remember(episode.key) { mutableStateOf<List<ExtensionSourceOption>>(emptyList()) }
+    var selectedSourceId by remember(episode.key) { mutableStateOf<String?>(null) }
+    var failedSourceIds by remember(episode.key) { mutableStateOf<Set<String>>(emptySet()) }
+    var sourceSheetOpen by remember { mutableStateOf(false) }
 
     var media3Player by remember { mutableStateOf<ExoPlayer?>(null) }
     val surface = remember { PlaybackSurface() }
@@ -766,9 +772,11 @@ internal fun PlaybackScreen(request: PlaybackSessionRequest, titleLogo: String? 
     val bumpInteraction: () -> Unit = { interactionNonce++ }
 
     SideEffect {
-        val retryResolution: (() -> Unit)? = if (episode.providerEpisode != null) {
+        val retryResolution: (() -> Unit)? = if (episode.extensionProviderId != null || episode.providerEpisode != null) {
             {
                 pendingResumePositionMs = activeTransport.positionMs.longValue.takeIf { it > 0L }
+                failedSourceIds = emptySet()
+                selectedSourceId = null
                 resolveAttempt++
             }
         } else {
@@ -903,8 +911,8 @@ internal fun PlaybackScreen(request: PlaybackSessionRequest, titleLogo: String? 
         }
     }
 
-    // Single active engine lifecycle tied to (lifecycle, episode, activeEngineKind).
-    DisposableEffect(lifecycle, episode, activeEngineKind, resolveAttempt) {
+    // Single active engine lifecycle tied to (lifecycle, episode, activeEngineKind, selectedSourceId, resolveAttempt).
+    DisposableEffect(lifecycle, episode, activeEngineKind, selectedSourceId, resolveAttempt) {
         val safeInitialSpeed = sanitizePlaybackSpeed(speed)
         if (activeEngineKind == PlayerEngineKind.Media3) {
             media3Transport.resetForEpisode(
@@ -937,29 +945,64 @@ internal fun PlaybackScreen(request: PlaybackSessionRequest, titleLogo: String? 
                 pendingResumePositionMs = null
                 if (disposed || !started) return@launch
 
-                if (episode.providerEpisode != null) {
-                    if (activeEngineKind == PlayerEngineKind.LibMpv) mpvTransport.showResolving()
-                    else media3Transport.updateState(PlayerPlaybackState.Buffering, "Resolving AniKoto source")
-                }
-                val resolvedEpisode = try {
-                    ProviderCatalog.resolveEpisode(episode, playbackPrefs.preferredAudio)
-                } catch (error: CatalogException) {
-                    val (message, kind) = when (error) {
-                        is CatalogException.Unavailable -> "AniKoto has no native source for this episode and audio preference." to PlayerErrorKind.UnsupportedFormat
-                        is CatalogException.Unauthorized -> "AniKoto rejected playback access." to PlayerErrorKind.Unauthorized
-                        is CatalogException.Offline -> "Could not reach AniKoto. Retry playback." to PlayerErrorKind.Network
-                        is CatalogException.RateLimited -> "AniKoto rate limited this request. Retry shortly." to PlayerErrorKind.Network
-                        is CatalogException.InvalidResponse -> "AniKoto returned invalid playback data." to PlayerErrorKind.UnsupportedFormat
+                val resolvedEpisode = when {
+                    episode.extensionProviderId != null -> {
+                        val preselected = availableSources.firstOrNull { it.id == selectedSourceId }
+                        if (preselected != null) {
+                            ProviderCatalog.applySourceOption(episode, preselected, availableSources)
+                        } else {
+                            if (activeEngineKind == PlayerEngineKind.LibMpv) mpvTransport.showResolving()
+                            else media3Transport.updateState(PlayerPlaybackState.Buffering, "Resolving playback source")
+                            try {
+                                val resolved = ProviderCatalog.resolveExtensionEpisode(
+                                    context = context,
+                                    animeTitle = request.animeTitle,
+                                    episode = episode,
+                                    audioPreference = playbackPrefs.preferredAudio,
+                                    preferredQuality = playbackPrefs.qualityPreference,
+                                    preferredProviderId = episode.extensionProviderId,
+                                )
+                                availableSources = resolved.availableSources
+                                val activeOpt = resolved.availableSources.firstOrNull { it.url == resolved.uri.toString() }
+                                if (activeOpt != null && selectedSourceId == null) {
+                                    selectedSourceId = activeOpt.id
+                                }
+                                resolved
+                            } catch (error: ExtensionPlaybackException) {
+                                if (activeEngineKind == PlayerEngineKind.LibMpv) mpvTransport.showSourceError(error.message, error.errorKind)
+                                else media3Transport.updateError(error.message, error.errorKind)
+                                openJob = null
+                                return@launch
+                            }
+                        }
                     }
-                    if (activeEngineKind == PlayerEngineKind.LibMpv) mpvTransport.showSourceError(message, kind)
-                    else media3Transport.updateError(message, kind)
-                    openJob = null
-                    return@launch
+                    episode.providerEpisode != null -> {
+                        if (activeEngineKind == PlayerEngineKind.LibMpv) mpvTransport.showResolving()
+                        else media3Transport.updateState(PlayerPlaybackState.Buffering, "Resolving playback source")
+                        try {
+                            ProviderCatalog.resolveEpisode(episode, playbackPrefs.preferredAudio)
+                        } catch (error: CatalogException) {
+                            val (message, kind) = when (error) {
+                                is CatalogException.Unavailable -> "No native source available for this episode and audio preference." to PlayerErrorKind.UnsupportedFormat
+                                is CatalogException.Unauthorized -> "Playback source rejected access." to PlayerErrorKind.Unauthorized
+                                is CatalogException.Offline -> "Could not reach playback source. Retry playback." to PlayerErrorKind.Network
+                                is CatalogException.RateLimited -> "Playback source rate limited this request. Retry shortly." to PlayerErrorKind.Network
+                                is CatalogException.InvalidResponse -> "Playback source returned invalid stream data." to PlayerErrorKind.UnsupportedFormat
+                            }
+                            if (activeEngineKind == PlayerEngineKind.LibMpv) mpvTransport.showSourceError(message, kind)
+                            else media3Transport.updateError(message, kind)
+                            openJob = null
+                            return@launch
+                        }
+                    }
+                    else -> episode
                 }
                 if (disposed || !started) return@launch
 
                 if (activeEngineKind == PlayerEngineKind.LibMpv) {
-                    if (resolvedEpisode.providerEpisode != null && !isValidStreamUri(resolvedEpisode.uri.toString())) {
+                    if ((resolvedEpisode.providerEpisode != null || resolvedEpisode.extensionProviderId != null) &&
+                        !isValidStreamUri(resolvedEpisode.uri.toString())
+                    ) {
                         mpvTransport.showSourceError(
                             "Invalid native stream URL.",
                             PlayerErrorKind.UnsupportedFormat,
@@ -1123,13 +1166,26 @@ internal fun PlaybackScreen(request: PlaybackSessionRequest, titleLogo: String? 
                         if (media3Player !== engine) return
                         val httpStatus = (failure.cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode
                         Log.w("StillPlayback", "${failure.errorCodeName} status=${httpStatus ?: -1}")
+                        if (resolvedEpisode.extensionProviderId != null && availableSources.size > 1) {
+                            val currentId = selectedSourceId
+                                ?: availableSources.firstOrNull { it.url == resolvedEpisode.uri.toString() }?.id
+                            val updatedFailed = if (currentId != null) failedSourceIds + currentId else failedSourceIds
+                            val nextSource = availableSources.firstOrNull { it.id !in updatedFailed }
+                            if (nextSource != null) {
+                                failedSourceIds = updatedFailed
+                                pendingResumePositionMs = activeTransport.positionMs.longValue.takeIf { it > 0L }
+                                showFeedback("Switched source to ${nextSource.providerName}")
+                                selectedSourceId = nextSource.id
+                                return
+                            }
+                        }
                         val fallbackEligible = resolvedEpisode.providerEpisode == null &&
                             MpvFallbackPolicy.shouldOfferFallback(
-                            currentEngine = PlayerEngineKind.Media3,
-                            alreadyAttempted = fallbackAttemptedForEpisode,
-                            errorCode = failure.errorCode,
-                            uri = resolvedEpisode.uri,
-                        )
+                                currentEngine = PlayerEngineKind.Media3,
+                                alreadyAttempted = fallbackAttemptedForEpisode,
+                                errorCode = failure.errorCode,
+                                uri = resolvedEpisode.uri,
+                            )
                         if (fallbackEligible && request.enginePreference == PlayerEnginePreference.Auto) {
                             switchEngine(PlayerEngineKind.LibMpv, true)
                             return
@@ -1481,7 +1537,37 @@ internal fun PlaybackScreen(request: PlaybackSessionRequest, titleLogo: String? 
                 bumpInteraction()
                 switchEngine(PlayerEngineKind.LibMpv, true)
             },
+            sourceCount = availableSources.size,
+            onOpenSources = {
+                bumpInteraction()
+                sourceSheetOpen = true
+            },
         )
+
+        if (sourceSheetOpen) {
+            SourceSelectorSheet(
+                sources = availableSources,
+                selectedId = selectedSourceId,
+                blurEnabled = themeConfig.blurEnabled,
+                onSelect = { chosen ->
+                    sourceSheetOpen = false
+                    if (chosen.id != selectedSourceId) {
+                        pendingResumePositionMs = activeTransport.positionMs.longValue.takeIf { it > 0L }
+                        playIntent = activeTransport.snapshot.isPlaying || playIntent
+                        showFeedback("Switched to ${chosen.providerName}")
+                        selectedSourceId = chosen.id
+                    }
+                },
+                onRetry = {
+                    sourceSheetOpen = false
+                    pendingResumePositionMs = activeTransport.positionMs.longValue.takeIf { it > 0L }
+                    failedSourceIds = emptySet()
+                    selectedSourceId = null
+                    resolveAttempt++
+                },
+                onDismiss = { sourceSheetOpen = false },
+            )
+        }
     }
 }
 

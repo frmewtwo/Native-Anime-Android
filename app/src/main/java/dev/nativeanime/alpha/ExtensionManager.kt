@@ -498,4 +498,52 @@ internal object StillExtensionController {
         if (!initialized) return
         runCatching { cancelExtensionRequest(requestKey) }
     }
+
+    suspend fun getEnabledExtensionSummaries(context: Context): List<Pair<String, String>> =
+        withContext(Dispatchers.IO) {
+            ensureInitialized(context)
+            if (!initialized) return@withContext emptyList()
+            runCatching {
+                listInstalledExtensions()
+                    .filter { it.enabled && it.trustState == ExtensionTrustState.TRUSTED }
+                    .sortedWith(compareBy({ it.priority }, { it.manifest.id }))
+                    .map { it.manifest.id to it.manifest.name }
+            }.getOrDefault(emptyList())
+        }
+
+    suspend fun loadEpisodesForProvider(
+        context: Context,
+        providerId: String,
+        anilistId: UInt?,
+        title: String,
+        titleHints: List<String>,
+        season: UInt?,
+        format: String?,
+        releaseYear: UShort?,
+        priority: TaskPriority = TaskPriority.HIGH,
+    ): Result<List<uniffi.native_anime_core.ExtensionEpisode>> = withContext(Dispatchers.IO) {
+        ensureInitialized(context)
+        if (!initialized) {
+            return@withContext Result.failure(
+                ExtensionException.InitFailed("Extension runtime is not initialized"),
+            )
+        }
+        try {
+            val episodes = uniffi.native_anime_core.getExtensionEpisodes(
+                providerId = providerId,
+                query = AnimeQuery(
+                    anilistId = anilistId,
+                    title = title,
+                    titleHints = titleHints,
+                    season = season,
+                    format = format,
+                    releaseYear = releaseYear,
+                ),
+                priority = priority,
+            )
+            Result.success(episodes)
+        } catch (error: Throwable) {
+            Result.failure(error)
+        }
+    }
 }

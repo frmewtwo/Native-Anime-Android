@@ -1,19 +1,30 @@
 package dev.nativeanime.alpha
 
+import android.content.Context
 import android.net.Uri
+import androidx.media3.common.MimeTypes
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import uniffi.native_anime_core.AnikotoEpisodeInfo
 import uniffi.native_anime_core.AnikotoSeriesEpisodes
 import uniffi.native_anime_core.AnikotoSeriesMatch
+import uniffi.native_anime_core.AnikotoStreamKind
 import uniffi.native_anime_core.CatalogException
 import uniffi.native_anime_core.Details
+import uniffi.native_anime_core.ExtensionEpisode
+import uniffi.native_anime_core.ExtensionException
+import uniffi.native_anime_core.TaskPriority
 import uniffi.native_anime_core.loadAnikotoEpisodes
 import uniffi.native_anime_core.lookupAnikotoSeries
 import uniffi.native_anime_core.resolveAnikotoStream
-import uniffi.native_anime_core.AnikotoStreamKind
-import androidx.media3.common.MimeTypes
-import kotlinx.coroutines.withTimeoutOrNull
+
+internal class ExtensionPlaybackException(
+    override val message: String,
+    val errorKind: PlayerErrorKind,
+    val availableSources: List<ExtensionSourceOption> = emptyList(),
+) : Exception(message)
 
 internal object ProviderCatalog {
     private val httpHeaderName = Regex("[!#$%&'*+.^_`|~0-9A-Za-z-]+")
@@ -22,8 +33,23 @@ internal object ProviderCatalog {
     )
 
     internal const val EMBED_ONLY_MESSAGE =
-        "AniKoto returned embed-only links; direct native media stream contract is required for playback"
+        "This source only provides web embeds; a direct native stream extension is required for playback."
 
+    internal const val NO_EXTENSIONS_ENABLED_MESSAGE =
+        "No playback extensions are enabled. Add and trust an extension in Settings → Extensions."
+
+    /**
+     * Primary extension-backed episode & provider discovery interface.
+     */
+    internal interface ExtensionGateway {
+        suspend fun listEnabledProviders(): List<Pair<String, String>>
+        suspend fun loadEpisodes(providerId: String, anime: Details): Result<List<ExtensionEpisode>>
+    }
+
+    /**
+     * Legacy catalog gateway retained strictly as a compatibility adapter for unit tests
+     * and optional non-primary lookup.
+     */
     internal interface Gateway {
         suspend fun lookupSeries(
             anilistId: UInt,
@@ -33,6 +59,29 @@ internal object ProviderCatalog {
         ): AnikotoSeriesMatch?
 
         suspend fun loadEpisodes(seriesId: UInt): AnikotoSeriesEpisodes
+    }
+
+    private class UniFfiExtensionGateway(private val context: Context) : ExtensionGateway {
+        override suspend fun listEnabledProviders(): List<Pair<String, String>> =
+            StillExtensionController.getEnabledExtensionSummaries(context)
+
+        override suspend fun loadEpisodes(
+            providerId: String,
+            anime: Details,
+        ): Result<List<ExtensionEpisode>> = StillExtensionController.loadEpisodesForProvider(
+            context = context,
+            providerId = providerId,
+            anilistId = anime.id,
+            title = anime.title.english?.trim()?.takeIf { it.isNotEmpty() }
+                ?: anime.title.romaji?.trim()?.takeIf { it.isNotEmpty() }
+                ?: anime.title.native?.trim()?.takeIf { it.isNotEmpty() }
+                ?: "Untitled",
+            titleHints = buildTitleHints(anime),
+            season = null,
+            format = anime.format,
+            releaseYear = anime.seasonYear ?: anime.startDate.year,
+            priority = TaskPriority.HIGH,
+        )
     }
 
     private object UniFfiGateway : Gateway {
@@ -54,9 +103,193 @@ internal object ProviderCatalog {
             }
     }
 
-    suspend fun loadAnimeAvailability(anime: Details): ProviderAnimeAvailability =
-        loadAnimeAvailability(anime, UniFfiGateway)
+    /**
+     * Primary entry point used by DetailsScreen: resolves episode availability strictly
+     * through enabled, trusted JS extensions in priority order (never falls back to
+     * hardcoded embed-only AniKoto errors).
+     */
+    suspend fun loadAnimeAvailability(
+        context: Context,
+        anime: Details,
+        preferredProviderId: String? = null,
+    ): ProviderAnimeAvailability = loadAnimeAvailability(
+        anime = anime,
+        extensionGateway = UniFfiExtensionGateway(context.applicationContext),
+        preferredProviderId = preferredProviderId,
+    )
 
+    internal suspend fun loadAnimeAvailability(
+        anime: Details,
+        extensionGateway: ExtensionGateway,
+        preferredProviderId: String? = null,
+    ): ProviderAnimeAvailability {
+        val singleFormat = isMovieOrSingleFormat(anime, match = null)
+        val statusUpper = anime.status?.trim()?.uppercase().orEmpty()
+        if (statusUpper == "NOT_YET_RELEASED") {
+            val dateLabel = formatReleaseDate(anime)
+            val msg = if (dateLabel != null) {
+                "Not yet aired ($dateLabel)."
+            } else {
+                "This title has not aired yet."
+            }
+            return ProviderAnimeAvailability(
+                status = PlaybackAvailabilityStatus.NotYetAired,
+                statusMessage = msg,
+                isMovieOrSingle = singleFormat,
+            )
+        }
+
+        val enabledProviders = extensionGateway.listEnabledProviders()
+        if (enabledProviders.isEmpty()) {
+            return ProviderAnimeAvailability(
+                status = PlaybackAvailabilityStatus.Unavailable,
+                statusMessage = NO_EXTENSIONS_ENABLED_MESSAGE,
+                isMovieOrSingle = singleFormat,
+                hasEnabledExtensions = false,
+            )
+        }
+
+        val orderedProviders = if (!preferredProviderId.isNullOrBlank()) {
+            val preferred = enabledProviders.filter { it.first == preferredProviderId }
+            val rest = enabledProviders.filter { it.first != preferredProviderId }
+            preferred + rest
+        } else {
+            enabledProviders
+        }
+
+        val providerNames = enabledProviders.map { it.second }
+        var retryableError: String? = null
+        var matchedProviderWithoutEpisodes: String? = null
+
+        for ((providerId, providerName) in orderedProviders) {
+            val result = try {
+                extensionGateway.loadEpisodes(providerId, anime)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                Result.failure(error)
+            }
+
+            if (result.isSuccess) {
+                val rawEpisodes = result.getOrNull().orEmpty()
+                if (rawEpisodes.isNotEmpty()) {
+                    return mapExtensionEpisodes(
+                        anime = anime,
+                        providerId = providerId,
+                        providerName = providerName,
+                        rawEpisodes = rawEpisodes,
+                        availableProviders = providerNames,
+                    )
+                }
+                matchedProviderWithoutEpisodes = providerName
+            } else {
+                val error = result.exceptionOrNull()
+                if (isRetryableExtensionError(error)) {
+                    retryableError = ExtensionSourcePolicy.formatExtensionError(error ?: Exception("Network error"))
+                }
+            }
+        }
+
+        if (retryableError != null) {
+            return ProviderAnimeAvailability(
+                status = PlaybackAvailabilityStatus.RetryableError,
+                statusMessage = retryableError,
+                isMovieOrSingle = singleFormat,
+                hasEnabledExtensions = true,
+                availableProviders = providerNames,
+            )
+        }
+
+        val emptyMessage = when {
+            matchedProviderWithoutEpisodes != null ->
+                "Matched on $matchedProviderWithoutEpisodes, but no episodes are published yet."
+            statusUpper == "RELEASING" && anime.nextAiringEpisode != null ->
+                "Not yet available from enabled extensions. Episode ${anime.nextAiringEpisode!!.episode} airs soon."
+            else ->
+                "No enabled extension matched this title."
+        }
+        return ProviderAnimeAvailability(
+            status = PlaybackAvailabilityStatus.Unavailable,
+            statusMessage = emptyMessage,
+            isMovieOrSingle = singleFormat,
+            hasEnabledExtensions = true,
+            availableProviders = providerNames,
+        )
+    }
+
+    internal fun mapExtensionEpisodes(
+        anime: Details,
+        providerId: String,
+        providerName: String,
+        rawEpisodes: List<ExtensionEpisode>,
+        availableProviders: List<String> = listOf(providerName),
+    ): ProviderAnimeAvailability {
+        val isSingle = isMovieOrSingleFormat(anime, match = null)
+        val durationMs = anime.duration?.toLong()?.takeIf { it > 0L }?.times(60_000L)
+        val numberCounts = rawEpisodes.groupingBy { it.number }.eachCount()
+        val mappedEpisodes = rawEpisodes
+            .sortedWith(compareBy({ it.number }, { it.id }))
+            .mapNotNull { ep ->
+                val epNum = ep.number.toInt().let {
+                    if (it == 0 && isSingle && rawEpisodes.size == 1) 1 else it
+                }
+                if (epNum <= 0 || ep.id.isBlank()) return@mapNotNull null
+                val baseKey = "al-${anime.id}-ep-$epNum"
+                val uniqueKey = if (numberCounts[ep.number] == 1) baseKey else "$baseKey-${ep.id}"
+                val cleanTitle = ep.title?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: if (isSingle) anime.title.english ?: anime.title.romaji ?: "Full Feature"
+                    else "Episode $epNum"
+                ProviderEpisodeItem(
+                    key = uniqueKey,
+                    number = epNum,
+                    title = cleanTitle,
+                    thumbnailUrl = ep.thumbnailUrl?.trim()?.takeIf { it.startsWith("https://") },
+                    durationMs = durationMs,
+                    releaseLabel = ep.releaseInfo?.trim()?.takeIf { it.isNotEmpty() },
+                    hasSub = ep.hasSub,
+                    hasDub = ep.hasDub,
+                    isPlayableNatively = true,
+                    extensionProviderId = providerId,
+                    extensionProviderName = providerName,
+                    extensionEpisodeId = ep.id,
+                )
+            }
+
+        if (mappedEpisodes.isEmpty()) {
+            return ProviderAnimeAvailability(
+                status = PlaybackAvailabilityStatus.Unavailable,
+                statusMessage = "No playable episodes returned by $providerName.",
+                isMovieOrSingle = isSingle,
+                hasEnabledExtensions = true,
+                availableProviders = availableProviders,
+            )
+        }
+
+        return ProviderAnimeAvailability(
+            status = PlaybackAvailabilityStatus.Available,
+            statusMessage = "${mappedEpisodes.size} episode(s) ready via $providerName",
+            episodes = mappedEpisodes,
+            isMovieOrSingle = isSingle,
+            activeProviderId = providerId,
+            activeProviderName = providerName,
+            hasEnabledExtensions = true,
+            availableProviders = availableProviders,
+        )
+    }
+
+    private fun isRetryableExtensionError(error: Throwable?): Boolean = when (error) {
+        is ExtensionException.NetworkTimeout,
+        is ExtensionException.Timeout,
+        is ExtensionException.RateLimited,
+        is ExtensionException.QueueFull,
+        is ExtensionException.ProviderUnavailable,
+        -> true
+        else -> false
+    }
+
+    /**
+     * Legacy compatibility overload retained for existing JVM unit tests.
+     */
     internal suspend fun loadAnimeAvailability(
         anime: Details,
         gateway: Gateway,
@@ -93,9 +326,9 @@ internal object ProviderCatalog {
         if (match == null) {
             val nextEp = anime.nextAiringEpisode
             val msg = if (statusUpper == "RELEASING" && nextEp != null) {
-                "Not yet indexed on AniKoto. Episode ${nextEp.episode} airs soon."
+                "Not yet available from the provider. Episode ${nextEp.episode} airs soon."
             } else {
-                "No verified match found in the available AniKoto catalog results."
+                "No verified match found in available catalog sources."
             }
             return ProviderAnimeAvailability(
                 status = PlaybackAvailabilityStatus.Unavailable,
@@ -169,10 +402,10 @@ internal object ProviderCatalog {
             }
             anime.status?.equals("RELEASING", ignoreCase = true) == true && anime.nextAiringEpisode != null -> {
                 PlaybackAvailabilityStatus.Unavailable to
-                    "Matched on AniKoto; episode ${anime.nextAiringEpisode!!.episode} airs soon."
+                    "Episode ${anime.nextAiringEpisode!!.episode} airs soon."
             }
             else -> {
-                PlaybackAvailabilityStatus.Unavailable to "No episodes published yet on AniKoto."
+                PlaybackAvailabilityStatus.Unavailable to "No episodes published yet from this source."
             }
         }
 
@@ -193,6 +426,14 @@ internal object ProviderCatalog {
         anime: Details,
         availability: ProviderAnimeAvailability,
     ): List<PlayableEpisode> = selectPlayableItems(availability).map { ep ->
+        val legacyRef = if (ep.extensionProviderId == null && ep.providerSeriesId != null && ep.providerEpisodeId != null) {
+            AniKotoEpisodeRef(
+                ep.providerSeriesId.toUInt(),
+                ep.providerEpisodeId.toUInt(),
+            )
+        } else {
+            null
+        }
         PlayableEpisode(
             key = ep.key,
             title = ep.title,
@@ -205,10 +446,8 @@ internal object ProviderCatalog {
             releaseLabel = ep.releaseLabel,
             hasSub = ep.hasSub,
             hasDub = ep.hasDub,
-            providerEpisode = AniKotoEpisodeRef(
-                requireNotNull(ep.providerSeriesId).toUInt(),
-                requireNotNull(ep.providerEpisodeId).toUInt(),
-            ),
+            providerEpisode = legacyRef,
+            extensionProviderId = ep.extensionProviderId,
         )
     }
 
@@ -223,6 +462,81 @@ internal object ProviderCatalog {
         else -> ""
     }
 
+    /**
+     * Resolves an extension-backed episode progressively across all enabled extensions,
+     * preferring [preferredProviderId] or [episode.extensionProviderId] with automatic fallback.
+     */
+    suspend fun resolveExtensionEpisode(
+        context: Context,
+        animeTitle: String,
+        episode: PlayableEpisode,
+        audioPreference: String?,
+        preferredQuality: String? = null,
+        preferredProviderId: String? = null,
+    ): PlayableEpisode {
+        val result = StillExtensionController.discoverSourcesForEpisode(
+            context = context,
+            requestKey = "play:${episode.key}",
+            anilistId = episode.animeId?.takeIf { it > 0L }?.toUInt(),
+            title = animeTitle,
+            titleHints = emptyList(),
+            season = null,
+            format = null,
+            releaseYear = null,
+            episodeNumber = episode.number.coerceAtLeast(1).toUInt(),
+            audioPreference = audioPreference,
+            preferredQuality = preferredQuality?.takeIf { it != "auto" },
+            preferredProviderId = preferredProviderId ?: episode.extensionProviderId,
+            priority = TaskPriority.CRITICAL,
+        ) ?: throw ExtensionPlaybackException(
+            message = NO_EXTENSIONS_ENABLED_MESSAGE,
+            errorKind = PlayerErrorKind.UnsupportedFormat,
+        )
+
+        val validSources = result.sources.mapNotNull(ExtensionSourcePolicy::mapPlaybackSource)
+        if (validSources.isEmpty()) {
+            val firstErr = result.outcomes.firstOrNull { !it.succeeded && !it.errorMessage.isNullOrBlank() }
+            val kind = when (firstErr?.errorKind) {
+                "RateLimited", "NetworkTimeout" -> PlayerErrorKind.Network
+                "PermissionViolation", "Untrusted" -> PlayerErrorKind.Unauthorized
+                "ExpiredStream" -> PlayerErrorKind.Expired
+                "UnsupportedMedia", "AudioUnavailable" -> PlayerErrorKind.UnsupportedFormat
+                else -> PlayerErrorKind.UnsupportedFormat
+            }
+            val msg = when {
+                firstErr != null -> "${firstErr.providerName}: ${firstErr.errorMessage}"
+                result.outcomes.isEmpty() -> NO_EXTENSIONS_ENABLED_MESSAGE
+                else -> "No playable native source found for episode ${episode.number}."
+            }
+            throw ExtensionPlaybackException(message = msg, errorKind = kind)
+        }
+
+        val chosen = if (!preferredProviderId.isNullOrBlank()) {
+            validSources.firstOrNull { it.providerId == preferredProviderId } ?: validSources.first()
+        } else {
+            validSources.first()
+        }
+        return applySourceOption(episode, chosen, validSources)
+    }
+
+    internal fun applySourceOption(
+        episode: PlayableEpisode,
+        source: ExtensionSourceOption,
+        allSources: List<ExtensionSourceOption>,
+    ): PlayableEpisode = episode.copy(
+        uri = Uri.parse(source.url),
+        mimeType = source.mimeType,
+        providerAudio = source.audioLabel.lowercase(),
+        headers = source.headers,
+        externalSubtitles = source.subtitles,
+        extensionProviderId = source.providerId,
+        availableSources = allSources,
+    )
+
+    /**
+     * Resolves a [PlayableEpisode] through legacy compatibility adapter when [providerEpisode]
+     * is present and no extension provider is attached.
+     */
     suspend fun resolveEpisode(episode: PlayableEpisode, audioPreference: String?): PlayableEpisode {
         val ref = episode.providerEpisode ?: return episode
         val stream = withTimeoutOrNull(10_000) {
@@ -259,19 +573,19 @@ internal object ProviderCatalog {
     ): ProviderAnimeAvailability {
         val (status, message) = when (error) {
             is CatalogException.RateLimited -> {
-                PlaybackAvailabilityStatus.RetryableError to "AniKoto rate limit reached. Please retry shortly."
+                PlaybackAvailabilityStatus.RetryableError to "Source rate limit reached. Please retry shortly."
             }
             is CatalogException.Offline -> {
-                PlaybackAvailabilityStatus.RetryableError to "Could not reach AniKoto. Check your connection."
+                PlaybackAvailabilityStatus.RetryableError to "Could not reach source. Check your connection."
             }
             is CatalogException.Unavailable -> {
-                PlaybackAvailabilityStatus.Unavailable to "AniKoto catalog data is currently unavailable."
+                PlaybackAvailabilityStatus.Unavailable to "Source catalog data is currently unavailable."
             }
             is CatalogException.Unauthorized -> {
-                PlaybackAvailabilityStatus.Unavailable to "AniKoto access was rejected."
+                PlaybackAvailabilityStatus.Unavailable to "Source access was rejected."
             }
             is CatalogException.InvalidResponse -> {
-                PlaybackAvailabilityStatus.RetryableError to "Received an unexpected response from AniKoto."
+                PlaybackAvailabilityStatus.RetryableError to "Received an unexpected response from source."
             }
         }
         return ProviderAnimeAvailability(
