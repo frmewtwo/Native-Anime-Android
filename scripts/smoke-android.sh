@@ -42,12 +42,20 @@ set_scales() {
 }
 
 dismiss_system_anr() {
-    # Recover only from a visible System UI ANR, never from an app ANR.
+    # Recover only from visible System UI dialogs (ANR or first-run immersive cling),
+    # never from application ANRs or crashes.
     xml=$(adb shell cat "$window" 2>/dev/null) || return 1
     if printf '%s\n' "$xml" | grep -Fq 'android:id/aerr_wait' &&
        printf '%s\n' "$xml" | grep -Fq "System UI isn"; then
         printf '%s\n' 'NOTICE: System UI ANR dialog; trying Wait.' >&2
         tap_text Wait || return 1
+        sleep 1
+        return 0
+    fi
+    if printf '%s\n' "$xml" | grep -Fq 'com.android.systemui:id/immersive_cling_title' &&
+       printf '%s\n' "$xml" | grep -Fq 'com.android.systemui:id/ok'; then
+        printf '%s\n' 'NOTICE: System UI immersive cling dialog; dismissing.' >&2
+        tap_text 'Got it' || return 1
         sleep 1
         return 0
     fi
@@ -259,6 +267,12 @@ catalog_smoke() {
 ensure_controls() {
     expected=$1
     if ! adb shell uiautomator dump "$window" >/dev/null 2>&1 || ! adb shell cat "$window" | grep -Fq "$expected"; then
+        if dismiss_system_anr; then
+            adb shell uiautomator dump "$window" >/dev/null 2>&1 || true
+            if adb shell cat "$window" 2>/dev/null | grep -Fq "$expected"; then
+                return 0
+            fi
+        fi
         dimensions=$(screen_dims)
         set -- $dimensions
         adb shell input tap $(($1 / 2)) $(($2 / 2))
