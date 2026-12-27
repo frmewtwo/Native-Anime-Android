@@ -5,9 +5,6 @@ import android.os.Build
 import android.view.Gravity
 import android.view.WindowManager
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.spring
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -73,7 +70,8 @@ internal fun AlphaSheet(
     val density = LocalDensity.current
     val configuration = LocalConfiguration.current
     val scope = rememberCoroutineScope()
-    val corner = with(density) { 24.dp.toPx() }
+    val cornerRadius = 28.dp
+    val corner = with(density) { cornerRadius.toPx() }
     val blurRadiusPx = with(density) { (18f * themeConfig.blurIntensity.coerceIn(0.4f, 1.4f)).dp.roundToPx() }
     val fallbackHeightPx = with(density) { 360.dp.toPx() }
     var sheetHeightPx by remember { mutableFloatStateOf(fallbackHeightPx) }
@@ -92,7 +90,7 @@ internal fun AlphaSheet(
                 val targetY = sheetHeightPx.coerceAtLeast(fallbackHeightPx)
                 offsetY.animateTo(
                     targetValue = targetY,
-                    animationSpec = tween(durationMillis = 190),
+                    animationSpec = StillMotion.spatialDefault,
                 )
             }
             currentOnDismiss()
@@ -108,7 +106,7 @@ internal fun AlphaSheet(
                 if (motion) {
                     offsetY.animateTo(
                         targetValue = 0f,
-                        animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMedium),
+                        animationSpec = StillMotion.spatialDefault,
                     )
                 } else {
                     offsetY.snapTo(0f)
@@ -122,7 +120,7 @@ internal fun AlphaSheet(
             if (motion) {
                 offsetY.animateTo(
                     targetValue = 0f,
-                    animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMedium),
+                    animationSpec = StillMotion.spatialDefault,
                 )
             } else {
                 offsetY.snapTo(0f)
@@ -261,16 +259,15 @@ internal fun AlphaSheet(
                 },
             contentAlignment = Alignment.BottomCenter,
         ) {
-            val sheetShape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
+            val sheetShape = RoundedCornerShape(topStart = cornerRadius, topEnd = cornerRadius)
+            // The window paints the tint for cross-window blur. Compose paints the tonal fallback.
+            val sheetBackground = if (useBlur) Modifier else Modifier.background(palette.sheetFallbackBg.copy(alpha = 1f))
             Column(
                 modifier = Modifier
                     .widthIn(max = 580.dp)
                     .fillMaxWidth()
                     .clip(sheetShape)
-                    .background(
-                        if (useBlur) androidx.compose.ui.graphics.Color.Transparent else palette.sheetFallbackBg.copy(alpha = 1f),
-                        sheetShape,
-                    )
+                    .then(sheetBackground)
                     .onSizeChanged { sheetHeightPx = it.height.toFloat() }
                     .nestedScroll(nestedScrollConnection)
                     .pointerInput(dismissThresholdPx, motion) {

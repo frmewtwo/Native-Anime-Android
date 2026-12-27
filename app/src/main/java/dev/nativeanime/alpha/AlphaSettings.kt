@@ -9,6 +9,10 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -38,8 +42,6 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.LoadingIndicator
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -614,7 +616,18 @@ internal fun AlphaSettings(
                 .padding(start = 20.dp, end = 20.dp, top = 14.dp, bottom = LocalCatalogBottomPadding.current),
             verticalArrangement = Arrangement.spacedBy(18.dp),
         ) {
-            SettingsText("Settings", size = 32, weight = FontWeight.SemiBold, color = palette.ink)
+            SettingsText("Settings", size = 44, weight = FontWeight.Bold, color = palette.ink)
+            if (query.isBlank()) {
+                SettingsQuickTiles(
+                    engine = playbackPrefs.enginePreference,
+                    config = themeConfig,
+                    onOpenWatching = {
+                        highlightedPrefKey = null
+                        activePage = SettingsPage.Watching
+                    },
+                    onSelectAccent = { store.setAccentPreset(it) },
+                )
+            }
 
             // Search bar
             Row(
@@ -662,18 +675,18 @@ internal fun AlphaSettings(
                             weight = FontWeight.SemiBold,
                             color = palette.accent,
                         )
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                             searchMatches.forEachIndexed { index, entry ->
-                                val top = if (index == 0) 18.dp else 6.dp
-                                val bottom = if (index == searchMatches.lastIndex) 18.dp else 6.dp
+                                val interaction = remember(entry.prefKey) { MutableInteractionSource() }
+                                val pressed by interaction.collectIsPressedAsState()
+                                val shape = stillGroupedItemShape(index, searchMatches.size, pressed)
                                 Row(
                                     Modifier
                                         .fillMaxWidth()
                                         .heightIn(min = 58.dp)
-                                        .clip(RoundedCornerShape(top, top, bottom, bottom))
-                                        .background(palette.surfaceHigh)
-                                        .border(1.dp, palette.border, RoundedCornerShape(top, top, bottom, bottom))
-                                        .clickable(role = Role.Button) {
+                                        .clip(shape)
+                                        .background(palette.surface)
+                                        .clickable(interactionSource = interaction, indication = null, role = Role.Button) {
                                             tokenResult = null
                                             storageMessage = null
                                             confirmingHistoryClear = false
@@ -687,9 +700,8 @@ internal fun AlphaSettings(
                                 ) {
                                     Box(
                                         Modifier
-                                            .size(36.dp)
-                                            .clip(RoundedCornerShape(11.dp))
-                                            .background(palette.accentDim),
+                                            .size(42.dp)
+                                            .background(palette.surfaceHigh, RoundedCornerShape(15.dp)),
                                         contentAlignment = Alignment.Center,
                                     ) {
                                         StillIcon(entry.category.icon, palette.accent, Modifier.size(19.dp))
@@ -728,19 +740,18 @@ internal fun AlphaSettings(
                 for ((heading, entries) in groups) {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         SettingsText(heading, size = 13, weight = FontWeight.SemiBold, color = palette.accent)
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                             entries.forEachIndexed { index, item ->
-                                val top = if (index == 0) 20.dp else 6.dp
-                                val bottom = if (index == entries.lastIndex) 20.dp else 6.dp
-                                val shape = RoundedCornerShape(top, top, bottom, bottom)
+                                val interaction = remember(item) { MutableInteractionSource() }
+                                val pressed by interaction.collectIsPressedAsState()
+                                val shape = stillGroupedItemShape(index, entries.size, pressed)
                                 Row(
                                     Modifier
                                         .fillMaxWidth()
                                         .heightIn(min = 60.dp)
                                         .clip(shape)
-                                        .background(palette.surfaceHigh)
-                                        .border(1.dp, palette.border, shape)
-                                        .clickable(role = Role.Button) {
+                                        .background(palette.surface)
+                                        .clickable(interactionSource = interaction, indication = null, role = Role.Button) {
                                             tokenResult = null
                                             storageMessage = null
                                             confirmingHistoryClear = false
@@ -755,9 +766,8 @@ internal fun AlphaSettings(
                                 ) {
                                     Box(
                                         Modifier
-                                            .size(38.dp)
-                                            .clip(RoundedCornerShape(12.dp))
-                                            .background(palette.accentDim),
+                                            .size(42.dp)
+                                            .background(palette.surfaceHigh, RoundedCornerShape(15.dp)),
                                         contentAlignment = Alignment.Center,
                                     ) {
                                         StillIcon(item.icon, palette.accent, Modifier.size(20.dp))
@@ -793,10 +803,10 @@ internal fun AlphaSettings(
                 .fillMaxWidth()
                 .imePadding()
                 .verticalScroll(sheetScroll),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
         ) {
             Row(
-                Modifier.fillMaxWidth(),
+                Modifier.fillMaxWidth().padding(bottom = 11.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
@@ -946,10 +956,68 @@ internal fun AlphaSettings(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SettingsQuickTiles(
+    engine: PlayerEnginePreference,
+    config: StillThemeConfig,
+    onOpenWatching: () -> Unit,
+    onSelectAccent: (StillAccentPreset) -> Unit,
+) {
+    val palette = LocalStillPalette.current
+    val mpvAvailable = remember { MpvEngineBridge.isAvailable }
+    val engineLabel = when {
+        !mpvAvailable || engine == PlayerEnginePreference.Media3 -> "Media3"
+        engine == PlayerEnginePreference.LibMpv -> "libmpv"
+        else -> "Auto · Media3 first"
+    }
+    val tile = Modifier
+        .heightIn(min = 120.dp)
+        .clip(RoundedCornerShape(26.dp))
+        .background(palette.surface)
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(
+            Modifier.weight(1f).then(tile).clickable(role = Role.Button, onClick = onOpenWatching).padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            StillIcon(AlphaIcon.Play, palette.accent, Modifier.size(20.dp))
+            SettingsText("Playback engine", size = 13, color = palette.muted)
+            SettingsText(engineLabel, size = 17, weight = FontWeight.Bold)
+        }
+        Column(
+            Modifier.weight(1f).then(tile).padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            SettingsText("STILL Accent", size = 13, weight = FontWeight.SemiBold)
+            FlowRow(
+                modifier = Modifier.selectableGroup(),
+                maxItemsInEachRow = 3,
+            ) {
+                StillAccentPreset.entries.forEach { preset ->
+                    val selected = config.accentSource == StillAccentSource.Preset && config.accentPreset == preset
+                    val swatch = Color(preset.colorArgb)
+                    Box(
+                        Modifier.size(36.dp).clip(CircleShape)
+                            .selectable(selected = selected, role = Role.RadioButton) { onSelectAccent(preset) }
+                            .semantics { contentDescription = preset.label },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Box(Modifier.size(22.dp).background(swatch, CircleShape), contentAlignment = Alignment.Center) {
+                            if (selected) StillIcon(AlphaIcon.Check, resolveAccessibleOnAccent(swatch), Modifier.size(14.dp))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 internal fun SettingRowBlock(
     prefKey: String,
     highlightedKey: String?,
+    index: Int = 0,
+    count: Int = 1,
     modifier: Modifier = Modifier,
     content: @Composable () -> Unit,
 ) {
@@ -963,21 +1031,15 @@ internal fun SettingRowBlock(
     }
     val bg by animateColorAsState(
         targetValue = if (isHighlighted) palette.accentDim else palette.surface,
-        animationSpec = tween(220),
+        animationSpec = if (LocalStillMotionEnabled.current) StillMotion.colorEffect else tween(0),
         label = "Setting highlight bg",
-    )
-    val borderColor by animateColorAsState(
-        targetValue = if (isHighlighted) palette.accent else palette.border,
-        animationSpec = tween(220),
-        label = "Setting highlight border",
     )
     Column(
         modifier = modifier
             .fillMaxWidth()
             .bringIntoViewRequester(bringIntoView)
-            .clip(RoundedCornerShape(16.dp))
+            .clip(stillGroupedItemShape(index, count))
             .background(bg)
-            .border(1.dp, borderColor, RoundedCornerShape(16.dp))
             .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -994,7 +1056,7 @@ private fun WatchingSheetContent(
     val palette = LocalStillPalette.current
     val mpvAvailable = remember { MpvEngineBridge.isAvailable }
 
-    SettingRowBlock("watching.engine", highlightedKey) {
+    SettingRowBlock("watching.engine", highlightedKey, index = 0, count = 4) {
         SettingsText("Playback engine", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
         StillSegmentedGroup(
             options = PlayerEnginePreference.entries,
@@ -1020,7 +1082,7 @@ private fun WatchingSheetContent(
         )
     }
 
-    SettingRowBlock("watching.quality", highlightedKey) {
+    SettingRowBlock("watching.quality", highlightedKey, index = 1, count = 4) {
         SettingsText("Preferred quality", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
         val qualities = listOf("auto" to "Auto", "1080p" to "1080p", "720p" to "720p", "480p" to "480p")
         StillSegmentedGroup(
@@ -1031,7 +1093,7 @@ private fun WatchingSheetContent(
         )
     }
 
-    SettingRowBlock("watching.auto_next", highlightedKey) {
+    SettingRowBlock("watching.auto_next", highlightedKey, index = 2, count = 4) {
         StillSwitchRow(
             label = "Auto-next episode",
             subtitle = "Automatically advance when an episode ends",
@@ -1040,7 +1102,7 @@ private fun WatchingSheetContent(
         )
     }
 
-    SettingRowBlock("watching.resume_mode", highlightedKey) {
+    SettingRowBlock("watching.resume_mode", highlightedKey, index = 3, count = 4) {
         SettingsText("Resume behavior", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
         val modes = listOf("always_resume" to "Always resume", "ask_or_resume" to "Ask", "start_over" to "Start over")
         StillSegmentedGroup(
@@ -1060,7 +1122,7 @@ private fun ControlsSheetContent(
 ) {
     val palette = LocalStillPalette.current
 
-    SettingRowBlock("controls.seek_interval", highlightedKey) {
+    SettingRowBlock("controls.seek_interval", highlightedKey, index = 0, count = 6) {
         SettingsText("Seek interval", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
         StillSegmentedGroup(
             options = listOf(5, 10, 15, 30),
@@ -1070,7 +1132,7 @@ private fun ControlsSheetContent(
         )
     }
 
-    SettingRowBlock("controls.auto_hide", highlightedKey) {
+    SettingRowBlock("controls.auto_hide", highlightedKey, index = 1, count = 6) {
         SettingsText("Controls auto-hide", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
         StillSegmentedGroup(
             options = listOf(2, 3, 5, 0),
@@ -1080,7 +1142,7 @@ private fun ControlsSheetContent(
         )
     }
 
-    SettingRowBlock("controls.double_tap", highlightedKey) {
+    SettingRowBlock("controls.double_tap", highlightedKey, index = 2, count = 6) {
         StillSwitchRow(
             label = "Double-tap to seek",
             subtitle = "Tap left or right side of the player to jump ${prefs.seekIntervalSeconds}s",
@@ -1089,7 +1151,7 @@ private fun ControlsSheetContent(
         )
     }
 
-    SettingRowBlock("controls.brightness_gesture", highlightedKey) {
+    SettingRowBlock("controls.brightness_gesture", highlightedKey, index = 3, count = 6) {
         StillSwitchRow(
             label = "Brightness gesture",
             subtitle = "Vertical swipe on left side adjusts screen brightness",
@@ -1098,7 +1160,7 @@ private fun ControlsSheetContent(
         )
     }
 
-    SettingRowBlock("controls.volume_gesture", highlightedKey) {
+    SettingRowBlock("controls.volume_gesture", highlightedKey, index = 4, count = 6) {
         StillSwitchRow(
             label = "Volume gesture",
             subtitle = "Vertical swipe on right side adjusts media volume",
@@ -1107,7 +1169,7 @@ private fun ControlsSheetContent(
         )
     }
 
-    SettingRowBlock("controls.fit_mode", highlightedKey) {
+    SettingRowBlock("controls.fit_mode", highlightedKey, index = 5, count = 6) {
         SettingsText("Default screen fit", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
         StillSegmentedGroup(
             options = PlayerFitMode.entries,
@@ -1172,7 +1234,7 @@ private fun AudioSubtitlesSheetContent(
         }
     }
 
-    SettingRowBlock("tracks.audio", highlightedKey) {
+    SettingRowBlock("tracks.audio", highlightedKey, index = 0, count = 5) {
         SettingsText("Preferred audio", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
         val audioOptions = listOf("" to "Auto", "ja" to "Japanese", "en" to "English")
         StillSegmentedGroup(
@@ -1183,7 +1245,7 @@ private fun AudioSubtitlesSheetContent(
         )
     }
 
-    SettingRowBlock("tracks.subtitle", highlightedKey) {
+    SettingRowBlock("tracks.subtitle", highlightedKey, index = 1, count = 5) {
         SettingsText("Preferred subtitles", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
         val subtitleOptions = listOf("" to "Auto", "en" to "English", "ja" to "Japanese", "off" to "Off")
         StillSegmentedGroup(
@@ -1194,7 +1256,7 @@ private fun AudioSubtitlesSheetContent(
         )
     }
 
-    SettingRowBlock("tracks.subtitle_size", highlightedKey) {
+    SettingRowBlock("tracks.subtitle_size", highlightedKey, index = 2, count = 5) {
         SettingsText("Subtitle size", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
         StillSegmentedGroup(
             options = SubtitleSizePreset.entries,
@@ -1204,7 +1266,7 @@ private fun AudioSubtitlesSheetContent(
         )
     }
 
-    SettingRowBlock("tracks.subtitle_color", highlightedKey) {
+    SettingRowBlock("tracks.subtitle_color", highlightedKey, index = 3, count = 5) {
         SettingsText("Subtitle color", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1243,7 +1305,7 @@ private fun AudioSubtitlesSheetContent(
         }
     }
 
-    SettingRowBlock("tracks.subtitle_edge", highlightedKey) {
+    SettingRowBlock("tracks.subtitle_edge", highlightedKey, index = 4, count = 5) {
         SettingsText("Subtitle edge style", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1341,7 +1403,7 @@ private fun AppearanceSheetContent(
         }
     }
 
-    SettingRowBlock("appearance.theme_mode", highlightedKey) {
+    SettingRowBlock("appearance.theme_mode", highlightedKey, index = 0, count = 12) {
         SettingsText("Theme mode", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1357,7 +1419,7 @@ private fun AppearanceSheetContent(
         }
     }
 
-    SettingRowBlock("appearance.surface_source", highlightedKey) {
+    SettingRowBlock("appearance.surface_source", highlightedKey, index = 1, count = 12) {
         SettingsText("Surface color source", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
         val dynamicSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
         FlowRow(
@@ -1376,7 +1438,7 @@ private fun AppearanceSheetContent(
         }
     }
 
-    SettingRowBlock("appearance.color_source", highlightedKey) {
+    SettingRowBlock("appearance.color_source", highlightedKey, index = 2, count = 12) {
         SettingsText("Accent color source", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
         val dynamicSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
         FlowRow(
@@ -1395,7 +1457,7 @@ private fun AppearanceSheetContent(
         }
     }
 
-    SettingRowBlock("appearance.accent_preset", highlightedKey) {
+    SettingRowBlock("appearance.accent_preset", highlightedKey, index = 3, count = 12) {
         SettingsText("Accent presets", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -1440,7 +1502,7 @@ private fun AppearanceSheetContent(
         }
     }
 
-    SettingRowBlock("appearance.custom_color", highlightedKey) {
+    SettingRowBlock("appearance.custom_color", highlightedKey, index = 4, count = 12) {
         SettingsText("Custom accent color", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
         val customSwatches = listOf(0xFF4ECDC4L, 0xFF7B9EFFL, 0xFFFF8A80L, 0xFFFFD166L, 0xFFB39DDBL, 0xFF80CBC4L)
         Row(
@@ -1541,7 +1603,7 @@ private fun AppearanceSheetContent(
         }
     }
 
-    SettingRowBlock("appearance.blur", highlightedKey) {
+    SettingRowBlock("appearance.blur", highlightedKey, index = 5, count = 12) {
         StillSwitchRow(
             label = "Background blur",
             subtitle = "Frosted glass navigation capsule and modal sheets",
@@ -1553,7 +1615,7 @@ private fun AppearanceSheetContent(
         )
     }
 
-    SettingRowBlock("appearance.blur_intensity", highlightedKey) {
+    SettingRowBlock("appearance.blur_intensity", highlightedKey, index = 6, count = 12) {
         Row(
             Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -1567,20 +1629,15 @@ private fun AppearanceSheetContent(
                 color = palette.accent,
             )
         }
-        Slider(
+        StillExpressiveSlider(
             value = config.blurIntensity,
             onValueChange = { store.setBlurIntensity(it) },
             enabled = config.blurEnabled,
             valueRange = StillPreferencesStore.MIN_BLUR_INTENSITY..StillPreferencesStore.MAX_BLUR_INTENSITY,
-            colors = SliderDefaults.colors(
-                thumbColor = palette.accent,
-                activeTrackColor = palette.accent,
-                inactiveTrackColor = palette.surfaceHighest,
-            ),
         )
     }
 
-    SettingRowBlock("appearance.ambient_glow", highlightedKey) {
+    SettingRowBlock("appearance.ambient_glow", highlightedKey, index = 7, count = 12) {
         StillSwitchRow(
             label = "Ambient artwork glow",
             subtitle = "Soft atmospheric highlight behind featured heroes",
@@ -1589,7 +1646,7 @@ private fun AppearanceSheetContent(
         )
     }
 
-    SettingRowBlock("appearance.title_artwork", highlightedKey) {
+    SettingRowBlock("appearance.title_artwork", highlightedKey, index = 8, count = 12) {
         SettingsText("Title artwork", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1605,7 +1662,7 @@ private fun AppearanceSheetContent(
         }
     }
 
-    SettingRowBlock("appearance.motion", highlightedKey) {
+    SettingRowBlock("appearance.motion", highlightedKey, index = 9, count = 12) {
         StillSwitchRow(
             label = "Expressive motion",
             subtitle = "Spring physics and Material 3 expressive transitions",
@@ -1617,7 +1674,7 @@ private fun AppearanceSheetContent(
         )
     }
 
-    SettingRowBlock("appearance.haptics", highlightedKey) {
+    SettingRowBlock("appearance.haptics", highlightedKey, index = 10, count = 12) {
         StillSwitchRow(
             label = "Haptic feedback",
             subtitle = "Subtle tactile confirmation on switches and navigation",
@@ -1626,7 +1683,7 @@ private fun AppearanceSheetContent(
         )
     }
 
-    SettingRowBlock("appearance.reset", highlightedKey) {
+    SettingRowBlock("appearance.reset", highlightedKey, index = 11, count = 12) {
         Row(
             Modifier
                 .fillMaxWidth()
@@ -1671,7 +1728,7 @@ private fun SourcesSheetContent(
     val palette = LocalStillPalette.current
     val scope = rememberCoroutineScope()
 
-    SettingRowBlock("sources.anikoto", highlightedKey) {
+    SettingRowBlock("sources.anikoto", highlightedKey, index = 0, count = 3) {
         Row(
             Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -1728,7 +1785,7 @@ private fun SourcesSheetContent(
         }
     }
 
-    SettingRowBlock("sources.tmdb_enhancement", highlightedKey) {
+    SettingRowBlock("sources.tmdb_enhancement", highlightedKey, index = 1, count = 3) {
         SettingsText("Artwork", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
         SettingsText(
             "AniList artwork is included by default. Optionally add a TMDB read token for verified posters, backdrops, and title logos.",
@@ -1747,7 +1804,7 @@ private fun SourcesSheetContent(
         }
     }
 
-    SettingRowBlock("sources.tmdb_token", highlightedKey) {
+    SettingRowBlock("sources.tmdb_token", highlightedKey, index = 2, count = 3) {
         SettingsText("TMDB API read token", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
         if (!changingToken) {
             SettingsActionButton(
@@ -1834,7 +1891,7 @@ private fun StorageSheetContent(
 ) {
     val palette = LocalStillPalette.current
 
-    SettingRowBlock("storage.cache_sizes", highlightedKey) {
+    SettingRowBlock("storage.cache_sizes", highlightedKey, index = 0, count = 3) {
         SettingsText("Cache usage", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             SettingsText("Coil artwork disk cache", size = 13, color = palette.muted)
@@ -1846,7 +1903,7 @@ private fun StorageSheetContent(
         }
     }
 
-    SettingRowBlock("storage.clear_cache", highlightedKey) {
+    SettingRowBlock("storage.clear_cache", highlightedKey, index = 1, count = 3) {
         SettingsText("Image & metadata cache", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
         SettingsText(
             "Clears cached posters, backdrops, and metadata responses. Playback progress, watchlist, and history stay intact.",
@@ -1861,7 +1918,7 @@ private fun StorageSheetContent(
         )
     }
 
-    SettingRowBlock("storage.clear_history", highlightedKey) {
+    SettingRowBlock("storage.clear_history", highlightedKey, index = 2, count = 3) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             SettingsText("Viewing history", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
             SettingsText("$historyCount ${if (historyCount == 1) "entry" else "entries"}", size = 12.5f.toInt(), color = palette.muted)
@@ -1911,7 +1968,7 @@ private fun AboutSheetContent(
         }.getOrDefault("Version 0.0.1")
     }
 
-    SettingRowBlock("about.version", highlightedKey) {
+    SettingRowBlock("about.version", highlightedKey, index = 0, count = 3) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -1924,7 +1981,7 @@ private fun AboutSheetContent(
         }
     }
 
-    SettingRowBlock("about.credits", highlightedKey) {
+    SettingRowBlock("about.credits", highlightedKey, index = 1, count = 3) {
         SettingsText("Credits & attributions", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
         SettingsText("Anime catalog, airing schedule, and default artwork powered by AniList.", size = 12.5f.toInt(), color = palette.muted)
         SettingsText("This product uses the TMDB API but is not endorsed or certified by TMDB.", size = 12.5f.toInt(), color = palette.muted)
@@ -1932,7 +1989,7 @@ private fun AboutSheetContent(
         SettingsText("Frosted glass effects by Haze · Image loading & caching by Coil 3.", size = 12.5f.toInt(), color = palette.muted)
     }
 
-    SettingRowBlock("about.licenses", highlightedKey) {
+    SettingRowBlock("about.licenses", highlightedKey, index = 2, count = 3) {
         Row(
             Modifier
                 .fillMaxWidth()

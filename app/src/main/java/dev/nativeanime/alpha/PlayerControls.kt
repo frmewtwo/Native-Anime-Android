@@ -5,14 +5,9 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -39,6 +34,7 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -74,6 +70,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -101,6 +98,7 @@ import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.setProgress
+import androidx.compose.ui.semantics.text
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -130,6 +128,8 @@ private enum class PlayerSheetRoute {
     Engine,
     Episodes,
     SubtitleStyle,
+    Speed,
+    Fit,
 }
 
 @OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3ExpressiveApi::class)
@@ -195,6 +195,7 @@ internal fun PlayerControlsOverlay(
     val seekDeltaMs = safeSeekSec * 1000L
 
     var activeSheet by remember { mutableStateOf<PlayerSheetRoute?>(null) }
+    var styleReturnRoute by remember { mutableStateOf<PlayerSheetRoute?>(null) }
     var tracksKind by remember { mutableStateOf(PlayerTrackKind.Text) }
 
     BackHandler(enabled = activeSheet != null) {
@@ -344,6 +345,7 @@ internal fun PlayerControlsOverlay(
     ) {
         val compact = !isFullscreen || maxWidth < 560.dp
         val narrow = maxWidth < 360.dp
+        val inlineFooter = isFullscreen && maxWidth >= 640.dp
         val edgePadding: Dp = when {
             narrow -> 10.dp
             compact -> 14.dp
@@ -642,10 +644,15 @@ internal fun PlayerControlsOverlay(
                     },
                 ) {
                     val playInteraction = remember { MutableInteractionSource() }
+                    val playSpring = if (effectiveMotion) StillMotion.dpSpatial else tween<Dp>(0)
+                    val playWidth by animateDpAsState(
+                        if (playRequested) 76.dp else 66.dp, playSpring, label = "Play pause width",
+                    )
+                    val playHeight by animateDpAsState(
+                        if (playRequested) 62.dp else 66.dp, playSpring, label = "Play pause height",
+                    )
                     val playCorner by animateDpAsState(
-                        targetValue = if (playRequested) 18.dp else 28.dp,
-                        animationSpec = if (effectiveMotion) StillMotion.dpSpatial else tween(0),
-                        label = "Play pause corner morph",
+                        if (playRequested) 22.dp else 33.dp, playSpring, label = "Play pause corner",
                     )
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -693,10 +700,10 @@ internal fun PlayerControlsOverlay(
 
                             Box(
                                 modifier = Modifier
-                                    .size(56.dp)
+                                    .size(playWidth, playHeight)
                                     .stillSpringPress(playInteraction, pressedScale = 0.90f)
                                     .clip(RoundedCornerShape(playCorner))
-                                    .background(Color(0x880D1114))
+                                    .background(palette.accent)
                                     .clickable(
                                         interactionSource = playInteraction,
                                         indication = null,
@@ -727,7 +734,7 @@ internal fun PlayerControlsOverlay(
                                 ) { playing ->
                                     StillIcon(
                                         icon = if (playing) AlphaIcon.Pause else AlphaIcon.Play,
-                                        tint = PlayerInk,
+                                        tint = palette.onAccent,
                                         modifier = Modifier.size(26.dp),
                                     )
                                 }
@@ -853,10 +860,7 @@ internal fun PlayerControlsOverlay(
                     ExitTransition.None
                 },
             ) {
-                Column(
-                    Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                ) {
+                val timeline: @Composable () -> Unit = {
                     key(timelineKey) {
                         PlayerTimeline(
                             positionMs = transport.positionMs,
@@ -873,48 +877,63 @@ internal fun PlayerControlsOverlay(
                             },
                         )
                     }
-
-                    val openTracks: () -> Unit = {
-                        onUserInteraction()
-                        tracksKind = PlayerTrackKind.Audio
-                        activeSheet = PlayerSheetRoute.Tracks
+                }
+                val openTracks: () -> Unit = {
+                    onUserInteraction()
+                    tracksKind = PlayerTrackKind.Audio
+                    activeSheet = PlayerSheetRoute.Tracks
+                }
+                val openEpisodes: () -> Unit = {
+                    onUserInteraction()
+                    activeSheet = PlayerSheetRoute.Episodes
+                }
+                fun open(route: PlayerSheetRoute) {
+                    onUserInteraction()
+                    activeSheet = route
+                }
+                val fullscreenLabel = if (isFullscreen) "Exit fullscreen" else "Fullscreen"
+                val fullscreenIcon = if (isFullscreen) AlphaIcon.FullscreenExit else AlphaIcon.Fullscreen
+                val leftTools: @Composable RowScope.() -> Unit = {
+                    CompactToolButton("Episodes", AlphaIcon.List, Modifier.weight(1f), onClick = openEpisodes)
+                    CompactToolButton("Audio and subtitles", AlphaIcon.Captions, Modifier.weight(1f), onClick = openTracks)
+                    CompactToolButton("Subtitle appearance", AlphaIcon.Palette, Modifier.weight(1f)) {
+                        styleReturnRoute = null
+                        open(PlayerSheetRoute.SubtitleStyle)
                     }
-                    val openEpisodes: () -> Unit = {
-                        onUserInteraction()
-                        activeSheet = PlayerSheetRoute.Episodes
+                    CompactToolButton("Engine and quality", AlphaIcon.HighQuality, Modifier.weight(1f)) {
+                        open(PlayerSheetRoute.Options)
                     }
-                    val fullscreenLabel = if (isFullscreen) "Exit fullscreen" else "Fullscreen"
-                    val fullscreenIcon = if (isFullscreen) AlphaIcon.FullscreenExit else AlphaIcon.Fullscreen
-                    val episodesIcon: @Composable () -> Unit = { StillIcon(AlphaIcon.List, PlayerInk, Modifier.size(20.dp)) }
-                    val audioIcon: @Composable () -> Unit = { StillIcon(AlphaIcon.Captions, PlayerInk, Modifier.size(20.dp)) }
-                    val nextIcon: @Composable () -> Unit = { StillIcon(AlphaIcon.Next, PlayerInk, Modifier.size(20.dp)) }
-                    val expandIcon: @Composable () -> Unit = { StillIcon(fullscreenIcon, PlayerInk, Modifier.size(20.dp)) }
+                }
+                val rightTools: @Composable RowScope.() -> Unit = {
+                    CompactToolButton("Speed", AlphaIcon.Speed, Modifier.weight(1f)) { open(PlayerSheetRoute.Speed) }
+                    CompactToolButton("Screen fit", AlphaIcon.FitScreen, Modifier.weight(1f)) { open(PlayerSheetRoute.Fit) }
+                    if (hasNext) {
+                        CompactToolButton("Next", AlphaIcon.Next, Modifier.weight(1f)) { onSelectEpisode(currentIndex + 1) }
+                    }
+                    CompactToolButton(fullscreenLabel, fullscreenIcon, Modifier.weight(1f), onClick = onToggleFullscreen)
+                }
 
-                    if (compact) {
-                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            CompactToolButton("Episodes", Modifier.weight(1f), onClick = openEpisodes, icon = episodesIcon)
-                            CompactToolButton("Audio & CC", Modifier.weight(1f), "Audio and subtitles", openTracks, audioIcon)
-                            if (hasNext) {
-                                CompactToolButton("Next", Modifier.weight(1f), onClick = { onSelectEpisode(currentIndex + 1) }, icon = nextIcon)
-                            }
-                            CompactToolButton(
-                                if (isFullscreen) "Exit" else "Fullscreen",
-                                Modifier.weight(1f), fullscreenLabel, onToggleFullscreen, expandIcon,
-                            )
-                        }
-                    } else {
+                if (inlineFooter) {
+                    // Share the dock height with the timeline to leave more room for subtitles.
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        PlayerToolDock(Modifier.width(176.dp), leftTools)
+                        Box(Modifier.weight(1f)) { timeline() }
+                        PlayerToolDock(Modifier.width(176.dp), rightTools)
+                    }
+                } else {
+                    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        timeline()
                         Row(
                             Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            ToolButton("Episodes", compact = false, onClick = openEpisodes, icon = episodesIcon)
-                            ToolButton("Audio & subtitles", compact = false, description = "Audio and subtitles", onClick = openTracks, icon = audioIcon)
-                            Spacer(Modifier.weight(1f))
-                            if (hasNext) {
-                                ToolButton("Next", compact = false, onClick = { onSelectEpisode(currentIndex + 1) }, icon = nextIcon)
-                            }
-                            RoundIconButton(fullscreenLabel, onToggleFullscreen, expandIcon)
+                            PlayerToolDock(Modifier.weight(1f), leftTools)
+                            PlayerToolDock(Modifier.weight(1f), rightTools)
                         }
                     }
                 }
@@ -941,7 +960,10 @@ internal fun PlayerControlsOverlay(
                 },
                 onOpenQuality = { activeSheet = PlayerSheetRoute.Quality },
                 onOpenEngine = { activeSheet = PlayerSheetRoute.Engine },
-                onOpenSubtitleStyle = { activeSheet = PlayerSheetRoute.SubtitleStyle },
+                onOpenSubtitleStyle = {
+                    styleReturnRoute = PlayerSheetRoute.Options
+                    activeSheet = PlayerSheetRoute.SubtitleStyle
+                },
                 onLock = {
                     activeSheet = null
                     onToggleLock()
@@ -987,10 +1009,32 @@ internal fun PlayerControlsOverlay(
                 onDismiss = { activeSheet = null },
             )
         }
+        PlayerSheetRoute.Speed -> PlayerQuickChoiceSheet(
+            title = "Speed",
+            options = PLAYBACK_SPEEDS,
+            selected = snapshot.speed,
+            label = ::formatPlaybackSpeed,
+            onSelect = {
+                onUserInteraction()
+                transport.setSpeed(it)
+            },
+            onDismiss = { activeSheet = null },
+        )
+        PlayerSheetRoute.Fit -> PlayerQuickChoiceSheet(
+            title = "Screen fit",
+            options = PlayerFitMode.entries,
+            selected = fitMode,
+            label = { it.label },
+            onSelect = {
+                onUserInteraction()
+                onSetFitMode(it)
+            },
+            onDismiss = { activeSheet = null },
+        )
         PlayerSheetRoute.SubtitleStyle -> PlayerSubtitleStyleSheet(
             style = subtitleStyle,
             onChange = preferences::setSubtitleStyle,
-            onDismiss = { activeSheet = PlayerSheetRoute.Options },
+            onDismiss = { activeSheet = styleReturnRoute },
         )
 
         PlayerSheetRoute.Quality -> {
@@ -1086,35 +1130,28 @@ private fun PlayerTimeline(
     }
     val animateWave = isPlaying && motion && controlsVisible && scrubbingFraction == null && enabled
 
-    val phase = if (animateWave) {
-        val transition = rememberInfiniteTransition(label = "Timeline wave")
-        transition.animateFloat(
-            initialValue = 0f,
-            targetValue = (2.0 * PI).toFloat(),
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 1500, easing = LinearEasing),
-                repeatMode = RepeatMode.Restart,
-            ),
-            label = "Timeline wave phase",
-        ).value
-    } else {
-        0f
+    val phase = remember { mutableFloatStateOf(0f) }
+    LaunchedEffect(animateWave) {
+        if (!animateWave) return@LaunchedEffect
+        val start = withFrameNanos { it }
+        val initialPhase = phase.floatValue
+        val cycle = 1_500_000_000L
+        val turn = (2 * PI).toFloat()
+        while (true) {
+            withFrameNanos { now ->
+                phase.floatValue = (initialPhase + ((now - start) % cycle).toFloat() / cycle * turn) % turn
+            }
+        }
     }
-    val waveAmpFactor by animateFloatAsState(
+    val waveAmplitude = animateFloatAsState(
         targetValue = if (animateWave) 1f else 0f,
-        animationSpec = if (motion) tween(260) else tween(0),
+        animationSpec = if (motion) StillMotion.effectsFast else tween(0),
         label = "Timeline wave amplitude",
     )
-    val thumbWidth by animateDpAsState(
-        targetValue = if (scrubbingFraction != null) 6.dp else 4.dp,
-        animationSpec = if (motion) StillMotion.dpSpatial else tween(0),
-        label = "Timeline thumb width",
-    )
-    val thumbHeight by animateDpAsState(
-        targetValue = if (scrubbingFraction != null) 22.dp else 16.dp,
-        animationSpec = if (motion) StillMotion.dpSpatial else tween(0),
-        label = "Timeline thumb height",
-    )
+    val density = LocalDensity.current
+    val waveStroke = remember(density) {
+        Stroke(width = with(density) { 4.dp.toPx() }, cap = StrokeCap.Round, join = StrokeJoin.Round)
+    }
 
     val wavePath = remember { Path() }
     val remainingText = if (showRemaining && durationMs > 0L) {
@@ -1250,7 +1287,7 @@ private fun PlayerTimeline(
                     val playedEnd = (thumbX - gap).coerceAtLeast(0f)
                     if (playedEnd > 0f) {
                         val activeColor = if (enabled) palette.accent else Color(0x66AEB8BB)
-                        val amp = 2.6.dp.toPx() * waveAmpFactor
+                        val amp = 3.dp.toPx() * waveAmplitude.value
                         if (amp < 0.25f) {
                             drawRoundRect(
                                 color = activeColor,
@@ -1262,10 +1299,12 @@ private fun PlayerTimeline(
                             wavePath.reset()
                             val wavelength = 24.dp.toPx()
                             val step = 3.dp.toPx()
+                            val wavePhase = phase.floatValue
+                            val radiansPerPixel = 2 * PI / wavelength
                             var x = 0f
                             while (x <= playedEnd) {
                                 val taper = ((playedEnd - x) / 10.dp.toPx()).coerceIn(0f, 1f)
-                                val y = cy + sin((x / wavelength) * (2.0 * PI) - phase).toFloat() * amp * taper
+                                val y = cy + sin(x * radiansPerPixel - wavePhase).toFloat() * amp * taper
                                 if (x == 0f) wavePath.moveTo(x, y) else wavePath.lineTo(x, y)
                                 x += step
                             }
@@ -1273,14 +1312,14 @@ private fun PlayerTimeline(
                             drawPath(
                                 path = wavePath,
                                 color = activeColor,
-                                style = Stroke(width = trackH, cap = StrokeCap.Round, join = StrokeJoin.Round),
+                                style = waveStroke,
                             )
                         }
                     }
 
                     // Expressive vertical pill thumb
-                    val tw = thumbWidth.toPx()
-                    val th = thumbHeight.toPx()
+                    val tw = 5.dp.toPx()
+                    val th = 22.dp.toPx()
                     drawRoundRect(
                         color = if (enabled) palette.accent else Color(0x88AEB8BB),
                         topLeft = Offset((thumbX - tw / 2f).coerceIn(0f, (w - tw).coerceAtLeast(0f)), cy - th / 2f),
@@ -1428,72 +1467,54 @@ private fun SeekStepButton(
     val interaction = remember { MutableInteractionSource() }
     Column(
         modifier = Modifier
+            .size(52.dp)
             .stillSpringPress(interaction, pressedScale = 0.90f)
-            .clip(RoundedCornerShape(16.dp))
+            .clip(RoundedCornerShape(18.dp))
+            .background(PlayerCenterFill)
             .clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = onClick)
-            .semantics { contentDescription = description }
-            .padding(horizontal = 4.dp, vertical = 2.dp),
+            .semantics { contentDescription = description },
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(4.dp),
+        verticalArrangement = Arrangement.spacedBy(1.dp, Alignment.CenterVertically),
     ) {
-        Box(
-            modifier = Modifier
-                .size(52.dp)
-                .clip(CircleShape)
-                .background(PlayerCenterFill),
-            contentAlignment = Alignment.Center,
-        ) {
-            StillIcon(icon, PlayerInk, Modifier.size(26.dp))
-        }
+        StillIcon(icon, PlayerInk, Modifier.size(23.dp))
         BasicText(
             text = label,
             maxLines = 1,
-            softWrap = false,
-            style = TextStyle(
-                color = PlayerInk,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Medium,
-            ),
+            style = TextStyle(color = PlayerInk, fontSize = 10.sp, fontFeatureSettings = "tnum"),
         )
     }
 }
 
 @Composable
+private fun PlayerToolDock(modifier: Modifier, content: @Composable RowScope.() -> Unit) {
+    Row(
+        modifier.clip(CircleShape).background(PlayerCenterFill).padding(4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        content = content,
+    )
+}
+
+@Composable
 private fun CompactToolButton(
     label: String,
+    icon: AlphaIcon,
     modifier: Modifier = Modifier,
-    description: String? = null,
     onClick: () -> Unit,
-    icon: (@Composable () -> Unit)? = null,
 ) {
     val interaction = remember { MutableInteractionSource() }
-    Column(
+    Box(
         modifier = modifier
-            .heightIn(min = 48.dp)
+            .height(36.dp)
             .stillSpringPress(interaction, pressedScale = 0.92f)
-            .clip(RoundedCornerShape(12.dp))
+            .clip(CircleShape)
             .clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = onClick)
-            .then(
-                if (description != null) Modifier.semantics { contentDescription = description }
-                else Modifier,
-            )
-            .padding(horizontal = 2.dp, vertical = 4.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
+            .semantics {
+                contentDescription = label
+                text = androidx.compose.ui.text.AnnotatedString(label)
+            },
+        contentAlignment = Alignment.Center,
     ) {
-        icon?.invoke()
-        BasicText(
-            text = label,
-            maxLines = 1,
-            softWrap = false,
-            overflow = TextOverflow.Ellipsis,
-            style = TextStyle(
-                color = PlayerInk,
-                fontSize = if (icon == null) 13.sp else 10.sp,
-                fontWeight = if (icon == null) FontWeight.SemiBold else FontWeight.Medium,
-                textAlign = TextAlign.Center,
-            ),
-        )
+        StillIcon(icon, PlayerInk, Modifier.size(19.dp))
     }
 }
 
@@ -1509,7 +1530,7 @@ private fun ToolButton(
     Row(
         modifier = Modifier
             .widthIn(min = 48.dp)
-            .heightIn(min = 48.dp)
+            .height(36.dp)
             .stillSpringPress(interaction, pressedScale = 0.94f)
             .clip(RoundedCornerShape(14.dp))
             .clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = onClick)
@@ -1632,6 +1653,29 @@ private fun SheetPillButton(
             text = text,
             style = TextStyle(color = tint, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold),
         )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun <T> PlayerQuickChoiceSheet(
+    title: String,
+    options: List<T>,
+    selected: T,
+    label: (T) -> String,
+    onSelect: (T) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    PlayerSheet(onDismiss = onDismiss) {
+        SheetHeader(title, onDismiss)
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            options.forEach { option ->
+                SheetPillButton(label(option), selected == option) { onSelect(option) }
+            }
+        }
     }
 }
 

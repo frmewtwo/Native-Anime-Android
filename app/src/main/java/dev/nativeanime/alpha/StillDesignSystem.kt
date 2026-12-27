@@ -9,6 +9,7 @@ import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -20,9 +21,15 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.CornerSize
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.material3.ColorScheme
@@ -30,12 +37,15 @@ import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialExpressiveTheme
 import androidx.compose.material3.MotionScheme
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
+import androidx.compose.material3.SliderState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.ReadOnlyComposable
@@ -46,6 +56,9 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
@@ -59,7 +72,9 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlin.math.max
@@ -151,10 +166,11 @@ internal object StillSpacing {
 }
 
 internal object StillMotion {
-    val spatialFast = spring<Float>(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMedium)
-    val spatialDefault = spring<Float>(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow)
+    val spatialFast = spring<Float>(dampingRatio = Spring.DampingRatioLowBouncy, stiffness = Spring.StiffnessMedium)
+    val spatialDefault = spring<Float>(dampingRatio = Spring.DampingRatioLowBouncy, stiffness = Spring.StiffnessMediumLow)
+    val effectsFast = spring<Float>(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMedium)
     val navPillSpring = spring<Float>(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMedium)
-    val dpSpatial = spring<Dp>(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow)
+    val dpSpatial = spring<Dp>(dampingRatio = spatialDefault.dampingRatio, stiffness = spatialDefault.stiffness)
     val colorEffect = spring<Color>(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMedium)
     val fadeSpec = tween<Float>(durationMillis = 160)
 }
@@ -852,6 +868,44 @@ internal fun StillChip(
 }
 
 @Composable
+internal fun stillGroupedItemShape(index: Int, count: Int, pressed: Boolean = false): Shape {
+    val animation = if (LocalStillMotionEnabled.current) StillMotion.dpSpatial else tween<Dp>(0)
+    val top by animateDpAsState(
+        if (pressed) 20.dp else if (index == 0 || count == 1) 26.dp else 8.dp,
+        animation,
+        label = "Group top corners",
+    )
+    val bottom by animateDpAsState(
+        if (pressed) 20.dp else if (index == count - 1 || count == 1) 26.dp else 8.dp,
+        animation,
+        label = "Group bottom corners",
+    )
+    return RoundedCornerShape(topStart = top, topEnd = top, bottomStart = bottom, bottomEnd = bottom)
+}
+
+@Composable
+internal fun stillConnectedButtonShape(index: Int, count: Int, selected: Boolean): Shape {
+    val motion = LocalStillMotionEnabled.current
+    // The animated dp value represents progress toward a radius of half the measured height.
+    val progress by animateDpAsState(
+        if (selected) 1.dp else 0.dp,
+        animationSpec = if (motion) StillMotion.dpSpatial else tween(0),
+        label = "Connected segment shape",
+    )
+    val fraction = progress.value.coerceIn(0f, 1f)
+    if (fraction == 1f) return CircleShape
+    fun corner(radius: Dp) = object : CornerSize {
+        override fun toPx(shapeSize: Size, density: Density): Float {
+            val base = with(density) { radius.toPx() }
+            return base + (shapeSize.minDimension / 2f - base) * fraction
+        }
+    }
+    val start = corner(if (index == 0) 20.dp else 8.dp)
+    val end = corner(if (index == count - 1) 20.dp else 8.dp)
+    return RoundedCornerShape(topStart = start, bottomStart = start, topEnd = end, bottomEnd = end)
+}
+
+@Composable
 internal fun <T> StillSegmentedGroup(
     options: List<T>,
     selected: T,
@@ -865,25 +919,18 @@ internal fun <T> StillSegmentedGroup(
     val hapticsEnabled = LocalStillHapticsEnabled.current
     val haptics = LocalHapticFeedback.current
     Row(
-        modifier = modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        modifier = modifier.fillMaxWidth().selectableGroup(),
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
     ) {
         options.forEachIndexed { index, item ->
             val active = item == selected
             val enabled = isEnabled(item)
-            val startRadius = if (index == 0) 16.dp else 6.dp
-            val endRadius = if (index == options.lastIndex) 16.dp else 6.dp
-            val shape = RoundedCornerShape(
-                topStart = if (active) 16.dp else startRadius,
-                bottomStart = if (active) 16.dp else startRadius,
-                topEnd = if (active) 16.dp else endRadius,
-                bottomEnd = if (active) 16.dp else endRadius,
-            )
+            val shape = stillConnectedButtonShape(index, options.size, active)
             val bg by animateColorAsState(
                 targetValue = when {
                     !enabled -> palette.surface
                     active -> palette.accent
-                    else -> palette.surfaceHighest
+                    else -> palette.surfaceHigh
                 },
                 animationSpec = if (motion) StillMotion.colorEffect else tween(0),
                 label = "Segment bg",
@@ -899,8 +946,7 @@ internal fun <T> StillSegmentedGroup(
                     .heightIn(min = 44.dp)
                     .clip(shape)
                     .background(bg)
-                    .border(1.dp, if (active && enabled) palette.accent else palette.border, shape)
-                    .clickable(enabled = enabled, role = Role.RadioButton) {
+                    .selectable(selected = active, enabled = enabled, role = Role.RadioButton) {
                         if (hapticsEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         onSelect(item)
                     }
@@ -937,11 +983,13 @@ internal fun StillSwitchRow(
         Modifier
             .fillMaxWidth()
             .heightIn(min = 52.dp)
-            .clickable(enabled = enabled, role = Role.Switch) {
+            .clip(RoundedCornerShape(20.dp))
+            .background(palette.surfaceHigh)
+            .toggleable(value = checked, enabled = enabled, role = Role.Switch) {
                 if (hapticsEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                onCheckedChange(!checked)
+                onCheckedChange(it)
             }
-            .padding(vertical = 4.dp),
+            .padding(horizontal = 12.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -963,10 +1011,10 @@ internal fun StillSwitchRow(
         }
         Switch(
             checked = checked,
-            onCheckedChange = {
-                if (hapticsEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                onCheckedChange(it)
-            },
+            onCheckedChange = null,
+            thumbContent = if (checked) {
+                { StillIcon(AlphaIcon.Check, palette.accent, Modifier.size(16.dp)) }
+            } else null,
             enabled = enabled,
             colors = SwitchDefaults.colors(
                 checkedTrackColor = palette.accent,
@@ -977,4 +1025,54 @@ internal fun StillSwitchRow(
             ),
         )
     }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun StillExpressiveSlider(
+    value: Float,
+    onValueChange: (Float) -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    valueRange: ClosedFloatingPointRange<Float> = 0f..1f,
+) {
+    val palette = LocalStillPalette.current
+    val sliderState = remember(valueRange) { SliderState(value = value, trackRange = valueRange) }
+    sliderState.value = value
+    Slider(
+        state = sliderState,
+        onValueChange = onValueChange,
+        modifier = modifier,
+        enabled = enabled,
+        thumb = {
+            Box(
+                Modifier.size(5.dp, 26.dp)
+                    .background(if (enabled) palette.accent else palette.muted, CircleShape),
+            )
+        },
+        track = { state ->
+            Canvas(Modifier.fillMaxWidth().height(14.dp)) {
+                val span = valueRange.endInclusive - valueRange.start
+                val fraction = if (span > 0f) ((state.value - valueRange.start) / span).coerceIn(0f, 1f) else 0f
+                val rtl = layoutDirection == LayoutDirection.Rtl
+                val thumbX = size.width * if (rtl) 1f - fraction else fraction
+                val gap = 4.dp.toPx()
+                val leftEnd = (thumbX - gap).coerceAtLeast(0f)
+                val rightStart = (thumbX + gap).coerceAtMost(size.width)
+                val active = if (enabled) palette.accent else palette.muted
+                val radius = CornerRadius(size.height / 2f)
+                drawRoundRect(
+                    color = if (rtl) palette.surfaceHighest else active,
+                    size = Size(leftEnd, size.height),
+                    cornerRadius = radius,
+                )
+                drawRoundRect(
+                    color = if (rtl) active else palette.surfaceHighest,
+                    topLeft = Offset(rightStart, 0f),
+                    size = Size(size.width - rightStart, size.height),
+                    cornerRadius = radius,
+                )
+            }
+        },
+    )
 }
