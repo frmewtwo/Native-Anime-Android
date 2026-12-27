@@ -2,6 +2,7 @@ package dev.nativeanime.alpha
 
 import android.content.Context
 import android.text.Html
+import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.PredictiveBackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
@@ -205,7 +206,7 @@ internal fun CatalogApp(playback: PlaybackSessionModel) {
     var watchFromHome by rememberSaveable { mutableStateOf(false) }
     var watchEpisodeFromHome by rememberSaveable { mutableStateOf<String?>(null) }
     val activePlayback = playback.session
-    val activity = LocalContext.current as? android.app.Activity
+    val activity = LocalActivity.current
 
     var query by rememberSaveable { mutableStateOf("") }
     val search = remember { CatalogSearch() }

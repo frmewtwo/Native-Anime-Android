@@ -1,6 +1,5 @@
 package dev.nativeanime.alpha
 
-import android.app.Activity
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -13,6 +12,7 @@ import android.media.AudioManager
 import android.net.Uri
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityManager
+import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
 import androidx.compose.foundation.background
@@ -650,7 +650,7 @@ internal fun PlaybackScreen(session: PlaybackSession, titleLogo: String? = null,
     }
 
     val context = LocalContext.current
-    val activity = context as? Activity
+    val activity = LocalActivity.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val playbackPrefs = LocalStillPlaybackPreferences.current
     val themeConfig = LocalStillThemeConfig.current
