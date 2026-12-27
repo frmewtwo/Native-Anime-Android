@@ -378,4 +378,15 @@ class PlaybackHotfixTest {
             tempDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun decodePreferenceExtractsPlainLanguageAndOffState() {
+        val sdh = SubtitlePolicy.decodePreference("en:sdh")
+        assertEquals("en", sdh.language)
+        assertFalse(sdh.disabled)
+
+        val off = SubtitlePolicy.decodePreference("off")
+        assertTrue(off.disabled)
+        assertNull(off.language)
+    }
 }

@@ -447,8 +447,9 @@ internal class MpvPlayerTransport(
         MpvNative.nativeSetPropertyFlag(h, "pause", !playWhenReady)
         MpvNative.nativeSetPropertyString(h, "start", if (safeStart > 0L) "+${safeStart / 1000.0}" else "none")
         MpvNative.nativeSetPropertyString(h, "alang", preferAudio.orEmpty())
-        MpvNative.nativeSetPropertyString(h, "slang", preferText.orEmpty())
-        if (textDisabled) {
+        val decodedTextPref = SubtitlePolicy.decodePreference(preferText)
+        MpvNative.nativeSetPropertyString(h, "slang", decodedTextPref.language.orEmpty())
+        if (textDisabled || decodedTextPref.disabled) {
             MpvNative.nativeSetPropertyString(h, "sid", "no")
         } else {
             MpvNative.nativeSetPropertyString(h, "sid", "auto")

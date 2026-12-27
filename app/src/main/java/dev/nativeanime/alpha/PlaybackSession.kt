@@ -672,10 +672,11 @@ internal class PlaybackSession(
                 engine.setHandleAudioBecomingNoisy(true)
                 engine.setPlaybackSpeed(activeSpeed)
 
+                val decodedTextPref = SubtitlePolicy.decodePreference(preferText)
                 val trackParamsBuilder = engine.trackSelectionParameters.buildUpon()
                     .setPreferredAudioLanguage(preferAudio)
-                    .setPreferredTextLanguage(preferText)
-                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, textDisabled)
+                    .setPreferredTextLanguage(decodedTextPref.language)
+                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, textDisabled || decodedTextPref.disabled)
                 val targetHeight = playbackPrefs.qualityPreference.removeSuffix("p").toIntOrNull()
                 if (targetHeight != null && targetHeight > 0) {
                     trackParamsBuilder.setMaxVideoSize(Int.MAX_VALUE, targetHeight)
