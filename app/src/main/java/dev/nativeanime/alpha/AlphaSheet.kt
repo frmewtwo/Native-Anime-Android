@@ -35,6 +35,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
@@ -260,10 +261,13 @@ internal fun AlphaSheet(
                 },
             contentAlignment = Alignment.BottomCenter,
         ) {
+            val sheetShape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
             Column(
                 modifier = Modifier
                     .widthIn(max = 580.dp)
                     .fillMaxWidth()
+                    .clip(sheetShape)
+                    .background(if (useBlur) palette.sheetBg else palette.sheetFallbackBg.copy(alpha = 1f), sheetShape)
                     .onSizeChanged { sheetHeightPx = it.height.toFloat() }
                     .nestedScroll(nestedScrollConnection)
                     .pointerInput(dismissThresholdPx, motion) {

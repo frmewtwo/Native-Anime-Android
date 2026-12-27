@@ -1639,7 +1639,7 @@ internal fun PlayerOptionsSheet(
     onDismiss: () -> Unit,
 ) {
     val palette = LocalStillPalette.current
-    AlphaSheet(onDismiss = onDismiss, blur = blur) {
+    PlayerSheet(onDismiss = onDismiss) {
         SheetHeader("Playback options", onDismiss)
         Column(
             Modifier
@@ -1797,7 +1797,7 @@ internal fun PlayerQualitySheet(
 ) {
     val palette = LocalStillPalette.current
     val anyManualSelected = snapshot.qualityOptions.any { it.selected }
-    AlphaSheet(onDismiss = onDismiss, blur = blur) {
+    PlayerSheet(onDismiss = onDismiss) {
         SheetHeader("Video quality", onDismiss)
         Column(
             Modifier
@@ -1845,7 +1845,7 @@ internal fun PlayerEngineSheet(
     onDismiss: () -> Unit,
 ) {
     val palette = LocalStillPalette.current
-    AlphaSheet(onDismiss = onDismiss, blur = blur) {
+    PlayerSheet(onDismiss = onDismiss) {
         SheetHeader("Playback engine", onDismiss)
         Column(
             Modifier
@@ -1889,7 +1889,7 @@ internal fun PlayerTracksSheet(
     onDismiss: () -> Unit,
 ) {
     val palette = LocalStillPalette.current
-    AlphaSheet(onDismiss = onDismiss, blur = blur) {
+    PlayerSheet(onDismiss = onDismiss) {
         SheetHeader("Audio and subtitles", onDismiss)
         StillSegmentedGroup(
             options = PlayerTrackKind.entries,
@@ -2033,7 +2033,7 @@ internal fun PlayerEpisodesSheet(
         if (descending) base.asReversed() else base
     }
 
-    AlphaSheet(onDismiss = onDismiss, blur = blur) {
+    PlayerSheet(onDismiss = onDismiss) {
         SheetHeader("Episodes", onDismiss)
         EpisodeBrowserToolbar(
             episodeCount = episodes.size,

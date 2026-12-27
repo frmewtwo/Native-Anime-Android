@@ -48,7 +48,7 @@ internal fun PlayerSheet(
     val config = LocalConfiguration.current
     val isLandscape = config.orientation == Configuration.ORIENTATION_LANDSCAPE ||
         config.screenWidthDp > config.screenHeightDp
-    val surfaceColor = Color(0xF5141B1E)
+    val surfaceColor = palette.sheetFallbackBg.copy(alpha = 1f)
 
     BackHandler(onBack = onDismiss)
 
