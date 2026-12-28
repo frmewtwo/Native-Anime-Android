@@ -138,6 +138,9 @@ internal class StillPreferencesStore internal constructor(
     fun setDefaultFitMode(fitMode: PlayerFitMode) =
         updatePlaybackPreferences { it.copy(defaultFitMode = fitMode) }
 
+    fun setDefaultOrientation(orientation: DefaultPlayerOrientation) =
+        updatePlaybackPreferences { it.copy(defaultOrientation = orientation) }
+
     fun setPreferredAudio(languageCode: String) =
         updatePlaybackPreferences { it.copy(preferredAudio = languageCode.trim()) }
 
@@ -265,6 +268,7 @@ internal class StillPreferencesStore internal constructor(
             .putFloat(KEY_BLUR_INTENSITY, config.blurIntensity)
             .putBoolean(KEY_AMBIENT_GLOW, config.ambientGlow)
             .putString(KEY_TITLE_ARTWORK_MODE, config.titleArtworkMode.key)
+            .putString(KEY_POSTER_LAYOUT, config.posterLayout.key)
             .remove(KEY_LEGACY_TITLE_ARTWORK)
             .putBoolean(KEY_EXPRESSIVE_MOTION, config.expressiveMotion)
             .putBoolean(KEY_HAPTICS_ENABLED, config.hapticsEnabled)
@@ -291,6 +295,7 @@ internal class StillPreferencesStore internal constructor(
         val brightness = playbackPrefs.getBoolean(KEY_BRIGHTNESS_GESTURE, legacySide)
         val volume = playbackPrefs.getBoolean(KEY_VOLUME_GESTURE, legacySide)
         val fitKey = playbackPrefs.getString(KEY_FIT_MODE, defaults.defaultFitMode.name)
+        val orientationKey = playbackPrefs.getString(KEY_DEFAULT_ORIENTATION, defaults.defaultOrientation.key)
         val audio = playbackPrefs.getString(KEY_PREFERRED_AUDIO, defaults.preferredAudio) ?: defaults.preferredAudio
         val subtitle = playbackPrefs.getString(KEY_PREFERRED_SUBTITLE, defaults.preferredSubtitle) ?: defaults.preferredSubtitle
         val subSizeKey = playbackPrefs.getString(KEY_SUBTITLE_SIZE, defaults.subtitleStyle.size.key)
@@ -316,6 +321,9 @@ internal class StillPreferencesStore internal constructor(
                 defaultFitMode = PlayerFitMode.entries.firstOrNull {
                     it.name.equals(fitKey, ignoreCase = true) || it.label.equals(fitKey, ignoreCase = true)
                 } ?: defaults.defaultFitMode,
+                defaultOrientation = DefaultPlayerOrientation.entries.firstOrNull {
+                    it.key.equals(orientationKey, ignoreCase = true) || it.name.equals(orientationKey, ignoreCase = true)
+                } ?: defaults.defaultOrientation,
                 preferredAudio = audio,
                 preferredSubtitle = subtitle,
                 subtitleStyle = SubtitleStyleConfig(
@@ -347,6 +355,7 @@ internal class StillPreferencesStore internal constructor(
             .putBoolean(KEY_VOLUME_GESTURE, prefs.volumeGestureEnabled)
             .putBoolean(KEY_LEGACY_SIDE_GESTURES, prefs.brightnessGestureEnabled || prefs.volumeGestureEnabled)
             .putString(KEY_FIT_MODE, prefs.defaultFitMode.name)
+            .putString(KEY_DEFAULT_ORIENTATION, prefs.defaultOrientation.key)
             .putString(KEY_PREFERRED_AUDIO, prefs.preferredAudio)
             .putString(KEY_PREFERRED_SUBTITLE, prefs.preferredSubtitle)
             .putString(KEY_SUBTITLE_SIZE, prefs.subtitleStyle.size.key)
@@ -399,6 +408,7 @@ internal class StillPreferencesStore internal constructor(
         private const val KEY_VOLUME_GESTURE = "volume_gesture_enabled"
         private const val KEY_LEGACY_SIDE_GESTURES = "side_gestures"
         private const val KEY_FIT_MODE = "fit"
+        private const val KEY_DEFAULT_ORIENTATION = "default_player_orientation"
         private const val KEY_PREFERRED_AUDIO = "audio"
         private const val KEY_PREFERRED_SUBTITLE = "subtitles"
         private const val KEY_SUBTITLE_SIZE = "subtitle_size"

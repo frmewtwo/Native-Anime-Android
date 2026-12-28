@@ -11,9 +11,9 @@ import androidx.compose.ui.graphics.Color
 
 internal enum class StillThemeMode(val key: String, val label: String) {
     StillDark("still_dark", "Still Dark"),
-    Amoled("amoled", "AMOLED Black"),
+    Amoled("amoled", "AMOLED"),
     Light("light", "Light"),
-    System("system", "Follow System"),
+    System("system", "System"),
 }
 
 internal enum class StillSurfaceSource(val key: String, val label: String) {
@@ -204,6 +204,31 @@ internal enum class SubtitleStudioPreset(val label: String, val style: SubtitleS
     HighContrast("High Contrast", SubtitleStyleConfig(edge = SubtitleEdgePreset.None, fontScale = 1.25f, boxOpacity = 0.85f)),
 }
 
+/**
+ * Single coherent bottom-margin policy shared by Media3 and Spyou-MPV.
+ * Uses the greater of requested user margin and measured HUD clearance so
+ * margins never double-add and always move monotonically when HUD is hidden.
+ */
+internal fun resolveEffectiveSubtitleBottomMargin(
+    userBottomMargin: Float,
+    hudClearanceFraction: Float,
+): Float = maxOf(
+    userBottomMargin.coerceIn(0f, 0.25f),
+    hudClearanceFraction.coerceIn(0f, 0.55f),
+).coerceAtMost(0.7f)
+
+/**
+ * Maps an effective bottom margin fraction (0f..0.7f) to MPV's `sub-pos` (30..100).
+ * Used with `sub-margin-y=0` so `sub-pos` and `sub-margin-y` never double-displace.
+ */
+internal fun resolveMpvSubPos(effectiveBottomMargin: Float): Int =
+    (100 - (effectiveBottomMargin.coerceIn(0f, 0.7f) * 100f).toInt()).coerceIn(30, 100)
+
+internal enum class DefaultPlayerOrientation(val key: String, val label: String) {
+    Portrait("portrait", "Portrait"),
+    Landscape("landscape", "Landscape"),
+}
+
 @Immutable
 internal data class StillPlaybackPreferences(
     val enginePreference: PlayerEnginePreference = PlayerEnginePreference.Auto,
@@ -216,6 +241,7 @@ internal data class StillPlaybackPreferences(
     val brightnessGestureEnabled: Boolean = true,
     val volumeGestureEnabled: Boolean = true,
     val defaultFitMode: PlayerFitMode = PlayerFitMode.Fit,
+    val defaultOrientation: DefaultPlayerOrientation = DefaultPlayerOrientation.Landscape,
     val preferredAudio: String = "",
     val preferredSubtitle: String = "",
     val subtitleStyle: SubtitleStyleConfig = SubtitleStyleConfig(),

@@ -223,6 +223,13 @@ internal object StillSettingsIndex {
             keywords = "audio volume swipe gesture right side",
         ),
         SettingsSearchEntry(
+            prefKey = "controls.default_orientation",
+            category = SettingsPage.Controls,
+            title = "Default player orientation",
+            subtitle = "Choose portrait or landscape when opening playback",
+            keywords = "orientation portrait landscape rotate fullscreen player",
+        ),
+        SettingsSearchEntry(
             prefKey = "controls.fit_mode",
             category = SettingsPage.Controls,
             title = "Default screen fit",
@@ -688,26 +695,10 @@ internal fun AlphaSettings(
                 Column(
                     Modifier.widthIn(max = 760.dp).fillMaxWidth()
                         .verticalScroll(rootScroll)
-                        .padding(start = 16.dp, end = 16.dp, top = 20.dp, bottom = LocalCatalogBottomPadding.current),
+                        .padding(start = 20.dp, end = 20.dp, top = 20.dp, bottom = LocalCatalogBottomPadding.current),
                     verticalArrangement = Arrangement.spacedBy(15.dp),
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(7.dp),
-                    ) {
-                        StillIcon(AlphaIcon.Brand, palette.accent, Modifier.size(22.dp))
-                        BasicText(
-                            text = "still.",
-                            style = TextStyle(
-                                color = palette.ink,
-                                fontFamily = StillTitleFont,
-                                fontSize = 29.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                letterSpacing = (-2.32).sp,
-                                lineHeight = 29.sp,
-                            ),
-                        )
-                    }
+                    StillBrandMark()
                     BasicText(
                         text = "Settings",
                         style = TextStyle(
@@ -1219,7 +1210,22 @@ private fun ControlsSheetContent(
         )
     }
 
-    SettingRowBlock("controls.fit_mode", highlightedKey, index = 5, count = 6) {
+    SettingRowBlock("controls.default_orientation", highlightedKey, index = 5, count = 7) {
+        SettingsText("Default player orientation", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
+        SettingsText(
+            "Applies when opening a new session. Manual rotation still overrides per session.",
+            size = 12,
+            color = palette.muted,
+        )
+        StillSegmentedGroup(
+            options = DefaultPlayerOrientation.entries,
+            selected = prefs.defaultOrientation,
+            labelOf = { it.label },
+            onSelect = { store.setDefaultOrientation(it) },
+        )
+    }
+
+    SettingRowBlock("controls.fit_mode", highlightedKey, index = 6, count = 7) {
         SettingsText("Default screen fit", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
         StillSegmentedGroup(
             options = PlayerFitMode.entries,

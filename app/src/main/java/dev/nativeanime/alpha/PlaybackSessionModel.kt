@@ -12,6 +12,12 @@ import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.media3.common.util.UnstableApi
 
+internal fun resolveActivityOrientationForDefault(orientation: DefaultPlayerOrientation): Int =
+    when (orientation) {
+        DefaultPlayerOrientation.Portrait -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+        DefaultPlayerOrientation.Landscape -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+    }
+
 @OptIn(UnstableApi::class)
 internal class PlaybackSessionModel(private val state: SavedStateHandle) : ViewModel() {
     var session by mutableStateOf<PlaybackSession?>(null)
@@ -36,7 +42,9 @@ internal class PlaybackSessionModel(private val state: SavedStateHandle) : ViewM
         create(activity, request)
         val isPhone = activity.resources.configuration.smallestScreenWidthDp < 600
         if (isPhone && !activity.isInMultiWindowMode) {
-            val target = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            val defaultOrientation = StillPreferencesStore.get(activity.applicationContext)
+                .playbackPreferences.value.defaultOrientation
+            val target = resolveActivityOrientationForDefault(defaultOrientation)
             activity.requestedOrientation = target
             session?.let { active ->
                 active.orientationOverride = target

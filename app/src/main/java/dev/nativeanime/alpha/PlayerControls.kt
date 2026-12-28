@@ -52,6 +52,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -83,6 +84,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -808,47 +810,247 @@ internal fun PlayerControlsOverlay(
 
         if (portrait) {
             Column(
-                Modifier.fillMaxSize().safeDrawingPadding().verticalScroll(rememberScrollState())
-                    .padding(horizontal = 10.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                Modifier.fillMaxSize().safeDrawingPadding()
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Column(
-                    Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(palette.surface),
-                ) {
-                    if (locked) {
-                        Box(Modifier.fillMaxWidth().heightIn(min = 60.dp).padding(horizontal = 9.dp)) { unlock() }
-                    } else {
-                        Box(Modifier.fillMaxWidth().heightIn(min = 60.dp).padding(horizontal = 9.dp),
-                            contentAlignment = Alignment.Center) { header() }
+                // Top bar outside video: Back, compact title, Fullscreen icon.
+                if (locked) {
+                    Box(Modifier.fillMaxWidth().heightIn(min = 52.dp), contentAlignment = Alignment.CenterStart) {
+                        unlock()
                     }
-                    Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f).background(Color.Black)) {
-                        video()
-                        Box(Modifier.matchParentSize().then(videoGestures))
-                        frameOverlays()
-                    }
-                    if (!locked) {
-                        Column(
-                            Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 10.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
+                } else {
+                    Row(
+                        Modifier.fillMaxWidth().heightIn(min = 52.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Box(Modifier.weight(1f)) { header() }
+                        StillIconButton(
+                            description = "Fullscreen",
+                            onClick = onToggleFullscreen,
+                            size = 48.dp,
+                            border = false,
+                            containerColor = palette.surfaceHigh,
+                            haptic = true,
                         ) {
-                            StillTonalActionRow("Landscape cinema", null, AlphaIcon.Fullscreen,
-                                onClick = onToggleFullscreen)
-                            timeline()
-                            Box(Modifier.fillMaxWidth().height(70.dp), contentAlignment = Alignment.Center) {
-                                if (snapshot.errorMessage == null) transportCluster()
+                            StillIcon(AlphaIcon.Fullscreen, palette.ink, Modifier.size(20.dp))
+                        }
+                    }
+                }
+                // Stable 16:9 rounded video frame with tap-to-toggle controls & seekbar overlay inside.
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(16f / 9f)
+                        .clip(RoundedCornerShape(22.dp))
+                        .background(Color.Black),
+                ) {
+                    video()
+                    Box(
+                        Modifier
+                            .matchParentSize()
+                            .pointerInput(locked, modalOpen, doubleTapSeekEnabled, snapshot.seekable, safeSeekSec) {
+                                if (modalOpen) return@pointerInput
+                                detectTapGestures(
+                                    onTap = {
+                                        if (locked) onFeedback("Player locked") else onToggleControls()
+                                    },
+                                    onDoubleTap = { offset ->
+                                        if (locked) {
+                                            onFeedback("Player locked")
+                                            return@detectTapGestures
+                                        }
+                                        if (!doubleTapSeekEnabled || !snapshot.seekable) {
+                                            onToggleControls()
+                                            return@detectTapGestures
+                                        }
+                                        val width = size.width.toFloat()
+                                        if (offset.x < edgeInsetPx || offset.x > width - edgeInsetPx) return@detectTapGestures
+                                        when {
+                                            offset.x < width * 0.42f -> {
+                                                onUserInteraction()
+                                                if (hapticsEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                transport.seekBy(-seekDeltaMs)
+                                                accumulatedSeekSec = if (seekSide == -1) accumulatedSeekSec + safeSeekSec else safeSeekSec
+                                                seekSide = -1
+                                                seekSideNonce++
+                                            }
+                                            offset.x > width * 0.58f -> {
+                                                onUserInteraction()
+                                                if (hapticsEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                transport.seekBy(seekDeltaMs)
+                                                accumulatedSeekSec = if (seekSide == 1) accumulatedSeekSec + safeSeekSec else safeSeekSec
+                                                seekSide = 1
+                                                seekSideNonce++
+                                            }
+                                            else -> onToggleControls()
+                                        }
+                                    },
+                                )
+                            },
+                    )
+                    frameOverlays()
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = chromeVisible,
+                        modifier = Modifier.matchParentSize(),
+                        enter = if (effectiveMotion) fadeIn(tween(180)) else EnterTransition.None,
+                        exit = if (effectiveMotion) fadeOut(tween(140)) else ExitTransition.None,
+                    ) {
+                        Box(
+                            Modifier
+                                .fillMaxSize()
+                                .background(
+                                    Brush.verticalGradient(
+                                        0f to Color(0x66000000),
+                                        0.35f to Color(0x55000000),
+                                        0.68f to Color(0x70000000),
+                                        1f to Color(0xC0000000),
+                                    ),
+                                )
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                        ) {
+                            if (snapshot.errorMessage == null) {
+                                Box(
+                                    Modifier
+                                        .align(Alignment.Center)
+                                        .padding(bottom = 14.dp)
+                                        .graphicsLayer {
+                                            scaleX = 0.88f
+                                            scaleY = 0.88f
+                                        },
+                                ) {
+                                    transportCluster()
+                                }
                             }
-                            dock()
+                            Box(
+                                Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .fillMaxWidth(),
+                            ) {
+                                key(timelineKey) {
+                                    PlayerTimeline(
+                                        positionMs = transport.positionMs,
+                                        bufferedPositionMs = transport.bufferedPositionMs,
+                                        durationMs = snapshot.durationMs,
+                                        seekable = snapshot.seekable,
+                                        isPlaying = snapshot.isPlaying && snapshot.state == PlayerPlaybackState.Ready,
+                                        controlsVisible = !locked && !modalOpen && chromeVisible,
+                                        tonal = false,
+                                        onScrubbingChanged = onScrubbingChanged,
+                                        onSeek = { target ->
+                                            onUserInteraction()
+                                            transport.seekTo(target)
+                                            onFeedback("Seek to ${formatPlayerTime(target)}")
+                                        },
+                                    )
+                                }
+                            }
                         }
                     }
                 }
                 if (!locked) {
-                    StillTonalActionRow(
-                        title = "Episodes",
-                        description = "Episode ${episode.number.takeIf { it > 0 } ?: (currentIndex + 1)} of ${episodes.size}",
-                        icon = AlphaIcon.List,
-                        onClick = { open(PlayerSheetRoute.Episodes) },
+                    // Episode title + compact metadata beneath video frame.
+                    Column(
+                        Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        BasicText(
+                            text = episode.title.ifBlank { "Episode ${episode.number.takeIf { it > 0 } ?: (currentIndex + 1)}" },
+                            style = TextStyle(
+                                fontFamily = StillTitleFont,
+                                color = palette.ink,
+                                fontSize = 19.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = (-0.5).sp,
+                            ),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        BasicText(
+                            text = "$animeTitle · Episode ${episode.number.takeIf { it > 0 } ?: (currentIndex + 1)} of ${episodes.size}",
+                            style = StillTextStyles.description.copy(color = palette.muted, fontSize = 12.5.sp),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    // Connected V6 portrait action row: Source | Audio | Subtitles | More
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        val portraitActions = listOf(
+                            Triple("Source", AlphaIcon.Layers) { onOpenSources() },
+                            Triple("Audio", AlphaIcon.VolumeUp) {
+                                tracksKind = PlayerTrackKind.Audio
+                                open(PlayerSheetRoute.Tracks)
+                            },
+                            Triple("Subtitles", AlphaIcon.Captions) {
+                                tracksKind = PlayerTrackKind.Text
+                                open(PlayerSheetRoute.Tracks)
+                            },
+                            Triple("More", AlphaIcon.Tune) { open(PlayerSheetRoute.Options) },
+                        )
+                        portraitActions.forEachIndexed { idx, (label, icon, onClick) ->
+                            val shape = stillConnectedButtonShape(idx, portraitActions.size, selected = false)
+                            val interaction = remember { MutableInteractionSource() }
+                            Column(
+                                Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 52.dp)
+                                    .stillSpringPress(interaction, pressedScale = 0.94f)
+                                    .clip(shape)
+                                    .background(palette.surfaceHigh)
+                                    .clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = onClick)
+                                    .padding(horizontal = 4.dp, vertical = 6.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterVertically),
+                            ) {
+                                StillIcon(icon, palette.ink, Modifier.size(18.dp))
+                                BasicText(
+                                    text = label,
+                                    style = TextStyle(
+                                        fontFamily = StillTitleFont,
+                                        color = palette.ink,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                    ),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                    // Inline scrollable episode list.
+                    BasicText(
+                        text = if (episodes.size == 1) "1 episode" else "${episodes.size} episodes",
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+                        style = TextStyle(
+                            fontFamily = StillTitleFont,
+                            color = palette.muted,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        ),
                     )
+                    LazyColumn(
+                        modifier = Modifier.fillMaxWidth().weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                        contentPadding = PaddingValues(bottom = 12.dp),
+                    ) {
+                        itemsIndexed(
+                            episodes,
+                            key = { idx, item -> item.key.ifBlank { "inline-ep-$idx" } },
+                        ) { idx, item ->
+                            EpisodeBrowserRow(
+                                item = (if (item.number > 0) item else item.copy(number = idx + 1))
+                                    .copy(isCurrent = idx == currentIndex),
+                                onClick = { onSelectEpisode(idx) },
+                                groupIndex = idx,
+                                groupSize = episodes.size,
+                            )
+                        }
+                    }
                 }
             }
         } else {
@@ -876,39 +1078,78 @@ internal fun PlayerControlsOverlay(
             Box(Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal = edgePadding)) {
                 frameOverlays()
                 if (locked) Box(Modifier.align(Alignment.BottomStart).padding(bottom = 8.dp)) { unlock() }
+                // Top bar: Back + title left, clean Episodes pill right.
                 AnimatedVisibility(
                     visible = chromeVisible,
                     modifier = Modifier.fillMaxWidth().align(Alignment.TopCenter).padding(top = 7.dp),
                     enter = if (effectiveMotion) fadeIn(tween(180)) else EnterTransition.None,
                     exit = if (effectiveMotion) fadeOut(tween(140)) else ExitTransition.None,
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
                         Box(Modifier.weight(1f)) { header() }
-                        RoundIconButton(description = "Episodes", onClick = { open(PlayerSheetRoute.Episodes) }) {
-                            StillIcon(AlphaIcon.List, PlayerInk, Modifier.size(20.dp))
-                        }
-                        RoundIconButton(description = "Exit fullscreen", onClick = onToggleFullscreen) {
-                            StillIcon(AlphaIcon.FullscreenExit, PlayerInk, Modifier.size(20.dp))
-                        }
+                        TopPillButton(
+                            icon = AlphaIcon.List,
+                            label = "Episodes",
+                            description = "Episodes",
+                            onClick = { open(PlayerSheetRoute.Episodes) },
+                        )
                     }
                 }
+                // Dead-center playback cluster, independent of top/bottom bar heights.
                 AnimatedVisibility(
                     visible = chromeVisible && snapshot.errorMessage == null,
-                    modifier = Modifier.align(Alignment.TopCenter).offset(y = transportTop),
+                    modifier = Modifier.align(Alignment.Center),
                     enter = if (effectiveMotion) fadeIn(tween(180)) else EnterTransition.None,
                     exit = if (effectiveMotion) fadeOut(tween(140)) else ExitTransition.None,
                 ) { transportCluster() }
+                // Bottom: full-width wavy timeline + two independent split floating docks.
                 AnimatedVisibility(
                     visible = chromeVisible,
-                    modifier = Modifier.align(Alignment.BottomCenter).widthIn(max = 720.dp)
-                        .fillMaxWidth().padding(bottom = footerInset),
+                    modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(bottom = footerInset),
                     enter = if (effectiveMotion) fadeIn(tween(180)) else EnterTransition.None,
                     exit = if (effectiveMotion) fadeOut(tween(140)) else ExitTransition.None,
                 ) {
-                    Column(Modifier.fillMaxWidth().onSizeChanged { footerHeightPx = it.height },
-                        verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                    Column(
+                        Modifier.fillMaxWidth().onSizeChanged { footerHeightPx = it.height },
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
                         timeline()
-                        dock()
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            // Bottom-left independent capsule: Lock, Tracks, Quality (when available).
+                            PlayerToolDock(Modifier, tonal = false) {
+                                CompactToolButton("Lock", AlphaIcon.Lock) {
+                                    onToggleLock()
+                                    onFeedback("Player locked")
+                                }
+                                CompactToolButton("Tracks", AlphaIcon.Captions) {
+                                    tracksKind = PlayerTrackKind.Text
+                                    open(PlayerSheetRoute.Tracks)
+                                }
+                                if (snapshot.qualityOptions.isNotEmpty() || snapshot.activeQualityLabel != null) {
+                                    CompactToolButton("Quality", AlphaIcon.HighQuality) {
+                                        open(PlayerSheetRoute.Quality)
+                                    }
+                                }
+                            }
+                            // Bottom-right independent capsule: More (Speed/Fit/Engine/Style), Exit, Next (accent).
+                            PlayerToolDock(Modifier, tonal = false) {
+                                CompactToolButton("More", AlphaIcon.Tune) { open(PlayerSheetRoute.Options) }
+                                CompactToolButton("Exit fullscreen", AlphaIcon.FullscreenExit) { onToggleFullscreen() }
+                                if (hasNext) {
+                                    CompactToolButton("Next", AlphaIcon.Next, accent = true) {
+                                        onSelectEpisode(currentIndex + 1)
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1502,7 +1743,12 @@ private fun SeekStepButton(
 @Composable
 private fun PlayerToolDock(modifier: Modifier, tonal: Boolean = false, content: @Composable RowScope.() -> Unit) {
     Row(
-        modifier.clip(CircleShape).background(if (tonal) LocalStillPalette.current.surfaceHigh else PlayerCenterFill).padding(3.dp),
+        modifier
+            .wrapContentWidth()
+            .clip(CircleShape)
+            .background(if (tonal) LocalStillPalette.current.surfaceHigh else PlayerCenterFill)
+            .padding(horizontal = 6.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
         verticalAlignment = Alignment.CenterVertically,
         content = content,
     )
@@ -1522,7 +1768,8 @@ private fun CompactToolButton(
     val interaction = remember { MutableInteractionSource() }
     Box(
         modifier = modifier
-            .height(48.dp)
+            .widthIn(min = 56.dp)
+            .heightIn(min = 48.dp)
             .stillSpringPress(interaction, pressedScale = 0.92f)
             .clip(CircleShape)
             .background(if (accent) palette.accent else Color.Transparent)
@@ -1530,19 +1777,26 @@ private fun CompactToolButton(
             .semantics {
                 contentDescription = label
                 text = androidx.compose.ui.text.AnnotatedString(label)
-            },
+            }
+            .padding(horizontal = 10.dp, vertical = 4.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            StillIcon(icon, tint, Modifier.size(19.dp))
+        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            StillIcon(icon, tint, Modifier.size(18.dp))
             val shortLabel = when (label) {
                 "Audio and subtitles" -> "Tracks"
                 "Subtitle appearance" -> "Style"
                 "Screen fit" -> "Fit"
+                "Exit fullscreen" -> "Exit"
                 else -> label
             }
-            BasicText(shortLabel, style = TextStyle(fontFamily = StillTitleFont, color = tint, fontSize = 10.sp),
-                maxLines = 1, overflow = TextOverflow.Ellipsis)
+            BasicText(
+                shortLabel,
+                style = TextStyle(fontFamily = StillTitleFont, color = tint, fontSize = 10.sp, fontWeight = FontWeight.SemiBold),
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }

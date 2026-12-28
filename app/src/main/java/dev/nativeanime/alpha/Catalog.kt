@@ -546,7 +546,13 @@ private fun CatalogBody(
     val imeVisible by remember(density, imeInsets) {
         derivedStateOf { imeInsets.getBottom(density) > with(density) { 48.dp.roundToPx() } }
     }
-    val dockShown = animeId == null && !playbackActive && !imeVisible
+    var modalDepth by remember { mutableIntStateOf(0) }
+    val setModalSuppressed = remember {
+        { suppressed: Boolean ->
+            modalDepth = (modalDepth + if (suppressed) 1 else -1).coerceAtLeast(0)
+        }
+    }
+    val dockShown = animeId == null && !playbackActive && !imeVisible && modalDepth == 0
     val dockProgress by animateFloatAsState(
         targetValue = if (dockShown) 1f else 0f,
         animationSpec = if (effectiveMotion) tween(durationMillis = if (dockShown) 220 else 160) else tween(0),
@@ -574,6 +580,7 @@ private fun CatalogBody(
         ) {
             CompositionLocalProvider(
                 LocalCatalogBottomPadding provides stableBottomPadding,
+                LocalStillModalSuppressDock provides setModalSuppressed,
                 content = content,
             )
         }
@@ -3016,14 +3023,12 @@ private fun DetailsActionDock(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            when (availability.status) {
-                PlaybackAvailabilityStatus.Loading -> {
-                    DockStatusPill(
-                        label = "Loading episodes…",
-                        icon = AlphaIcon.Schedule,
-                        modifier = Modifier.weight(1f),
-                    )
-                }
+            val primaryAction = when (availability.status) {
+                PlaybackAvailabilityStatus.Loading -> Triple(
+                    "Loading episodes…",
+                    AlphaIcon.Schedule,
+                    null as (() -> Unit)?,
+                )
                 PlaybackAvailabilityStatus.Available -> {
                     val watchLabel = when {
                         resumeEpisodeNumber != null -> "Resume E$resumeEpisodeNumber"
@@ -3031,51 +3036,103 @@ private fun DetailsActionDock(
                         firstPlayableEpisodeNumber != null -> "Watch E$firstPlayableEpisodeNumber"
                         else -> "Watch"
                     }
-                    Box(Modifier.weight(1f)) {
-                        StillSplitButton(
-                            text = watchLabel,
-                            glyph = AlphaIcon.Play,
-                            primary = true,
-                            solo = true,
-                            onClick = onWatch,
-                        )
-                    }
+                    Triple(watchLabel, AlphaIcon.Play, onWatch)
                 }
-                PlaybackAvailabilityStatus.EmbedOnlyBlocked -> {
-                    Box(Modifier.weight(1f)) {
-                        StillSplitButton(
-                            text = "Episodes (${availability.episodes.size})",
-                            glyph = AlphaIcon.List,
-                            primary = false,
-                            solo = true,
-                            onClick = onJumpToEpisodes,
-                        )
-                    }
-                }
-                PlaybackAvailabilityStatus.RetryableError -> {
-                    Box(Modifier.weight(1f)) {
-                        StillSplitButton(
-                            text = "Retry episodes",
-                            glyph = AlphaIcon.Refresh,
-                            primary = false,
-                            solo = true,
-                            onClick = onRetryAvailability,
-                        )
-                    }
-                }
-                PlaybackAvailabilityStatus.NotYetAired -> {
-                    DockStatusPill(
-                        label = "Not yet aired",
-                        icon = AlphaIcon.Schedule,
-                        modifier = Modifier.weight(1f),
+                PlaybackAvailabilityStatus.EmbedOnlyBlocked -> Triple(
+                    "Episodes (${availability.episodes.size})",
+                    AlphaIcon.List,
+                    onJumpToEpisodes,
+                )
+                PlaybackAvailabilityStatus.RetryableError -> Triple(
+                    "Retry episodes",
+                    AlphaIcon.Refresh,
+                    onRetryAvailability,
+                )
+                PlaybackAvailabilityStatus.NotYetAired -> Triple(
+                    "Not yet aired",
+                    AlphaIcon.Schedule,
+                    null,
+                )
+                PlaybackAvailabilityStatus.Unavailable -> Triple(
+                    if (!availability.hasEnabledExtensions) "No extensions" else "Currently unavailable",
+                    AlphaIcon.Info,
+                    null,
+                )
+            }
+            val isPrimaryAccent = availability.status == PlaybackAvailabilityStatus.Available
+            val isActionable = primaryAction.third != null
+            val motionEnabled = LocalStillMotionEnabled.current
+            val primaryBg by animateColorAsState(
+                targetValue = if (isPrimaryAccent) palette.accent else palette.surfaceHigh,
+                animationSpec = if (motionEnabled) tween(durationMillis = 220) else tween(0),
+                label = "Details primary action bg",
+            )
+            val primaryFg by animateColorAsState(
+                targetValue = when {
+                    isPrimaryAccent -> palette.onAccent
+                    isActionable -> palette.ink
+                    else -> palette.muted
+                },
+                animationSpec = if (motionEnabled) tween(durationMillis = 220) else tween(0),
+                label = "Details primary action fg",
+            )
+            val primaryInteraction = remember { MutableInteractionSource() }
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp)
+                    .stillSpringPress(primaryInteraction, pressedScale = if (isActionable) 0.97f else 1f)
+                    .clip(CircleShape)
+                    .background(primaryBg)
+                    .then(
+                        if (isActionable) {
+                            Modifier.clickable(
+                                interactionSource = primaryInteraction,
+                                indication = null,
+                                role = Role.Button,
+                                onClick = { primaryAction.third?.invoke() },
+                            )
+                        } else {
+                            Modifier
+                        },
                     )
-                }
-                PlaybackAvailabilityStatus.Unavailable -> {
-                    DockStatusPill(
-                        label = if (!availability.hasEnabledExtensions) "No extensions" else "Currently unavailable",
-                        icon = AlphaIcon.Info,
-                        modifier = Modifier.weight(1f),
-                    )
+                    .padding(horizontal = 16.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                AnimatedContent(
+                    targetState = availability.status to primaryAction,
+                    transitionSpec = {
+                        if (!motionEnabled) {
+                            EnterTransition.None togetherWith ExitTransition.None
+                        } else {
+                            (fadeIn(tween(180)) + scaleIn(tween(180), initialScale = 0.96f)) togetherWith
+                                fadeOut(tween(120))
+                        }
+                    },
+                    label = "Details primary action content",
+                ) { (status, action) ->
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                    ) {
+                        StillIcon(
+                            icon = action.second,
+                            tint = primaryFg,
+                            filled = status == PlaybackAvailabilityStatus.Available,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        BasicText(
+                            text = action.first,
+                            style = TextStyle(
+                                fontFamily = StillTitleFont,
+                                color = primaryFg,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold,
+                            ),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
 

@@ -36,6 +36,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
@@ -1546,6 +1547,11 @@ internal fun StillSheet(
     }
 
     BackHandler(onBack = ::animateDismiss)
+    val setDockSuppressed = LocalStillModalSuppressDock.current
+    androidx.compose.runtime.DisposableEffect(setDockSuppressed) {
+        setDockSuppressed(true)
+        onDispose { setDockSuppressed(false) }
+    }
 
     Box(
         modifier = Modifier
@@ -1556,6 +1562,13 @@ internal fun StillSheet(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
                 onClick = ::animateDismiss,
+            )
+            .then(
+                if (!isLandscape) {
+                    Modifier.statusBarsPadding().displayCutoutPadding().padding(top = 12.dp)
+                } else {
+                    Modifier
+                },
             ),
         contentAlignment = if (isLandscape) Alignment.CenterEnd else Alignment.BottomCenter,
     ) {
@@ -1835,5 +1848,28 @@ internal fun StillBanner(
         if (actionLabel != null && onAction != null) {
             StillChip(label = actionLabel, selected = false, onClick = onAction)
         }
+    }
+}
+
+/** Callback provided by CatalogBody so open modals smoothly hide and disable the floating dock. */
+internal val LocalStillModalSuppressDock = staticCompositionLocalOf<(Boolean) -> Unit> { {} }
+
+/** Shared STILL brand mark used at the same horizontal inset and baseline across root screens. */
+@Composable
+internal fun StillBrandMark(
+    modifier: Modifier = Modifier,
+    inkColor: Color = LocalStillPalette.current.ink,
+    accentColor: Color = LocalStillPalette.current.accent,
+) {
+    Row(
+        modifier = modifier,
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(7.dp),
+    ) {
+        StillIcon(AlphaIcon.Brand, accentColor, Modifier.size(22.dp))
+        BasicText(
+            text = "still.",
+            style = StillTextStyles.brandWordmark.copy(color = inkColor),
+        )
     }
 }

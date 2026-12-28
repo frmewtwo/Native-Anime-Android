@@ -532,19 +532,31 @@ internal class MpvPlayerTransport(
     }
 
     private var subtitleHudLiftPercent = 0
+    private var lastAppliedSubPos = -1
 
     fun setSubtitleHudLift(percent: Int) {
-        subtitleHudLiftPercent = percent
+        subtitleHudLiftPercent = percent.coerceIn(0, 55)
+        applyEffectiveSubPos()
+    }
+
+    private fun applyEffectiveSubPos() {
         val h = handle
         if (h == 0L || destroyed.get()) return
-        MpvNative.nativeSetPropertyString(h, "sub-pos", (100 - percent).toString())
+        val effectiveMargin = resolveEffectiveSubtitleBottomMargin(
+            userBottomMargin = currentStyle.bottomMargin,
+            hudClearanceFraction = subtitleHudLiftPercent / 100f,
+        )
+        val subPos = resolveMpvSubPos(effectiveMargin)
+        if (subPos != lastAppliedSubPos) {
+            lastAppliedSubPos = subPos
+            MpvNative.nativeSetPropertyString(h, "sub-pos", subPos.toString())
+        }
     }
 
     fun applySubtitleStyle(style: SubtitleStyleConfig) {
         currentStyle = style
         val h = handle
         if (h == 0L || destroyed.get()) return
-        setSubtitleHudLift(subtitleHudLiftPercent)
         val outline = style.edge == SubtitleEdgePreset.Outline || style.edge == SubtitleEdgePreset.Both
         val shadow = style.edge == SubtitleEdgePreset.DropShadow || style.edge == SubtitleEdgePreset.Both
         MpvNative.nativeSetPropertyDouble(h, "sub-scale", style.fontScale.toDouble())
@@ -557,7 +569,10 @@ internal class MpvPlayerTransport(
         MpvNative.nativeSetPropertyDouble(h, "sub-shadow-offset", if (hasBox || shadow) 2.0 else 0.0)
         val background = if (hasBox) "#%08X".format(Locale.US, style.backgroundArgb) else "#AA000000"
         MpvNative.nativeSetPropertyString(h, "sub-back-color", background)
-        MpvNative.nativeSetPropertyString(h, "sub-margin-y", (style.bottomMargin * 720f).toInt().toString())
+        // Use sub-pos as the single positioning knob so margin and HUD lift never double-displace.
+        MpvNative.nativeSetPropertyString(h, "sub-margin-y", "0")
+        lastAppliedSubPos = -1
+        applyEffectiveSubPos()
         val assOverride = if (style.overrideAssStyles) "force" else "scale"
         MpvNative.nativeSetPropertyString(h, "sub-ass-override", assOverride)
         MpvNative.nativeSetPropertyString(h, "secondary-sub-ass-override", assOverride)

@@ -988,14 +988,14 @@ internal fun PlaybackScreen(session: PlaybackSession, titleLogo: String? = null,
     } else {
         0f
     }
-    val hudSubtitleLift = animateFloatAsState(
-        targetValue = (clearanceFraction - style.bottomMargin).coerceIn(0f, 0.55f),
+    val hudClearanceFraction = animateFloatAsState(
+        targetValue = clearanceFraction.coerceIn(0f, 0.55f),
         animationSpec = if (LocalStillMotionEnabled.current) StillMotion.effectsFast else snap(),
         label = "Subtitle HUD clearance",
     )
-    LaunchedEffect(activeEngineKind, mpvTransport) {
+    LaunchedEffect(activeEngineKind, mpvTransport, style.bottomMargin) {
         if (activeEngineKind == PlayerEngineKind.LibMpv) {
-            snapshotFlow { (hudSubtitleLift.value * 100f).roundToInt() }
+            snapshotFlow { (hudClearanceFraction.value * 100f).roundToInt() }
                 .collect(mpvTransport::setSubtitleHudLift)
         }
     }
@@ -1014,14 +1014,22 @@ internal fun PlaybackScreen(session: PlaybackSession, titleLogo: String? = null,
             }
         } == true
         val viewportHeight = primary.height.takeIf { it > 0 } ?: videoHeightPx
-        val lift = if (viewportHeight > 0) hudSubtitleLift.value * videoHeightPx / viewportHeight else 0f
-        val bottomPadding = (style.bottomMargin + lift).coerceAtMost(0.7f)
-        val visibleCues = if (lift <= 0f) cues else cues.map { cue ->
-            // Leave top-authored signs in place. Bottom dialogue can also carry an explicit VTT line.
+        val viewportHudClearance = if (viewportHeight > 0 && videoHeightPx > 0) {
+            (hudClearanceFraction.value * videoHeightPx / viewportHeight).coerceIn(0f, 0.55f)
+        } else {
+            hudClearanceFraction.value
+        }
+        val effectiveBottomMargin = resolveEffectiveSubtitleBottomMargin(
+            userBottomMargin = style.bottomMargin,
+            hudClearanceFraction = viewportHudClearance,
+        )
+        val shouldRemapBottom = !preserveAss && effectiveBottomMargin > 0f
+        val visibleCues = if (!shouldRemapBottom) cues else cues.map { cue ->
+            // Leave authored top signs and bitmap cues in place. Remap plain bottom dialogue.
             when {
-                cue.text == null || cue.line == Cue.DIMEN_UNSET -> cue
+                cue.bitmap != null || cue.text == null || cue.line == Cue.DIMEN_UNSET -> cue
                 cue.lineType == Cue.LINE_TYPE_FRACTION && cue.line >= 0.5f ->
-                    cue.buildUpon().setLine(cue.line.coerceAtMost(1f - bottomPadding), Cue.LINE_TYPE_FRACTION).build()
+                    cue.buildUpon().setLine(cue.line.coerceAtMost(1f - effectiveBottomMargin), Cue.LINE_TYPE_FRACTION).build()
                 cue.lineType == Cue.LINE_TYPE_NUMBER && cue.line < 0f ->
                     cue.buildUpon().setLine(Cue.DIMEN_UNSET, Cue.TYPE_UNSET).build()
                 else -> cue
@@ -1037,7 +1045,7 @@ internal fun PlaybackScreen(session: PlaybackSession, titleLogo: String? = null,
                 view.setApplyEmbeddedFontSizes(false)
                 view.setFractionalTextSize(fractionalTextSize)
                 view.setStyle(if (shadow) style.toCaptionStyleCompat(shadowLayer = true) else captionStyle)
-                view.setBottomPaddingFraction(bottomPadding)
+                view.setBottomPaddingFraction(effectiveBottomMargin)
                 view.setCues(visibleCues)
             }
         }

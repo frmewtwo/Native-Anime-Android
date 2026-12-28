@@ -83,4 +83,41 @@ class M3eDesignSystemTest {
         assertEquals(384.dp, playerSheetWidth(800.dp))
         assertEquals(410.dp, playerSheetWidth(1200.dp))
     }
+
+    @Test
+    fun defaultPlayerOrientationDefaultsToLandscapeAndMapsCorrectly() {
+        assertEquals(DefaultPlayerOrientation.Landscape, StillPlaybackPreferences().defaultOrientation)
+        assertEquals("portrait", DefaultPlayerOrientation.Portrait.key)
+        assertEquals("landscape", DefaultPlayerOrientation.Landscape.key)
+        assertEquals(
+            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT,
+            resolveActivityOrientationForDefault(DefaultPlayerOrientation.Portrait),
+        )
+        assertEquals(
+            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE,
+            resolveActivityOrientationForDefault(DefaultPlayerOrientation.Landscape),
+        )
+    }
+
+    @Test
+    fun subtitleBottomMarginAndMpvSubPosAreMonotonicWithoutDoubleAdding() {
+        assertEquals(0f, resolveEffectiveSubtitleBottomMargin(0f, 0f), 0.0001f)
+        assertEquals(0.06f, resolveEffectiveSubtitleBottomMargin(0.06f, 0f), 0.0001f)
+        assertEquals(0.15f, resolveEffectiveSubtitleBottomMargin(0.15f, 0f), 0.0001f)
+        assertEquals(0.25f, resolveEffectiveSubtitleBottomMargin(0.25f, 0f), 0.0001f)
+        // HUD clearance wins when larger than user margin, without adding both together.
+        assertEquals(0.22f, resolveEffectiveSubtitleBottomMargin(0.10f, 0.22f), 0.0001f)
+        // User margin wins when larger than HUD clearance.
+        assertEquals(0.25f, resolveEffectiveSubtitleBottomMargin(0.25f, 0.12f), 0.0001f)
+        assertEquals(100, resolveMpvSubPos(0f))
+        assertEquals(94, resolveMpvSubPos(0.06f))
+        assertEquals(85, resolveMpvSubPos(0.15f))
+        assertEquals(75, resolveMpvSubPos(0.25f))
+        assertEquals(30, resolveMpvSubPos(0.95f))
+    }
+
+    @Test
+    fun themeModeLabelsAreConciseToAvoidTruncation() {
+        assertEquals(listOf("Still Dark", "AMOLED", "Light", "System"), StillThemeMode.entries.map { it.label })
+    }
 }
