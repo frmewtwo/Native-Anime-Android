@@ -643,7 +643,7 @@ internal fun PlayerControlsOverlay(
 
         val transportCluster: @Composable () -> Unit = {
             val playInteraction = remember { MutableInteractionSource() }
-            val playSpring = if (effectiveMotion) StillMotion.dpSpatial else tween<Dp>(0)
+            val playSpring = if (effectiveMotion) StillMotion.dpMorph else tween<Dp>(0)
             val playWidth by animateDpAsState(
                 if (playRequested) 76.dp else 66.dp, playSpring, label = "Play pause width",
             )
@@ -659,7 +659,7 @@ internal fun PlayerControlsOverlay(
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
                 ) {
                     Box(
                         modifier = Modifier.alpha(if (snapshot.seekable) 1f else 0.35f),
@@ -1094,16 +1094,12 @@ private fun PlayerTimeline(
     var scrubbingFraction by remember { mutableStateOf<Float?>(null) }
     var showRemaining by remember { mutableStateOf(false) }
     var trackWidthPx by remember { mutableIntStateOf(1) }
+    var leftTimeWidthPx by remember { mutableIntStateOf(0) }
     val enabled = seekable && durationMs > 0L
     val range = maxOf(1L, durationMs).toFloat()
     val displayedMs = ((scrubbingFraction?.let { it * range }) ?: positionMs.longValue.toFloat())
         .coerceIn(0f, range)
     val playedFraction = if (durationMs > 0L) (displayedMs / range).coerceIn(0f, 1f) else 0f
-    val bufferedFraction = if (durationMs > 0L) {
-        (bufferedPositionMs.longValue.toFloat() / range).coerceIn(0f, 1f)
-    } else {
-        0f
-    }
     var inViewport by remember { mutableStateOf(false) }
     val animateWave = isPlaying && motion && controlsVisible && inViewport && scrubbingFraction == null && enabled
 
@@ -1126,11 +1122,7 @@ private fun PlayerTimeline(
         label = "Timeline wave amplitude",
     )
     val density = LocalDensity.current
-    val waveStroke = remember(density) {
-        Stroke(width = with(density) { 4.dp.toPx() }, cap = StrokeCap.Round, join = StrokeJoin.Round)
-    }
-
-    val wavePath = remember { Path() }
+    val gapPx = remember(density) { with(density) { 11.dp.roundToPx() } }
     val remainingText = if (showRemaining && durationMs > 0L) {
         "-" + formatPlayerTime((durationMs - displayedMs.toLong()).coerceAtLeast(0L))
     } else if (durationMs > 0L) {
@@ -1140,16 +1132,15 @@ private fun PlayerTimeline(
     }
 
     Box(Modifier.fillMaxWidth().onVisibilityChanged { inViewport = it }) {
-        // Scrubbing tooltip pill anchored dynamically above the thumb.
         val activeScrub = scrubbingFraction
         if (activeScrub != null && durationMs > 0L) {
-            val density = LocalDensity.current
-            val tooltipHalfPx = with(density) { 28.dp.roundToPx() }
-            val thumbCenterPx = (trackWidthPx * activeScrub).roundToInt()
-            val clampedX = (thumbCenterPx - tooltipHalfPx).coerceIn(0, (trackWidthPx - tooltipHalfPx * 2).coerceAtLeast(0))
+            var tooltipHalfPx by remember { mutableIntStateOf(with(density) { 28.dp.roundToPx() }) }
+            val thumbCenterPx = leftTimeWidthPx + gapPx + (trackWidthPx * activeScrub).roundToInt()
+            val clampedX = (thumbCenterPx - tooltipHalfPx).coerceAtLeast(0)
             Box(
                 modifier = Modifier
-                    .offset { IntOffset(clampedX + with(density) { 36.dp.roundToPx() }, -with(density) { 34.dp.roundToPx() }) }
+                    .onSizeChanged { tooltipHalfPx = it.width / 2 }
+                    .offset { IntOffset(clampedX, -with(density) { 36.dp.roundToPx() }) }
                     .clip(RoundedCornerShape(10.dp))
                     .background(PlayerFeedbackFill)
                     .border(1.dp, palette.accent.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
@@ -1158,9 +1149,10 @@ private fun PlayerTimeline(
                 BasicText(
                     text = formatPlayerTime(displayedMs.toLong()),
                     style = TextStyle(
+                        fontFamily = StillTitleFont,
                         color = timelineInk,
                         fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
+                        fontWeight = FontWeight.Bold,
                         fontFeatureSettings = "tnum",
                     ),
                 )
@@ -1174,20 +1166,23 @@ private fun PlayerTimeline(
         ) {
             BasicText(
                 text = formatPlayerTime(displayedMs.toLong()),
-                modifier = Modifier.clearAndSetSemantics {
-                    contentDescription = "Playback position " + formatPlayerTime(displayedMs.toLong())
-                },
+                modifier = Modifier
+                    .onSizeChanged { leftTimeWidthPx = it.width }
+                    .clearAndSetSemantics {
+                        contentDescription = "Playback position " + formatPlayerTime(displayedMs.toLong())
+                    },
                 style = TextStyle(
+                    fontFamily = StillTitleFont,
                     color = timelineInk,
                     fontSize = 12.sp,
-                    fontWeight = if (scrubbingFraction != null) FontWeight.SemiBold else FontWeight.Medium,
+                    fontWeight = if (scrubbingFraction != null) FontWeight.Bold else FontWeight.Medium,
                     fontFeatureSettings = "tnum",
                 ),
             )
             Box(
                 modifier = Modifier
                     .weight(1f)
-                    .height(34.dp)
+                    .height(40.dp)
                     .onSizeChanged { trackWidthPx = it.width.coerceAtLeast(1) }
                     .semantics {
                         progressBarRangeInfo = ProgressBarRangeInfo(playedFraction, 0f..1f)
@@ -1229,96 +1224,129 @@ private fun PlayerTimeline(
                     },
                 contentAlignment = Alignment.Center,
             ) {
-                Canvas(Modifier.fillMaxWidth().height(28.dp)) {
-                    val trackH = 4.dp.toPx()
-                    val cy = size.height / 2f
-                    val corner = CornerRadius(trackH / 2f, trackH / 2f)
-                    val w = size.width
-                    val thumbX = (w * playedFraction).coerceIn(0f, w)
-                    val gap = if (enabled) 5.dp.toPx() else 0f
-
-                    // Unplayed remaining track
-                    val inactiveColor = if (tonal) palette.muted.copy(alpha = if (enabled) 0.38f else 0.20f)
-                    else if (enabled) Color(0x4DE8EFEF) else Color(0x2EAEB8BB)
-                    val inactiveStart = (thumbX + gap).coerceAtMost(w)
-                    if (w - inactiveStart > 0f) {
-                        drawRoundRect(
-                            color = inactiveColor,
-                            topLeft = Offset(inactiveStart, cy - trackH / 2f),
-                            size = Size(w - inactiveStart, trackH),
-                            cornerRadius = corner,
-                        )
-                    }
-
-                    // Buffered track aligned to exact same centerline
-                    val bufferedX = (w * bufferedFraction).coerceIn(0f, w)
-                    if (bufferedX > inactiveStart) {
-                        drawRoundRect(
-                            color = palette.accent.copy(alpha = 0.42f),
-                            topLeft = Offset(inactiveStart, cy - trackH / 2f),
-                            size = Size(bufferedX - inactiveStart, trackH),
-                            cornerRadius = corner,
-                        )
-                    }
-
-                    // Played wavy track (smoothly flattens when paused / scrubbing / hidden / reduced motion)
-                    val playedEnd = (thumbX - gap).coerceAtLeast(0f)
-                    if (playedEnd > 0f) {
-                        val activeColor = if (enabled) palette.accent else Color(0x66AEB8BB)
-                        val amp = 3.dp.toPx() * waveAmplitude.value
-                        if (amp < 0.25f) {
-                            drawRoundRect(
-                                color = activeColor,
-                                topLeft = Offset(0f, cy - trackH / 2f),
-                                size = Size(playedEnd, trackH),
-                                cornerRadius = corner,
-                            )
-                        } else {
-                            wavePath.reset()
-                            val wavelength = 24.dp.toPx()
-                            val step = 3.dp.toPx()
-                            val wavePhase = phase.floatValue
-                            val radiansPerPixel = 2 * PI / wavelength
-                            var x = 0f
-                            while (x <= playedEnd) {
-                                val taper = ((playedEnd - x) / 10.dp.toPx()).coerceIn(0f, 1f)
-                                val y = cy + sin(x * radiansPerPixel - wavePhase).toFloat() * amp * taper
-                                if (x == 0f) wavePath.moveTo(x, y) else wavePath.lineTo(x, y)
-                                x += step
-                            }
-                            wavePath.lineTo(playedEnd, cy)
-                            drawPath(
-                                path = wavePath,
-                                color = activeColor,
-                                style = waveStroke,
-                            )
-                        }
-                    }
-
-                    // Expressive vertical pill thumb
-                    val tw = 5.dp.toPx()
-                    val th = 22.dp.toPx()
-                    drawRoundRect(
-                        color = if (enabled) palette.accent else Color(0x88AEB8BB),
-                        topLeft = Offset((thumbX - tw / 2f).coerceIn(0f, (w - tw).coerceAtLeast(0f)), cy - th / 2f),
-                        size = Size(tw, th),
-                        cornerRadius = CornerRadius(tw / 2f, tw / 2f),
-                    )
-                }
+                WavyTimelineCanvas(
+                    positionMs = positionMs,
+                    bufferedPositionMs = bufferedPositionMs,
+                    durationMs = durationMs,
+                    scrubbingFraction = scrubbingFraction,
+                    phase = phase,
+                    waveAmplitude = waveAmplitude,
+                    enabled = enabled,
+                    tonal = tonal,
+                    accent = palette.accent,
+                    muted = palette.muted,
+                )
             }
             BasicText(
                 text = remainingText,
                 modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
+                    .clip(RoundedCornerShape(8.dp))
                     .clickable(enabled = durationMs > 0L) { showRemaining = !showRemaining }
-                    .padding(horizontal = 4.dp, vertical = 4.dp),
+                    .padding(horizontal = 4.dp, vertical = 6.dp),
                 style = TextStyle(
-                    color = PlayerMuted,
+                    fontFamily = StillTitleFont,
+                    color = if (tonal) palette.muted else PlayerMuted,
                     fontSize = 12.sp,
                     fontFeatureSettings = "tnum",
                 ),
             )
         }
+    }
+}
+
+@Composable
+private fun WavyTimelineCanvas(
+    positionMs: androidx.compose.runtime.LongState,
+    bufferedPositionMs: androidx.compose.runtime.LongState,
+    durationMs: Long,
+    scrubbingFraction: Float?,
+    phase: androidx.compose.runtime.FloatState,
+    waveAmplitude: androidx.compose.runtime.State<Float>,
+    enabled: Boolean,
+    tonal: Boolean,
+    accent: Color,
+    muted: Color,
+) {
+    val density = LocalDensity.current
+    val waveStroke = remember(density) {
+        Stroke(width = with(density) { 4.dp.toPx() }, cap = StrokeCap.Round, join = StrokeJoin.Round)
+    }
+    val wavePath = remember { Path() }
+    Canvas(Modifier.fillMaxWidth().height(28.dp)) {
+        val range = maxOf(1L, durationMs).toFloat()
+        val liveMs = scrubbingFraction?.let { it * range } ?: positionMs.longValue.toFloat()
+        val playedFraction = if (durationMs > 0L) (liveMs / range).coerceIn(0f, 1f) else 0f
+        val bufferedFraction = if (durationMs > 0L) {
+            (bufferedPositionMs.longValue.toFloat() / range).coerceIn(0f, 1f)
+        } else {
+            0f
+        }
+        val trackH = 4.dp.toPx()
+        val cy = size.height / 2f
+        val corner = CornerRadius(trackH / 2f, trackH / 2f)
+        val w = size.width
+        val thumbX = (w * playedFraction).coerceIn(0f, w)
+        val gap = if (enabled) 5.dp.toPx() else 0f
+
+        val inactiveColor = if (tonal) muted.copy(alpha = if (enabled) 0.38f else 0.20f)
+        else if (enabled) Color(0x4DE8EFEF) else Color(0x2EAEB8BB)
+        val inactiveStart = (thumbX + gap).coerceAtMost(w)
+        if (w - inactiveStart > 0f) {
+            drawRoundRect(
+                color = inactiveColor,
+                topLeft = Offset(inactiveStart, cy - trackH / 2f),
+                size = Size(w - inactiveStart, trackH),
+                cornerRadius = corner,
+            )
+        }
+
+        val bufferedX = (w * bufferedFraction).coerceIn(0f, w)
+        if (bufferedX > inactiveStart) {
+            drawRoundRect(
+                color = accent.copy(alpha = 0.42f),
+                topLeft = Offset(inactiveStart, cy - trackH / 2f),
+                size = Size(bufferedX - inactiveStart, trackH),
+                cornerRadius = corner,
+            )
+        }
+
+        val playedEnd = (thumbX - gap).coerceAtLeast(0f)
+        if (playedEnd > 0f) {
+            val activeColor = if (enabled) accent else Color(0x66AEB8BB)
+            val amp = 3.dp.toPx() * waveAmplitude.value
+            if (amp < 0.25f) {
+                drawRoundRect(
+                    color = activeColor,
+                    topLeft = Offset(0f, cy - trackH / 2f),
+                    size = Size(playedEnd, trackH),
+                    cornerRadius = corner,
+                )
+            } else {
+                wavePath.reset()
+                val wavelength = 24.dp.toPx()
+                val step = 3.dp.toPx()
+                val wavePhase = phase.floatValue
+                val radiansPerPixel = 2 * PI / wavelength
+                var x = 0f
+                while (x <= playedEnd) {
+                    val taper = ((playedEnd - x) / 10.dp.toPx()).coerceIn(0f, 1f)
+                    val y = cy + sin(x * radiansPerPixel - wavePhase).toFloat() * amp * taper
+                    if (x == 0f) wavePath.moveTo(x, y) else wavePath.lineTo(x, y)
+                    x += step
+                }
+                wavePath.lineTo(playedEnd, cy)
+                drawPath(path = wavePath, color = activeColor, style = waveStroke)
+            }
+        }
+
+        val tw = 5.dp.toPx()
+        val th = 22.dp.toPx()
+        drawRoundRect(
+            color = if (enabled) accent else Color(0x88AEB8BB),
+            topLeft = Offset((thumbX - tw / 2f).coerceIn(0f, (w - tw).coerceAtLeast(0f)), cy - th / 2f),
+            size = Size(tw, th),
+            cornerRadius = CornerRadius(tw / 2f, tw / 2f),
+        )
     }
 }
 
@@ -1375,31 +1403,37 @@ private fun TopPillButton(
     onClick: () -> Unit,
 ) {
     val interaction = remember { MutableInteractionSource() }
-    Row(
+    Box(
         modifier = Modifier
-            .heightIn(min = 38.dp)
-            .stillSpringPress(interaction, pressedScale = 0.92f)
-            .clip(RoundedCornerShape(percent = 50))
-            .background(PlayerButtonFill)
+            .heightIn(min = 48.dp)
             .clickable(
                 interactionSource = interaction,
                 indication = null,
                 role = Role.Button,
                 onClick = onClick,
             )
-            .semantics { contentDescription = description }
-            .padding(horizontal = 11.dp, vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(5.dp),
+            .semantics { contentDescription = description },
+        contentAlignment = Alignment.Center,
     ) {
-        StillIcon(icon, PlayerInk, Modifier.size(16.dp))
-        BasicText(
-            text = label,
-            modifier = Modifier.widthIn(max = 104.dp),
-            style = TextStyle(color = PlayerInk, fontSize = 12.sp, fontWeight = FontWeight.SemiBold),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
+        Row(
+            modifier = Modifier
+                .heightIn(min = 38.dp)
+                .stillSpringPress(interaction, pressedScale = 0.92f)
+                .clip(RoundedCornerShape(percent = 50))
+                .background(PlayerButtonFill)
+                .padding(horizontal = 11.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            StillIcon(icon, PlayerInk, Modifier.size(16.dp))
+            BasicText(
+                text = label,
+                modifier = Modifier.widthIn(max = 104.dp),
+                style = TextStyle(fontFamily = StillTitleFont, color = PlayerInk, fontSize = 12.sp, fontWeight = FontWeight.Bold),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }
 
@@ -1525,7 +1559,7 @@ private fun ToolButton(
     Row(
         modifier = Modifier
             .widthIn(min = 48.dp)
-            .height(36.dp)
+            .heightIn(min = 48.dp)
             .stillSpringPress(interaction, pressedScale = 0.94f)
             .clip(RoundedCornerShape(14.dp))
             .clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = onClick)
@@ -1543,9 +1577,10 @@ private fun ToolButton(
             maxLines = 1,
             softWrap = false,
             style = TextStyle(
+                fontFamily = StillTitleFont,
                 color = PlayerInk,
                 fontSize = 13.sp,
-                fontWeight = FontWeight.Medium,
+                fontWeight = FontWeight.SemiBold,
             ),
         )
     }
@@ -1615,7 +1650,7 @@ private fun SheetHeader(title: String, onDismiss: () -> Unit) {
         StillIconButton(
             description = "Close",
             onClick = onDismiss,
-            size = 38.dp,
+            size = 48.dp,
             containerColor = palette.surfaceHighest,
         ) {
             StillIcon(AlphaIcon.Close, palette.ink, Modifier.size(19.dp))
@@ -1627,6 +1662,7 @@ private fun SheetHeader(title: String, onDismiss: () -> Unit) {
 private fun SheetPillButton(
     text: String,
     selected: Boolean,
+    shape: androidx.compose.ui.graphics.Shape = RoundedCornerShape(if (selected) 22.dp else 14.dp),
     onClick: () -> Unit,
 ) {
     val palette = LocalStillPalette.current
@@ -1637,7 +1673,7 @@ private fun SheetPillButton(
         modifier = Modifier
             .heightIn(min = 48.dp)
             .stillSpringPress(interaction, pressedScale = 0.95f)
-            .clip(RoundedCornerShape(14.dp))
+            .clip(shape)
             .background(background)
             .clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = onClick)
             .semantics { this.selected = selected }
@@ -1646,7 +1682,7 @@ private fun SheetPillButton(
     ) {
         BasicText(
             text = text,
-            style = TextStyle(color = tint, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold),
+            style = TextStyle(fontFamily = StillTitleFont, color = tint, fontSize = 13.5.sp, fontWeight = FontWeight.Bold),
         )
     }
 }
@@ -1663,12 +1699,17 @@ private fun <T> PlayerQuickChoiceSheet(
 ) {
     PlayerSheet(onDismiss = onDismiss) {
         SheetHeader(title, onDismiss)
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            options.forEach { option ->
-                SheetPillButton(label(option), selected == option) { onSelect(option) }
+        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            options.forEachIndexed { index, option ->
+                TrackOptionRow(
+                    label = label(option),
+                    detail = null,
+                    selected = selected == option,
+                    leadingIcon = AlphaIcon.CheckCircle,
+                    index = index,
+                    count = options.size,
+                    onClick = { onSelect(option) },
+                )
             }
         }
     }
@@ -1682,7 +1723,7 @@ internal fun PlayerOptionsSheet(
     snapshot: PlayerPlaybackSnapshot,
     enginePreference: PlayerEnginePreference,
     mpvAvailable: Boolean,
-    blur: Boolean,
+    @Suppress("UNUSED_PARAMETER") blur: Boolean,
     onSelectSpeed: (Float) -> Unit,
     onSelectFit: (PlayerFitMode) -> Unit,
     onOpenQuality: () -> Unit,
@@ -1694,6 +1735,21 @@ internal fun PlayerOptionsSheet(
     onDismiss: () -> Unit,
 ) {
     val palette = LocalStillPalette.current
+    val hasQuality = snapshot.qualityOptions.isNotEmpty() || snapshot.activeQualityLabel != null
+    val engineValue = buildString {
+        append(snapshot.engine.label)
+        if (!mpvAvailable && enginePreference == PlayerEnginePreference.Auto) {
+            append(" (default)")
+        }
+    }
+    val actionRows = buildList {
+        if (hasQuality) add(Triple(AlphaIcon.HighQuality, "Quality", (snapshot.activeQualityLabel ?: "Auto") to onOpenQuality))
+        add(Triple(AlphaIcon.Tune, "Playback engine", engineValue to onOpenEngine))
+        add(Triple(AlphaIcon.Captions, "Subtitle appearance", "" to onOpenSubtitleStyle))
+        add(Triple(AlphaIcon.Lock, "Lock screen", "" to onLock))
+        if (onPrevious != null) add(Triple(AlphaIcon.Previous, "Previous episode", "" to onPrevious))
+        if (onCopyDiagnostics != null) add(Triple(AlphaIcon.Info, "Copy playback diagnostics", "" to onCopyDiagnostics))
+    }
     PlayerSheet(onDismiss = onDismiss) {
         SheetHeader("Playback options", onDismiss)
         Column(
@@ -1705,11 +1761,11 @@ internal fun PlayerOptionsSheet(
         ) {
             BasicText(
                 text = "Speed",
-                style = TextStyle(color = palette.muted, fontSize = 13.sp, fontWeight = FontWeight.SemiBold),
+                style = TextStyle(fontFamily = StillTitleFont, color = palette.muted, fontSize = 13.sp, fontWeight = FontWeight.SemiBold),
             )
             FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 PLAYBACK_SPEEDS.forEach { rate ->
                     SheetPillButton(
@@ -1722,49 +1778,26 @@ internal fun PlayerOptionsSheet(
 
             BasicText(
                 text = "Screen fit",
-                style = TextStyle(color = palette.muted, fontSize = 13.sp, fontWeight = FontWeight.SemiBold),
+                style = TextStyle(fontFamily = StillTitleFont, color = palette.muted, fontSize = 13.sp, fontWeight = FontWeight.SemiBold),
             )
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                PlayerFitMode.entries.forEach { mode ->
-                    SheetPillButton(
-                        text = mode.label,
-                        selected = fitMode == mode,
-                        onClick = { onSelectFit(mode) },
+            StillSegmentedGroup(
+                options = PlayerFitMode.entries,
+                selected = fitMode,
+                labelOf = { it.label },
+                onSelect = onSelectFit,
+            )
+
+            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                actionRows.forEachIndexed { index, (icon, title, valueAndClick) ->
+                    SheetActionSummaryRow(
+                        icon = icon,
+                        title = title,
+                        value = valueAndClick.first,
+                        index = index,
+                        count = actionRows.size,
+                        onClick = valueAndClick.second,
                     )
                 }
-            }
-
-            if (snapshot.qualityOptions.isNotEmpty() || snapshot.activeQualityLabel != null) {
-                SheetActionSummaryRow(
-                    icon = AlphaIcon.HighQuality,
-                    title = "Quality",
-                    value = snapshot.activeQualityLabel ?: "Auto",
-                    onClick = onOpenQuality,
-                )
-            }
-
-            SheetActionSummaryRow(
-                icon = AlphaIcon.Tune,
-                title = "Playback engine",
-                value = buildString {
-                    append(snapshot.engine.label)
-                    if (!mpvAvailable && enginePreference == PlayerEnginePreference.Auto) {
-                        append(" (default)")
-                    }
-                },
-                onClick = onOpenEngine,
-            )
-
-            SheetActionSummaryRow(AlphaIcon.Captions, "Subtitle appearance", "", onOpenSubtitleStyle)
-            SheetActionSummaryRow(AlphaIcon.Lock, "Lock screen", "", onLock)
-            if (onPrevious != null) {
-                SheetActionSummaryRow(AlphaIcon.Previous, "Previous episode", "", onPrevious)
-            }
-            if (onCopyDiagnostics != null) {
-                SheetActionSummaryRow(AlphaIcon.Info, "Copy playback diagnostics", "", onCopyDiagnostics)
             }
         }
     }
@@ -1804,8 +1837,8 @@ private fun StudioPanel(index: Int, count: Int, content: @Composable () -> Unit)
         Modifier.fillMaxWidth()
             .clip(stillGroupedItemShape(index, count))
             .background(LocalStillPalette.current.surface)
-            .padding(horizontal = 12.dp, vertical = 9.dp),
-        verticalArrangement = Arrangement.spacedBy(5.dp),
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         content()
     }
@@ -1818,7 +1851,7 @@ internal fun SubtitleStudioControls(style: SubtitleStyleConfig, onChange: (Subti
     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
         StudioSection("Style presets") {
             StudioPanel(0, 1) {
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     SubtitleStudioPreset.entries.forEach { preset ->
                         val applied = preset.style.copy(autoPairForcedSigns = style.autoPairForcedSigns, delayMs = style.delayMs)
                         SheetPillButton(preset.label, selected = style == applied) { onChange(applied) }
@@ -1839,25 +1872,31 @@ internal fun SubtitleStudioControls(style: SubtitleStyleConfig, onChange: (Subti
                     SubtitleStudioSlider("Bottom margin", style.bottomMargin, 0f..0.25f) { onChange(style.copy(bottomMargin = it)) }
                 }
                 StudioPanel(3, 5) {
-                    BasicText("Text color", style = TextStyle(color = palette.ink, fontSize = 14.sp))
+                    BasicText("Text color", style = TextStyle(fontFamily = StillTitleFont, color = palette.ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold))
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         SubtitleColorPreset.entries.forEach { color ->
+                            val swatchColor = Color(color.argb)
+                            val isSelected = style.color == color
+                            val swatchShape = if (isSelected) RoundedCornerShape(11.dp) else CircleShape
                             Box(
                                 Modifier.size(48.dp)
-                                    .semantics { contentDescription = color.label; selected = style.color == color }
+                                    .semantics { contentDescription = color.label; selected = isSelected }
                                     .clickable(role = Role.RadioButton) { onChange(style.copy(color = color)) },
                                 contentAlignment = Alignment.Center,
                             ) {
-                                Box(Modifier.size(36.dp).clip(CircleShape).background(Color(color.argb)),
-                                    contentAlignment = Alignment.Center) {
-                                    if (style.color == color) StillIcon(AlphaIcon.Check, alphaOnAccent, Modifier.size(18.dp))
+                                Box(
+                                    Modifier.size(34.dp).clip(swatchShape).background(swatchColor)
+                                        .border(if (isSelected) 2.dp else 1.dp, if (isSelected) palette.ink else palette.borderStrong, swatchShape),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    if (isSelected) StillIcon(AlphaIcon.Check, resolveAccessibleOnAccent(swatchColor), Modifier.size(17.dp))
                                 }
                             }
                         }
                     }
                 }
                 StudioPanel(4, 5) {
-                    BasicText("Edge treatment", style = TextStyle(color = palette.ink, fontSize = 14.sp))
+                    BasicText("Edge treatment", style = TextStyle(fontFamily = StillTitleFont, color = palette.ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold))
                     StillSegmentedGroup(
                         options = SubtitleEdgePreset.entries.filter { it != SubtitleEdgePreset.BackgroundBox },
                         selected = style.edge,
@@ -1870,19 +1909,41 @@ internal fun SubtitleStudioControls(style: SubtitleStyleConfig, onChange: (Subti
 
         StudioSection("Tracks & synchronization") {
             Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                StillSwitchRow(
-                    "Auto-pair forced signs", checked = style.autoPairForcedSigns,
-                    subtitle = "Pairs signs with dialogue in Spyou-MPV",
-                    onCheckedChange = { onChange(style.copy(autoPairForcedSigns = it)) },
-                )
-                StillSwitchRow("Override ASS styles", checked = style.overrideAssStyles,
-                    onCheckedChange = { onChange(style.copy(overrideAssStyles = it)) })
+                StudioPanel(0, 3) {
+                    StillSwitchRow(
+                        "Auto-pair forced signs", checked = style.autoPairForcedSigns,
+                        subtitle = "Pairs signs with dialogue in Spyou-MPV",
+                        grouped = true,
+                        onCheckedChange = { onChange(style.copy(autoPairForcedSigns = it)) },
+                    )
+                }
+                StudioPanel(1, 3) {
+                    StillSwitchRow(
+                        "Override ASS styles",
+                        checked = style.overrideAssStyles,
+                        grouped = true,
+                        onCheckedChange = { onChange(style.copy(overrideAssStyles = it)) },
+                    )
+                }
                 StudioPanel(2, 3) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        BasicText("Delay\n${style.delayMs} ms", Modifier.weight(1f),
-                            style = TextStyle(color = palette.ink, fontSize = 14.sp))
-                        SheetPillButton("−50 ms", false) { onChange(style.copy(delayMs = (style.delayMs - 50).coerceAtLeast(-5000))) }
-                        SheetPillButton("+50 ms", false) { onChange(style.copy(delayMs = (style.delayMs + 50).coerceAtMost(5000))) }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                            BasicText("Delay", style = TextStyle(fontFamily = StillTitleFont, color = palette.ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold))
+                            BasicText(
+                                "${style.delayMs} ms",
+                                style = TextStyle(fontFamily = StillTitleFont, color = palette.accent, fontSize = 12.5.sp, fontWeight = FontWeight.Bold, fontFeatureSettings = "tnum"),
+                            )
+                        }
+                        SheetPillButton(
+                            "−50 ms",
+                            false,
+                            shape = RoundedCornerShape(topStart = 22.dp, bottomStart = 22.dp, topEnd = 8.dp, bottomEnd = 8.dp),
+                        ) { onChange(style.copy(delayMs = (style.delayMs - 50).coerceAtLeast(-5000))) }
+                        SheetPillButton(
+                            "+50 ms",
+                            false,
+                            shape = RoundedCornerShape(topStart = 8.dp, bottomStart = 8.dp, topEnd = 22.dp, bottomEnd = 22.dp),
+                        ) { onChange(style.copy(delayMs = (style.delayMs + 50).coerceAtMost(5000))) }
                     }
                 }
             }
@@ -1899,8 +1960,8 @@ private fun SubtitleStudioSlider(
 ) {
     val palette = LocalStillPalette.current
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-        BasicText(label, style = TextStyle(color = palette.ink, fontSize = 14.sp))
-        BasicText("${(value * 100).roundToInt()}%", style = TextStyle(color = palette.accent, fontSize = 13.sp))
+        BasicText(label, style = TextStyle(fontFamily = StillTitleFont, color = palette.ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold))
+        BasicText("${(value * 100).roundToInt()}%", style = TextStyle(fontFamily = StillTitleFont, color = palette.accent, fontSize = 13.sp, fontWeight = FontWeight.Bold, fontFeatureSettings = "tnum"))
     }
     StillExpressiveSlider(
         value = value,
@@ -1915,21 +1976,24 @@ private fun SheetActionSummaryRow(
     icon: AlphaIcon,
     title: String,
     value: String,
+    index: Int = 0,
+    count: Int = 1,
     onClick: () -> Unit,
 ) {
-    StillTonalActionRow(title, value, icon, minHeight = 54.dp, onClick = onClick)
+    StillTonalActionRow(title, value, icon, index = index, count = count, minHeight = 54.dp, onClick = onClick)
 }
 
 @Composable
 internal fun PlayerQualitySheet(
     snapshot: PlayerPlaybackSnapshot,
-    blur: Boolean,
+    @Suppress("UNUSED_PARAMETER") blur: Boolean,
     onSelectAuto: () -> Unit,
     onSelectQuality: (PlayerQualityOption) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val palette = LocalStillPalette.current
     val anyManualSelected = snapshot.qualityOptions.any { it.selected }
+    val totalCount = 1 + snapshot.qualityOptions.size
     PlayerSheet(onDismiss = onDismiss) {
         SheetHeader("Video quality", onDismiss)
         Column(
@@ -1937,21 +2001,25 @@ internal fun PlayerQualitySheet(
                 .fillMaxWidth()
                 .weight(1f, fill = false)
                 .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
         ) {
             TrackOptionRow(
                 label = "Auto",
                 detail = "Adaptive bitrate based on connection",
                 selected = !anyManualSelected,
+                leadingIcon = AlphaIcon.HighQuality,
+                index = 0,
+                count = totalCount,
                 onClick = onSelectAuto,
             )
             if (snapshot.qualityOptions.isEmpty()) {
                 BasicText(
                     text = "Only one stream quality is available for this video.",
                     modifier = Modifier.padding(vertical = 12.dp),
-                    style = TextStyle(color = palette.muted, fontSize = 13.5.sp),
+                    style = StillTextStyles.description.copy(color = palette.muted, fontSize = 13.5.sp),
                 )
             } else {
-                snapshot.qualityOptions.forEach { option ->
+                snapshot.qualityOptions.forEachIndexed { idx, option ->
                     val detail = listOfNotNull(
                         option.heightPx.takeIf { it > 0 }?.let { "${it}p" },
                         option.bitrateBps.takeIf { it > 0 }?.let { "${it / 1000} kbps" },
@@ -1960,6 +2028,9 @@ internal fun PlayerQualitySheet(
                         label = option.label,
                         detail = detail,
                         selected = option.selected,
+                        leadingIcon = AlphaIcon.HighQuality,
+                        index = idx + 1,
+                        count = totalCount,
                         onClick = { onSelectQuality(option) },
                     )
                 }
@@ -1973,11 +2044,12 @@ internal fun PlayerEngineSheet(
     activeEngine: PlayerEngineKind,
     decoderName: String?,
     mpvAvailable: Boolean,
-    blur: Boolean,
+    @Suppress("UNUSED_PARAMETER") blur: Boolean,
     onSelectEngine: (PlayerEngineKind) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val palette = LocalStillPalette.current
+    val totalCount = if (mpvAvailable) 2 else 1
     PlayerSheet(onDismiss = onDismiss) {
         SheetHeader("Playback engine", onDismiss)
         Column(
@@ -1985,12 +2057,16 @@ internal fun PlayerEngineSheet(
                 .fillMaxWidth()
                 .weight(1f, fill = false)
                 .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
         ) {
             TrackOptionRow(
                 label = PlayerEngineKind.Media3.label,
                 detail = decoderName?.takeIf { activeEngine == PlayerEngineKind.Media3 }
                     ?: "Default hardware-accelerated player",
                 selected = activeEngine == PlayerEngineKind.Media3,
+                leadingIcon = AlphaIcon.Tune,
+                index = 0,
+                count = totalCount,
                 onClick = { onSelectEngine(PlayerEngineKind.Media3) },
             )
             if (mpvAvailable) {
@@ -1999,13 +2075,16 @@ internal fun PlayerEngineSheet(
                     detail = decoderName?.takeIf { activeEngine == PlayerEngineKind.LibMpv }
                         ?: "Spyou-MPV backend for ASS and MKV playback",
                     selected = activeEngine == PlayerEngineKind.LibMpv,
+                    leadingIcon = AlphaIcon.Tune,
+                    index = 1,
+                    count = totalCount,
                     onClick = { onSelectEngine(PlayerEngineKind.LibMpv) },
                 )
             } else {
                 BasicText(
                     text = "Native libmpv compatibility engine is not packaged in this build.",
                     modifier = Modifier.padding(top = 10.dp),
-                    style = TextStyle(color = palette.muted, fontSize = 12.5.sp),
+                    style = StillTextStyles.description.copy(color = palette.muted, fontSize = 12.5.sp),
                 )
             }
         }

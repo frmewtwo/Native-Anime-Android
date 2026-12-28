@@ -1,5 +1,6 @@
 package dev.nativeanime.alpha
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -13,6 +14,7 @@ import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -36,31 +38,24 @@ internal fun SourceSelectorSheet(
     val availableProviders = sources.mapTo(HashSet()) { it.providerId }
     val unresolved = providers.filter { it.first !in availableProviders }
 
-    PlayerSheet(onDismiss = onDismiss) {
-        Row(
-            Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Column(Modifier.weight(1f)) {
-                BasicText(
-                    "Sources",
-                    style = TextStyle(color = palette.ink, fontFamily = StillTitleFont, fontSize = 24.sp, fontWeight = FontWeight.Bold),
-                )
-                if (loading) {
-                    BasicText("Finding sources…", style = TextStyle(color = palette.muted, fontSize = 13.sp))
-                }
-            }
-            StillChip(label = "Retry", selected = false, onClick = onRetry)
-            StillChip(label = "Close", selected = false, onClick = onDismiss)
-        }
-
+    StillSheet(
+        onDismiss = onDismiss,
+        eyebrow = if (loading) "Finding sources…" else "Playback",
+        title = "Sources",
+    ) {
         if (sources.isEmpty() && unresolved.isEmpty() && !loading) {
-            BasicText(
-                "No compatible source found.",
-                style = TextStyle(color = palette.muted, fontSize = 14.sp),
-                modifier = Modifier.padding(vertical = 12.dp),
+            StillStatusCard(
+                title = "No compatible source found",
+                subtitle = "Retry discovery or check your installed extensions.",
+                actionLabel = "Retry",
+                onAction = onRetry,
+                tone = StillStatusTone.Empty,
+                icon = AlphaIcon.Layers,
             )
+        } else {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                StillChip(label = "Retry", selected = false, onClick = onRetry)
+            }
         }
 
         LazyColumn(
@@ -85,7 +80,12 @@ internal fun SourceSelectorSheet(
                     onClick = { onSelect(source) },
                 )
             }
-            items(unresolved, key = { "provider:${it.first}" }) { (id, name) ->
+            if (unresolved.isNotEmpty()) {
+                item("unresolved-gap") {
+                    androidx.compose.foundation.layout.Spacer(Modifier.padding(top = 6.dp))
+                }
+            }
+            itemsIndexed(unresolved, key = { _, it -> "provider:${it.first}" }) { index, (id, name) ->
                 val outcome = outcomes[id]
                 val status = when {
                     outcome == null && loading -> "Checking availability…"
@@ -97,7 +97,12 @@ internal fun SourceSelectorSheet(
                     else -> "No playable source"
                 }
                 Row(
-                    Modifier.fillMaxWidth().heightIn(min = 54.dp).padding(horizontal = 14.dp, vertical = 6.dp),
+                    Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 58.dp)
+                        .clip(stillGroupedItemShape(index, unresolved.size))
+                        .background(palette.surface)
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -117,10 +122,10 @@ private fun SourceRowLabel(title: String, detail: String, modifier: Modifier) {
     Column(modifier, verticalArrangement = Arrangement.spacedBy(2.dp)) {
         BasicText(
             title,
-            style = TextStyle(color = palette.ink, fontSize = 15.sp, fontWeight = FontWeight.Medium),
+            style = TextStyle(fontFamily = StillTitleFont, color = palette.ink, fontSize = 15.sp, fontWeight = FontWeight.Bold),
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
         )
-        BasicText(detail, style = TextStyle(color = palette.muted, fontSize = 12.sp), maxLines = 2)
+        BasicText(detail, style = StillTextStyles.description.copy(color = palette.muted), maxLines = 2)
     }
 }

@@ -1,119 +1,33 @@
 package dev.nativeanime.alpha
 
-import android.content.res.Configuration
-import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
-import androidx.compose.foundation.layout.displayCutoutPadding
-import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawingPadding
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
-internal fun playerSheetWidth(screenWidth: Dp): Dp = (screenWidth * 0.48f).coerceIn(300.dp, 380.dp)
+internal fun playerSheetWidth(screenWidth: Dp): Dp = (screenWidth * 0.48f).coerceIn(300.dp, 410.dp)
 
 /**
- * In-composition adaptive player overlay sheet (no separate Android Dialog window).
+ * In-composition adaptive player overlay sheet delegating to the unified [StillSheet].
  * Prevents competing window focus, immersive system-bar loops, and horizontal jumping.
- * - Landscape: stable right-side panel (280-380dp wide), full height; child owns scrolling.
- * - Portrait: compact bottom sheet (<= 85% screen height), rounded top corners; child owns scrolling.
+ * - Landscape: stable right-side panel (300–410dp wide), full height; child owns scrolling.
+ * - Portrait: compact bottom sheet (<= 85% screen height), 28dp rounded top corners; child owns scrolling.
  */
 @Composable
 internal fun PlayerSheet(
     onDismiss: () -> Unit,
     portraitHeightFraction: Float = 0.85f,
-    scrimAlpha: Float = 0.4f,
+    scrimAlpha: Float = 0.42f,
+    eyebrow: String? = null,
+    title: String? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    val palette = LocalStillPalette.current
-    val config = LocalConfiguration.current
-    val isLandscape = config.orientation == Configuration.ORIENTATION_LANDSCAPE ||
-        config.screenWidthDp > config.screenHeightDp
-    val surfaceColor = palette.sheetFallbackBg.copy(alpha = 1f)
-
-    BackHandler(onBack = onDismiss)
-
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color.Black.copy(alpha = scrimAlpha))
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = onDismiss,
-            ),
-        contentAlignment = if (isLandscape) Alignment.CenterEnd else Alignment.BottomCenter,
-    ) {
-        if (isLandscape) {
-            val panelShape = RoundedCornerShape(topStart = 26.dp, bottomStart = 26.dp)
-            val maxPanelWidth = playerSheetWidth(config.screenWidthDp.dp)
-            Column(
-                modifier = Modifier
-                    .fillMaxHeight()
-                    .widthIn(min = 280.dp, max = maxPanelWidth)
-                    .safeDrawingPadding()
-                    .displayCutoutPadding()
-                    .clip(panelShape)
-                    .background(surfaceColor, panelShape)
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        onClick = {},
-                    )
-                    .padding(horizontal = 20.dp, vertical = 18.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-                content = content,
-            )
-        } else {
-            val sheetShape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
-            val maxSheetHeight = (config.screenHeightDp * portraitHeightFraction).dp.coerceAtLeast(240.dp)
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = maxSheetHeight)
-                    .clip(sheetShape)
-                    .background(surfaceColor, sheetShape)
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        onClick = {},
-                    )
-                    .navigationBarsPadding()
-                    .padding(horizontal = 20.dp, vertical = 14.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.CenterHorizontally)
-                        .padding(bottom = 2.dp)
-                        .width(36.dp)
-                        .height(4.dp)
-                        .clip(RoundedCornerShape(2.dp))
-                        .background(palette.sheetHandle),
-                )
-                content()
-            }
-        }
-    }
+    StillSheet(
+        onDismiss = onDismiss,
+        eyebrow = eyebrow,
+        title = title,
+        portraitHeightFraction = portraitHeightFraction,
+        scrimAlpha = scrimAlpha,
+        content = content,
+    )
 }

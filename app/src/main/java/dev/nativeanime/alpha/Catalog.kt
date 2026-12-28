@@ -9,11 +9,13 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.ExperimentalSharedTransitionApi
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
@@ -31,6 +33,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -76,6 +79,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -94,10 +98,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -110,7 +116,9 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.text.TextStyle
@@ -168,18 +176,20 @@ private enum class DetailsSegment(val label: String) {
     Related("Related"),
 }
 
-@OptIn(ExperimentalSharedTransitionApi::class)
-@Composable
-private fun Modifier.stillSharedPosterBounds(key: Any): Modifier {
-    val sharedScope = LocalSharedTransitionScope.current
-    val animatedScope = LocalNavAnimatedContentScope.current
-    val motion = LocalStillMotionEnabled.current
-    if (!motion || sharedScope == null || animatedScope == null) return this
-    return with(sharedScope) {
-        this@stillSharedPosterBounds.sharedBounds(
-            sharedContentState = rememberSharedContentState(key = key),
-            animatedVisibilityScope = animatedScope,
-        )
+private object SeriesArtCache {
+    data class Entry(val bannerUrl: String?, val coverUrl: String?)
+    private const val MAX_ENTRIES = 64
+    private val map = object : LinkedHashMap<Long, Entry>(MAX_ENTRIES, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, Entry>?): Boolean =
+            size > MAX_ENTRIES
+    }
+
+    @Synchronized
+    fun get(animeId: Long): Entry? = map[animeId]
+
+    @Synchronized
+    fun put(animeId: Long, entry: Entry) {
+        map[animeId] = entry
     }
 }
 
@@ -320,8 +330,6 @@ internal fun CatalogApp(playback: PlaybackSessionModel) {
         }
     }
 
-    val keyboardVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
-
     Box(
         Modifier
             .fillMaxSize()
@@ -329,7 +337,7 @@ internal fun CatalogApp(playback: PlaybackSessionModel) {
     ) {
         CatalogFrameRate {
             CatalogBody(
-                keyboardVisible = keyboardVisible && activePlayback == null,
+                playbackActive = activePlayback != null,
                 motion = themeConfig.expressiveMotion,
                 blur = themeConfig.blurEnabled,
                 animeId = animeId,
@@ -522,7 +530,7 @@ internal fun CatalogApp(playback: PlaybackSessionModel) {
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
 private fun CatalogBody(
-    keyboardVisible: Boolean,
+    playbackActive: Boolean,
     motion: Boolean,
     blur: Boolean,
     animeId: Long?,
@@ -531,55 +539,62 @@ private fun CatalogBody(
     content: @Composable () -> Unit,
 ) {
     val palette = LocalStillPalette.current
-    val navigationVisible = animeId == null && !keyboardVisible
+    val effectiveMotion = LocalStillMotionEnabled.current && motion
     val hazeState = rememberHazeState()
     val density = LocalDensity.current
-    var navHeightPx by remember { mutableIntStateOf(with(density) { 56.dp.roundToPx() }) }
-    val navInsetBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-    val navBottomClearanceDp = if (navigationVisible) {
-        with(density) { navHeightPx.toDp() } + 12.dp + navInsetBottom
-    } else {
-        navInsetBottom
+    val imeInsets = WindowInsets.ime
+    val imeVisible by remember(density, imeInsets) {
+        derivedStateOf { imeInsets.getBottom(density) > with(density) { 48.dp.roundToPx() } }
     }
-    val bottomPadding = navBottomClearanceDp + 16.dp
+    val dockShown = animeId == null && !playbackActive && !imeVisible
+    val dockProgress by animateFloatAsState(
+        targetValue = if (dockShown) 1f else 0f,
+        animationSpec = if (effectiveMotion) tween(durationMillis = if (dockShown) 220 else 160) else tween(0),
+        label = "Floating dock visibility",
+    )
+    var navHeightPx by remember { mutableIntStateOf(with(density) { 64.dp.roundToPx() }) }
+    val navInsetBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val stableBottomPadding = if (animeId == null) {
+        with(density) { navHeightPx.toDp() } + 10.dp + navInsetBottom + 16.dp
+    } else {
+        navInsetBottom + 16.dp
+    }
+    val dockSlidePx = with(density) { 28.dp.toPx() }
     Box(
         Modifier
             .fillMaxSize()
             .background(palette.background)
-            .imePadding()
             .semantics { testTagsAsResourceId = true },
     ) {
         Box(
             Modifier
                 .fillMaxSize()
+                .imePadding()
                 .hazeSource(state = hazeState),
         ) {
             CompositionLocalProvider(
-                LocalCatalogBottomPadding provides bottomPadding,
+                LocalCatalogBottomPadding provides stableBottomPadding,
                 content = content,
             )
         }
-        if (navigationVisible) {
-            val sharedScope = LocalSharedTransitionScope.current
-            val navOverlayModifier = if (sharedScope != null) {
-                with(sharedScope) {
-                    Modifier.renderInSharedTransitionScopeOverlay(zIndexInOverlay = 1f)
-                }
-            } else {
-                Modifier
-            }
+        if (animeId == null && !playbackActive) {
             AlphaNavigation(
                 selected = tab,
-                select = select,
+                select = { if (dockShown) select(it) },
                 motion = motion,
                 hazeState = hazeState,
                 blur = blur,
                 onMeasuredHeight = { navHeightPx = it },
-                modifier = navOverlayModifier
+                modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .navigationBarsPadding()
                     .displayCutoutPadding()
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                    .padding(horizontal = 10.dp, vertical = 10.dp)
+                    .graphicsLayer {
+                        alpha = dockProgress
+                        translationY = (1f - dockProgress) * dockSlidePx
+                    }
+                    .then(if (!dockShown) Modifier.clearAndSetSemantics {} else Modifier),
             )
         }
     }
@@ -953,63 +968,70 @@ private fun HomeHeroShowcase(
             .height(heroHeight)
             .then(swipeModifier),
     ) {
-        AnimatedContent(
-            targetState = activeFeatured,
-            transitionSpec = {
-                if (effectiveMotion) {
-                    fadeIn(tween(260)) togetherWith fadeOut(tween(200))
-                } else {
-                    EnterTransition.None togetherWith ExitTransition.None
-                }
-            },
-            label = "Home hero artwork crossfade",
-        ) { item ->
-            val bannerFailed = failedBanners[item.id] == true
-            val safeBanner = item.bannerImage?.takeIf { !bannerFailed && it.startsWith("https://") }
-            val cover = item.coverImage?.best()
-            val backdrop = enhancements[item.id]?.backdrop
-            val primaryArt = safeBanner ?: cover
-            val enhancementArt = backdrop
-            if (primaryArt == null && enhancementArt == null) {
-                Box(
-                    Modifier
-                        .fillMaxSize()
-                        .background(
-                            Brush.verticalGradient(
-                                0f to palette.surfaceHighest,
-                                1f to palette.background,
-                            ),
-                        ),
-                )
-            } else {
-                LayeredArtwork(
-                    base = primaryArt,
-                    enhancement = enhancementArt,
-                    modifier = Modifier.fillMaxSize(),
-                    baseScale = ContentScale.Crop,
-                    baseAlignment = Alignment.TopCenter,
-                    onBaseError = {
-                        if (safeBanner != null) failedBanners[item.id] = true
-                    },
-                )
-            }
-        }
-
-        // Top status bar scrim + smooth lower vignette blending seamlessly into palette.background.
+        val artworkHeightFraction = if (isLandscape) 0.83f else 0.72f
         Box(
-            Modifier
-                .matchParentSize()
-                .background(
-                    Brush.verticalGradient(
-                        0f to Color(0xBA090D0F),
-                        0.18f to Color(0x52090D0F),
-                        0.38f to Color.Transparent,
-                        0.58f to palette.background.copy(alpha = 0.42f),
-                        0.78f to palette.background.copy(alpha = 0.86f),
-                        1f to palette.background,
+            modifier = Modifier
+                .fillMaxWidth()
+                .fillMaxHeight(artworkHeightFraction)
+                .align(Alignment.TopCenter),
+        ) {
+            AnimatedContent(
+                targetState = activeFeatured,
+                transitionSpec = {
+                    if (effectiveMotion) {
+                        fadeIn(tween(260)) togetherWith fadeOut(tween(200))
+                    } else {
+                        EnterTransition.None togetherWith ExitTransition.None
+                    }
+                },
+                label = "Home hero artwork crossfade",
+            ) { item ->
+                val bannerFailed = failedBanners[item.id] == true
+                val safeBanner = item.bannerImage?.takeIf { !bannerFailed && it.startsWith("https://") }
+                val cover = item.coverImage?.best()
+                val backdrop = enhancements[item.id]?.backdrop
+                val primaryArt = safeBanner ?: cover
+                val enhancementArt = backdrop
+                if (primaryArt == null && enhancementArt == null) {
+                    Box(
+                        Modifier
+                            .fillMaxSize()
+                            .background(
+                                Brush.verticalGradient(
+                                    0f to palette.surfaceHighest,
+                                    1f to palette.background,
+                                ),
+                            ),
+                    )
+                } else {
+                    LayeredArtwork(
+                        base = primaryArt,
+                        enhancement = enhancementArt,
+                        modifier = Modifier.fillMaxSize(),
+                        baseScale = ContentScale.Crop,
+                        baseAlignment = Alignment.TopCenter,
+                        onBaseError = {
+                            if (safeBanner != null) failedBanners[item.id] = true
+                        },
+                    )
+                }
+            }
+
+            // Reference top scrim + artwork bottom fade starting at 60% of artwork bounds into canvas.
+            Box(
+                Modifier
+                    .matchParentSize()
+                    .background(
+                        Brush.verticalGradient(
+                            0f to Color(0xB010181B),
+                            0.23f to Color(0x1210181B),
+                            0.42f to Color.Transparent,
+                            0.60f to Color.Transparent,
+                            1f to palette.background,
+                        ),
                     ),
-                ),
-        )
+            )
+        }
 
         // Stationary brand bar — never moves horizontally when swiping hero slides.
         HomeBrandHeader(
@@ -1020,16 +1042,16 @@ private fun HomeHeroShowcase(
                 .fillMaxWidth()
                 .statusBarsPadding()
                 .displayCutoutPadding()
-                .padding(start = 20.dp, end = 12.dp, top = 8.dp)
+                .padding(start = 20.dp, end = 20.dp, top = if (isLandscape) 12.dp else 18.dp)
                 .align(Alignment.TopStart),
         )
 
-        // Anchor the title, metadata and actions at the lower start of the artwork.
+        // Anchor the title, metadata, actions and bottom-right pager at the lower edge.
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .align(Alignment.BottomStart)
-                .padding(start = 20.dp, end = 20.dp, bottom = 14.dp),
+                .padding(start = 20.dp, end = 20.dp, bottom = 15.dp),
             horizontalAlignment = Alignment.Start,
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
@@ -1061,15 +1083,17 @@ private fun HomeHeroShowcase(
                         logoModifier = Modifier.fillMaxWidth(.72f).height(62.dp),
                         contentAlignment = Alignment.CenterStart,
                     ) { title ->
+                        val responsiveHeroSize = (screen.screenWidthDp * 0.095f).coerceIn(32f, 52f)
+                        val heroFontSize = if (isLandscape) (screen.screenWidthDp * 0.05f).coerceIn(32f, 44f) else responsiveHeroSize
                         BasicText(
                             text = title,
                             style = TextStyle(
                                 color = palette.ink,
-                                fontSize = if (isLandscape) 36.sp else 41.sp,
+                                fontSize = heroFontSize.sp,
                                 fontFamily = StillTitleFont,
-                                fontWeight = FontWeight.ExtraBold,
-                                letterSpacing = (-1.2).sp,
-                                lineHeight = if (isLandscape) 38.sp else 44.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = (-heroFontSize * 0.05f).sp,
+                                lineHeight = (heroFontSize * 1.02f).sp,
                             ),
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
@@ -1080,7 +1104,9 @@ private fun HomeHeroShowcase(
                             text = metadata,
                             style = TextStyle(
                                 color = palette.muted,
-                                fontSize = 13.sp,
+                                fontFamily = StillTitleFont,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Normal,
                             ),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -1090,45 +1116,33 @@ private fun HomeHeroShowcase(
             }
 
             val canWatch = activeFeatured.status?.equals("NOT_YET_RELEASED", ignoreCase = true) != true
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(3.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (canWatch) {
-                    StillSplitButton(
-                        text = activeWatchLabel,
-                        glyph = AlphaIcon.Play,
-                        primary = true,
-                        solo = false,
-                        onClick = { watch(activeFeatured.id, activeResume?.episodeKey) },
-                    )
-                }
-                StillSplitButton(
-                    text = "Details",
-                    glyph = AlphaIcon.Right,
-                    primary = !canWatch,
-                    solo = !canWatch,
-                    trailingIcon = true,
-                    onClick = { open(activeFeatured.id) },
-                )
-            }
-
-            if (featuredList.size > 1) {
+            val inlinePager = featuredList.size > 1 && screen.screenWidthDp >= 340
+            val pagerRow: @Composable () -> Unit = {
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(0.dp),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     repeat(featuredList.size) { index ->
                         val active = safeIndex == index
                         val dotWidth by animateDpAsState(
-                            targetValue = if (active) 18.dp else 6.dp,
-                            animationSpec = if (effectiveMotion) StillMotion.dpSpatial else tween(0),
+                            targetValue = if (active) 16.dp else 6.dp,
+                            animationSpec = if (effectiveMotion) StillMotion.paginationDp else tween(0),
                             label = "Hero indicator width",
                         )
+                        val slotWidth = if (active) 24.dp else 17.dp
                         Box(
-                            Modifier.size(48.dp)
-                                .semantics { contentDescription = "Featured title ${index + 1}" }
-                                .clickable(role = Role.Tab) {
+                            Modifier
+                                .width(slotWidth)
+                                .height(48.dp)
+                                .semantics {
+                                    contentDescription = "Featured title ${index + 1}"
+                                    selected = active
+                                }
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                    role = Role.Tab,
+                                ) {
                                     if (safeIndex != index) {
                                         if (hapticsEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                         activeIndex = index
@@ -1137,10 +1151,58 @@ private fun HomeHeroShowcase(
                             contentAlignment = Alignment.Center,
                         ) {
                             Box(
-                                Modifier.size(dotWidth, 5.dp).clip(CircleShape)
+                                Modifier
+                                    .size(dotWidth, 6.dp)
+                                    .clip(RoundedCornerShape(10.dp))
                                     .background(if (active) palette.accent else palette.subtle.copy(alpha = 0.55f)),
                             )
                         }
+                    }
+                }
+            }
+            val actionButtons: @Composable () -> Unit = {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (canWatch) {
+                        StillSplitButton(
+                            text = activeWatchLabel,
+                            glyph = AlphaIcon.Play,
+                            primary = true,
+                            solo = false,
+                            onClick = { watch(activeFeatured.id, activeResume?.episodeKey) },
+                        )
+                    }
+                    StillSplitButton(
+                        text = "Details",
+                        glyph = AlphaIcon.Right,
+                        primary = !canWatch,
+                        solo = !canWatch,
+                        trailingIcon = true,
+                        onClick = { open(activeFeatured.id) },
+                    )
+                }
+            }
+
+            if (inlinePager) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    actionButtons()
+                    pagerRow()
+                }
+            } else {
+                actionButtons()
+                if (featuredList.size > 1) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        pagerRow()
                     }
                 }
             }
@@ -1171,9 +1233,10 @@ private fun HomeBrandHeader(
                 text = "still.",
                 style = TextStyle(
                     color = Color(0xFFF2F4F1),
-                    fontSize = 27.sp,
+                    fontSize = 29.sp,
                     fontFamily = StillTitleFont,
                     fontWeight = FontWeight.ExtraBold,
+                    letterSpacing = (-2.3).sp,
                 ),
             )
         }
@@ -1195,9 +1258,9 @@ private fun HomeBrandHeader(
             StillIconButton(
                 description = "Search anime",
                 onClick = onSearch,
-                size = 44.dp,
+                size = 46.dp,
                 border = false,
-                containerColor = palette.surface.copy(alpha = 0.82f),
+                containerColor = if (palette.isDark) Color(0xB5102229) else palette.surface.copy(alpha = 0.82f),
             ) {
                 StillIcon(AlphaIcon.Search, Color.White, Modifier.size(20.dp))
             }
@@ -1213,11 +1276,14 @@ private fun ContinueWatchingShelf(
     onDetails: (EpisodeProgress) -> Unit,
 ) {
     val palette = LocalStillPalette.current
-    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        StillSectionHeader("Continue watching", Modifier.padding(horizontal = 20.dp))
+    val themeConfig = LocalStillThemeConfig.current
+    val portraitMode = themeConfig.posterLayout == PosterLayoutMode.Portrait
+    val context = LocalContext.current
+    Column(verticalArrangement = Arrangement.spacedBy(13.dp)) {
+        StillSectionHeader("Continue watching", Modifier.padding(horizontal = 16.dp))
         LazyRow(
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            contentPadding = PaddingValues(horizontal = 20.dp),
+            horizontalArrangement = Arrangement.spacedBy(11.dp),
+            contentPadding = PaddingValues(horizontal = 16.dp),
         ) {
             items(items, key = { it.animeId?.let { id -> "cw-$id" } ?: it.episodeKey }, contentType = { "continue" }) { entry ->
                 val progress = if (entry.durationMs > 0L) {
@@ -1233,39 +1299,86 @@ private fun ContinueWatchingShelf(
                     "Resume from ${formatPlayerTime(entry.positionMs)}"
                 }
                 val sub = if (episodeNum != null) "E$episodeNum · $timeLabel" else timeLabel
-                var artUrl by remember(entry.animeId) { mutableStateOf<String?>(null) }
+                val cachedEntry = remember(entry.animeId) { entry.animeId?.let(SeriesArtCache::get) }
+                var artEntry by remember(entry.animeId) { mutableStateOf(cachedEntry) }
                 LaunchedEffect(entry.animeId) {
                     val animeId = entry.animeId ?: return@LaunchedEffect
-                    val details = catalogCall { loadAnime(animeId.toUInt()) }
-                    artUrl = details?.bannerImage?.takeIf { it.startsWith("https://") }
-                        ?: details?.coverImage?.best()
+                    val existing = SeriesArtCache.get(animeId)
+                    if (existing != null) {
+                        artEntry = existing
+                        return@LaunchedEffect
+                    }
+                    val details = catalogCall { loadAnime(animeId.toUInt()) } ?: return@LaunchedEffect
+                    val loaded = SeriesArtCache.Entry(
+                        bannerUrl = details.bannerImage?.takeIf { it.startsWith("https://") },
+                        coverUrl = details.coverImage?.best(),
+                    )
+                    SeriesArtCache.put(animeId, loaded)
+                    artEntry = loaded
                 }
+                val artUrl = if (portraitMode) {
+                    artEntry?.coverUrl ?: artEntry?.bannerUrl
+                } else {
+                    artEntry?.bannerUrl ?: artEntry?.coverUrl
+                }
+                val hasTrueLandscape = artEntry?.bannerUrl != null
+                val cardWidth = if (portraitMode) 128.dp else 238.dp
                 val interaction = remember { MutableInteractionSource() }
+                val pressed by interaction.collectIsPressedAsState()
+                val cwCorner by animateDpAsState(
+                    targetValue = if (pressed) 18.dp else if (portraitMode) 20.dp else 24.dp,
+                    animationSpec = if (LocalStillMotionEnabled.current) StillMotion.dpMorph else tween(0),
+                    label = "Continue watching card corner",
+                )
                 Column(
                     Modifier
-                        .width(244.dp)
+                        .width(cardWidth)
                         .clickable(
                             enabled = entry.animeId != null,
                             interactionSource = interaction,
                             indication = null,
                             role = Role.Button,
                         ) { onResume(entry) },
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     Box(
                         Modifier
                             .fillMaxWidth()
-                            .height(137.dp)
-                            .clip(RoundedCornerShape(22.dp))
-                            .background(palette.surfaceHigh),
+                            .then(
+                                if (portraitMode) Modifier.height(176.dp) else Modifier.aspectRatio(16f / 9f),
+                            )
+                            .clip(RoundedCornerShape(cwCorner))
+                            .background(lerp(palette.surfaceHigh, palette.accent, 0.08f)),
                     ) {
                         if (artUrl != null) {
-                            AsyncImage(
-                                model = artUrl,
-                                contentDescription = null,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier.matchParentSize(),
-                            )
+                            if (portraitMode || hasTrueLandscape) {
+                                AsyncImage(
+                                    model = ImageRequest.Builder(context)
+                                        .data(artUrl)
+                                        .memoryCacheKey(artUrl)
+                                        .diskCacheKey(artUrl)
+                                        .build(),
+                                    contentDescription = null,
+                                    contentScale = ContentScale.Crop,
+                                    alignment = Alignment.TopCenter,
+                                    modifier = Modifier.matchParentSize(),
+                                )
+                            } else {
+                                // Clean flat tonal plate + uncropped cover art (never a darkened duplicate behind itself).
+                                AsyncImage(
+                                    model = ImageRequest.Builder(context)
+                                        .data(artUrl)
+                                        .memoryCacheKey(artUrl)
+                                        .diskCacheKey(artUrl)
+                                        .build(),
+                                    contentDescription = null,
+                                    contentScale = ContentScale.Fit,
+                                    alignment = Alignment.Center,
+                                    modifier = Modifier.matchParentSize().padding(vertical = 8.dp, horizontal = 12.dp),
+                                )
+                            }
+                        } else {
+                            TonalPlateMonogram(entry.title.ifBlank { entry.episodeKey }, Modifier.matchParentSize())
                         }
                         Box(
                             Modifier
@@ -1273,8 +1386,8 @@ private fun ContinueWatchingShelf(
                                 .background(
                                     Brush.verticalGradient(
                                         0f to Color.Transparent,
-                                        0.55f to Color.Transparent,
-                                        1f to Color(0xCC090D0F),
+                                        0.45f to Color.Transparent,
+                                        1f to Color(0xB8060C10),
                                     ),
                                 ),
                         )
@@ -1282,49 +1395,56 @@ private fun ContinueWatchingShelf(
                             Box(
                                 Modifier
                                     .align(Alignment.TopStart)
-                                    .padding(8.dp)
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(Color(0xB8090D0F))
-                                    .padding(horizontal = 7.dp, vertical = 3.dp),
+                                    .padding(start = 10.dp, top = 10.dp)
+                                    .clip(RoundedCornerShape(20.dp))
+                                    .background(Color(0xB810191D))
+                                    .padding(horizontal = 9.dp, vertical = 5.dp),
                             ) {
                                 BasicText(
                                     text = "EP $episodeNum",
-                                    style = TextStyle(color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
+                                    style = TextStyle(color = Color(0xFFEFF4EE), fontFamily = StillTitleFont, fontSize = 10.sp, fontWeight = FontWeight.Bold),
                                 )
                             }
                         }
                         Box(
                             Modifier
                                 .align(Alignment.BottomStart)
-                                .padding(10.dp)
+                                .padding(start = 12.dp, bottom = 23.dp)
                                 .size(38.dp)
                                 .clip(CircleShape)
-                                .background(palette.accent),
+                                .background(if (palette.isDark) Color(0xFFE4F1E8) else palette.accent),
                             contentAlignment = Alignment.Center,
                         ) {
-                            StillIcon(AlphaIcon.Play, palette.onAccent, Modifier.size(18.dp))
+                            StillIcon(
+                                AlphaIcon.Play,
+                                if (palette.isDark) Color(0xFF132E29) else palette.onAccent,
+                                Modifier.size(18.dp),
+                            )
                         }
                         if (progress > 0f) {
                             Box(
                                 Modifier
-                                    .align(Alignment.BottomStart)
+                                    .align(Alignment.BottomCenter)
                                     .fillMaxWidth()
-                                    .height(3.dp)
-                                    .background(Color.White.copy(alpha = 0.22f)),
+                                    .padding(start = 12.dp, end = 12.dp, bottom = 10.dp)
+                                    .height(5.dp)
+                                    .clip(CircleShape)
+                                    .background(Color.White.copy(alpha = 0.212f)),
                             ) {
                                 Box(
                                     Modifier
                                         .fillMaxWidth(progress)
-                                        .height(3.dp)
+                                        .height(5.dp)
+                                        .clip(CircleShape)
                                         .background(palette.accent),
                                 )
                             }
                         }
                     }
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             val logo = entry.animeId?.let(posters::cachedTitle)
@@ -1335,7 +1455,18 @@ private fun ContinueWatchingShelf(
                                 logoModifier = Modifier.fillMaxWidth().height(26.dp),
                                 surface = TitleArtworkSurface.Featured,
                             ) {
-                                Label(episodeTitle, size = 14, weight = FontWeight.SemiBold, maxLines = 1)
+                                BasicText(
+                                    text = episodeTitle,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    style = TextStyle(
+                                        color = palette.ink,
+                                        fontFamily = StillTitleFont,
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        letterSpacing = (-0.675).sp,
+                                    ),
+                                )
                             }
                             Label(sub, size = 12, muted = true, maxLines = 1)
                         }
@@ -1359,16 +1490,51 @@ private fun ContinueWatchingShelf(
 }
 
 @Composable
+private fun TonalPlateMonogram(title: String, modifier: Modifier = Modifier) {
+    val palette = LocalStillPalette.current
+    val initials = remember(title) {
+        title.trim()
+            .split(Regex("\\s+"))
+            .filter { it.isNotBlank() }
+            .take(2)
+            .mapNotNull { it.firstOrNull()?.uppercaseChar() }
+            .joinToString("")
+            .ifEmpty { "S" }
+    }
+    Box(
+        modifier.background(
+            Brush.linearGradient(
+                0f to lerp(palette.surfaceHigh, palette.accent, 0.14f),
+                1f to lerp(palette.surface, palette.tertiary, 0.08f),
+            ),
+        ),
+        contentAlignment = Alignment.Center,
+    ) {
+        BasicText(
+            text = initials,
+            style = TextStyle(
+                fontFamily = StillTitleFont,
+                color = palette.ink.copy(alpha = 0.28f),
+                fontSize = 34.sp,
+                fontWeight = FontWeight.ExtraBold,
+                letterSpacing = (-1.2).sp,
+            ),
+        )
+    }
+}
+
+@Composable
 private fun WatchlistShelf(
     entries: List<WatchlistEntry>,
     posters: VisiblePosters,
     open: (UInt) -> Unit,
 ) {
-    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        StillSectionHeader("Watchlist", Modifier.padding(horizontal = 20.dp))
+    val palette = LocalStillPalette.current
+    Column(verticalArrangement = Arrangement.spacedBy(13.dp)) {
+        StillSectionHeader("Watchlist", Modifier.padding(horizontal = 16.dp))
         LazyRow(
             horizontalArrangement = Arrangement.spacedBy(11.dp),
-            contentPadding = PaddingValues(horizontal = 20.dp),
+            contentPadding = PaddingValues(horizontal = 16.dp),
         ) {
             items(entries, key = { "wl-${it.animeId}" }, contentType = { "watchlist-poster" }) { item ->
                 val interaction = remember { MutableInteractionSource() }
@@ -1381,14 +1547,13 @@ private fun WatchlistShelf(
                             indication = null,
                             role = Role.Button,
                         ) { open(item.animeId.toUInt()) },
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     Poster(
                         url = item.coverUrl,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(164.dp)
-                            .stillSharedPosterBounds("cw-poster-${item.animeId}"),
+                            .height(164.dp),
                     )
                     HeroTitle(
                         title = item.title,
@@ -1396,7 +1561,18 @@ private fun WatchlistShelf(
                         logoModifier = Modifier.fillMaxWidth().height(30.dp),
                         surface = TitleArtworkSurface.Featured,
                     ) { title ->
-                        Label(title, maxLines = 1, weight = FontWeight.SemiBold)
+                        BasicText(
+                            text = title,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            style = TextStyle(
+                                color = palette.ink,
+                                fontFamily = StillTitleFont,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = (-0.675).sp,
+                            ),
+                        )
                     }
                     val meta = listOfNotNull(
                         item.year?.toString(),
@@ -1409,6 +1585,8 @@ private fun WatchlistShelf(
     }
 }
 
+private val discoveryRailWidths = listOf(260.dp, 180.dp, 238.dp)
+
 @Composable
 private fun Shelf(
     name: String,
@@ -1416,26 +1594,46 @@ private fun Shelf(
     posters: VisiblePosters,
     open: (UInt) -> Unit,
 ) {
+    val palette = LocalStillPalette.current
+    val themeConfig = LocalStillThemeConfig.current
+    val portraitMode = themeConfig.posterLayout == PosterLayoutMode.Portrait
     val unique = remember(entries) { entries.distinctBy { it.id } }
     val list = rememberLazyListState()
     HintDuringScroll(list)
     val context = LocalContext.current
     val density = LocalDensity.current
-    val width = with(density) { 116.dp.roundToPx() }
-    val height = with(density) { 164.dp.roundToPx() }
-    LaunchedEffect(list, unique, posters, width, height) {
+    val portraitWidth = 116.dp
+    val portraitHeight = 164.dp
+    val landscapeHeight = 133.dp
+    val cardHeight = if (portraitMode) portraitHeight else landscapeHeight
+    val cardHeightPx = with(density) { cardHeight.roundToPx() }
+    val cardWidthsPx = remember(density, portraitMode) {
+        if (portraitMode) {
+            listOf(with(density) { portraitWidth.roundToPx() })
+        } else {
+            discoveryRailWidths.map { with(density) { it.roundToPx() } }
+        }
+    }
+    LaunchedEffect(list, unique, posters, cardWidthsPx, cardHeightPx, portraitMode) {
         snapshotFlow { list.layoutInfo.visibleItemsInfo.lastOrNull()?.index }
             .collectLatest { last ->
                 if (last == null) return@collectLatest
                 val loader = SingletonImageLoader.get(context)
                 for (offset in 1..2) {
-                    val next = unique.getOrNull(last + offset) ?: continue
-                    val base = next.coverImage?.forWidth(width)
+                    val idx = last + offset
+                    val next = unique.getOrNull(idx) ?: continue
+                    val targetWidthPx = cardWidthsPx[idx % cardWidthsPx.size]
+                    val banner = next.bannerImage?.takeIf { it.startsWith("https://") }
+                    val base = if (portraitMode) {
+                        next.coverImage?.forWidth(targetWidthPx)
+                    } else {
+                        banner ?: next.coverImage?.forWidth(targetWidthPx)
+                    }
                     if (base != null) {
                         loader.enqueue(
                             ImageRequest.Builder(context)
                                 .data(base)
-                                .size(width, height)
+                                .size(targetWidthPx, cardHeightPx)
                                 .memoryCacheKey(base)
                                 .diskCacheKey(base)
                                 .build(),
@@ -1446,7 +1644,7 @@ private fun Shelf(
                             loader.enqueue(
                                 ImageRequest.Builder(context)
                                     .data(url)
-                                    .size(width, height)
+                                    .size(targetWidthPx, cardHeightPx)
                                     .memoryCacheKey(url)
                                     .diskCacheKey(url)
                                     .build(),
@@ -1456,37 +1654,148 @@ private fun Shelf(
                 }
             }
     }
-    val shelfKey = remember(name) { name.lowercase().replace(Regex("[^a-z0-9]+"), "-").trim('-') }
-    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        StillSectionHeader(name, Modifier.padding(horizontal = 20.dp))
-        if (entries.isEmpty()) Label("No titles available", Modifier.padding(horizontal = 20.dp), muted = true)
+    Column(verticalArrangement = Arrangement.spacedBy(13.dp)) {
+        StillSectionHeader(name, Modifier.padding(horizontal = 16.dp))
+        if (entries.isEmpty()) Label("No titles available", Modifier.padding(horizontal = 16.dp), muted = true)
         LazyRow(
             state = list,
             horizontalArrangement = Arrangement.spacedBy(11.dp),
-            contentPadding = PaddingValues(horizontal = 20.dp),
+            contentPadding = PaddingValues(horizontal = 16.dp),
         ) {
-            items(unique, key = { it.id.toLong() }, contentType = { "poster" }) { anime ->
+            itemsIndexed(
+                unique,
+                key = { _, anime -> anime.id.toLong() },
+                contentType = { _, _ -> if (portraitMode) "discovery-portrait" else "discovery-landscape" },
+            ) { index, anime ->
+                val cardWidth = if (portraitMode) portraitWidth else discoveryRailWidths[index % discoveryRailWidths.size]
+                val cardWidthPx = cardWidthsPx[index % cardWidthsPx.size]
+                val bannerUrl = anime.bannerImage?.takeIf { it.startsWith("https://") }
+                val coverUrl = anime.coverImage?.forWidth(cardWidthPx)
                 val interaction = remember { MutableInteractionSource() }
+                val pressed by interaction.collectIsPressedAsState()
+                val cardCorner by animateDpAsState(
+                    targetValue = if (pressed) 16.dp else if (portraitMode) 20.dp else 24.dp,
+                    animationSpec = if (LocalStillMotionEnabled.current) StillMotion.dpMorph else tween(0),
+                    label = "Discovery card corner",
+                )
                 Column(
                     Modifier
-                        .width(116.dp)
+                        .width(cardWidth)
                         .stillSpringPress(interaction, pressedScale = 0.96f)
                         .clickable(
                             interactionSource = interaction,
                             indication = null,
                             role = Role.Button,
                         ) { open(anime.id) },
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    Poster(
-                        url = anime.coverImage?.forWidth(width),
-                        modifier = Modifier
+                    Box(
+                        Modifier
                             .fillMaxWidth()
-                            .height(164.dp)
-                            .stillSharedPosterBounds("home-poster-$shelfKey-${anime.id}"),
-                        enhancement = posters.visible(anime),
+                            .height(cardHeight)
+                            .clip(RoundedCornerShape(cardCorner))
+                            .background(lerp(palette.surfaceHigh, palette.accent, 0.08f)),
+                    ) {
+                        if (portraitMode) {
+                            val portraitArt = coverUrl ?: bannerUrl
+                            if (portraitArt != null) {
+                                AsyncImage(
+                                    model = ImageRequest.Builder(context)
+                                        .data(portraitArt)
+                                        .size(cardWidthPx, cardHeightPx)
+                                        .memoryCacheKey(portraitArt)
+                                        .diskCacheKey(portraitArt)
+                                        .build(),
+                                    contentDescription = null,
+                                    contentScale = ContentScale.Crop,
+                                    alignment = Alignment.TopCenter,
+                                    modifier = Modifier.matchParentSize(),
+                                )
+                            } else {
+                                TonalPlateMonogram(anime.title.display(), Modifier.matchParentSize())
+                            }
+                        } else if (bannerUrl != null) {
+                            AsyncImage(
+                                model = ImageRequest.Builder(context)
+                                    .data(bannerUrl)
+                                    .size(cardWidthPx, cardHeightPx)
+                                    .memoryCacheKey(bannerUrl)
+                                    .diskCacheKey(bannerUrl)
+                                    .build(),
+                                contentDescription = null,
+                                contentScale = ContentScale.Crop,
+                                alignment = Alignment.Center,
+                                modifier = Modifier.matchParentSize(),
+                            )
+                        } else if (coverUrl != null) {
+                            // Flat tonal plate with subtle gradient + uncropped official cover (no darkened duplicate poster).
+                            Box(
+                                Modifier
+                                    .matchParentSize()
+                                    .background(
+                                        Brush.linearGradient(
+                                            0f to lerp(palette.surfaceHigh, palette.accent, 0.10f),
+                                            1f to lerp(palette.surface, palette.tertiary, 0.06f),
+                                        ),
+                                    ),
+                            )
+                            AsyncImage(
+                                model = ImageRequest.Builder(context)
+                                    .data(coverUrl)
+                                    .size(cardWidthPx, cardHeightPx)
+                                    .memoryCacheKey(coverUrl)
+                                    .diskCacheKey(coverUrl)
+                                    .build(),
+                                contentDescription = null,
+                                contentScale = ContentScale.Fit,
+                                alignment = Alignment.Center,
+                                modifier = Modifier.matchParentSize().padding(vertical = 8.dp, horizontal = 10.dp),
+                            )
+                        } else {
+                            TonalPlateMonogram(anime.title.display(), Modifier.matchParentSize())
+                        }
+                        Box(
+                            Modifier
+                                .matchParentSize()
+                                .background(
+                                    Brush.verticalGradient(
+                                        0f to Color.Transparent,
+                                        0.55f to Color.Transparent,
+                                        1f to Color(0x99060C10),
+                                    ),
+                                ),
+                        )
+                        val tag = anime.episodes?.takeIf { it > 0u }?.let { "$it EP" }
+                            ?: anime.seasonYear?.toString()
+                        if (tag != null) {
+                            Box(
+                                Modifier
+                                    .align(Alignment.TopStart)
+                                    .padding(start = 10.dp, top = 10.dp)
+                                    .clip(RoundedCornerShape(20.dp))
+                                    .background(Color(0xB810191D))
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                            ) {
+                                BasicText(
+                                    text = tag,
+                                    style = TextStyle(color = Color(0xFFEFF4EE), fontFamily = StillTitleFont, fontSize = 10.sp, fontWeight = FontWeight.Bold),
+                                )
+                            }
+                        }
+                    }
+                    BasicText(
+                        text = anime.title.display(),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(top = 6.dp),
+                        style = TextStyle(
+                            color = palette.ink,
+                            fontFamily = StillTitleFont,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = (-0.675).sp,
+                        ),
                     )
-                    Label(anime.title.display(), maxLines = 1, weight = FontWeight.SemiBold)
                     val meta = listOfNotNull(
                         anime.seasonYear?.toString(),
                         anime.genres.firstOrNull()?.takeIf(String::isNotBlank),
@@ -1502,6 +1811,7 @@ private fun Shelf(
 private fun ShelfSkeleton(name: String) {
     val palette = LocalStillPalette.current
     val motion = LocalStillMotionEnabled.current
+    val portraitMode = LocalStillThemeConfig.current.posterLayout == PosterLayoutMode.Portrait
     val pulseAlpha = if (motion) {
         val transition = rememberInfiniteTransition(label = "Shelf skeleton pulse")
         transition.animateFloat(
@@ -1518,24 +1828,26 @@ private fun ShelfSkeleton(name: String) {
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        StillSectionHeader(name, Modifier.padding(horizontal = 20.dp))
+        StillSectionHeader(name, Modifier.padding(horizontal = 16.dp))
         LazyRow(
             horizontalArrangement = Arrangement.spacedBy(11.dp),
-            contentPadding = PaddingValues(horizontal = 20.dp),
+            contentPadding = PaddingValues(horizontal = 16.dp),
             userScrollEnabled = false,
         ) {
-            items(4) {
+            items(4) { index ->
+                val w = if (portraitMode) 116.dp else discoveryRailWidths[index % discoveryRailWidths.size]
+                val h = if (portraitMode) 164.dp else 133.dp
                 Column(
                     Modifier
-                        .width(116.dp)
+                        .width(w)
                         .graphicsLayer { alpha = pulseAlpha },
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Box(
                         Modifier
                             .fillMaxWidth()
-                            .height(164.dp)
-                            .clip(RoundedCornerShape(StillSpacing.posterRadius))
+                            .height(h)
+                            .clip(RoundedCornerShape(if (portraitMode) 20.dp else 24.dp))
                             .background(palette.surfaceHigh),
                     )
                     Box(
@@ -1700,15 +2012,20 @@ private fun SearchScreen(
             item("heading") {
                 StillSectionHeader(
                     if (exploring) "Explore anime" else "Search results",
-                    Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
+                    Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
                 )
             }
-            items(entries, key = { it.id.toLong() }, contentType = { "result" }) { entry ->
+            itemsIndexed(entries, key = { _, it -> it.id.toLong() }, contentType = { _, _ -> "result" }) { index, entry ->
                 val interaction = remember { MutableInteractionSource() }
+                val pressed by interaction.collectIsPressedAsState()
+                val rowShape = stillGroupedItemShape(index, entries.size, pressed)
                 Row(
                     Modifier
                         .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 1.5.dp)
                         .stillSpringPress(interaction, pressedScale = 0.985f)
+                        .clip(rowShape)
+                        .background(if (pressed) palette.surfaceHigh else palette.surface)
                         .clickable(
                             interactionSource = interaction,
                             indication = null,
@@ -1717,25 +2034,36 @@ private fun SearchScreen(
                             if (!exploring) rememberQuery(cleanTerm)
                             open(entry.id)
                         }
-                        .padding(horizontal = 20.dp, vertical = 10.dp),
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     Poster(
                         url = entry.coverImage?.forWidth(thumbPx),
                         modifier = Modifier
-                            .size(60.dp, 85.dp)
-                            .stillSharedPosterBounds("watchlist-poster-${entry.id}"),
+                            .size(56.dp, 80.dp),
                         enhancement = posters.visible(entry),
                     )
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Label(entry.title.display(), weight = FontWeight.SemiBold, maxLines = 2)
+                        BasicText(
+                            entry.title.display(),
+                            style = StillTextStyles.cardTitle.copy(color = palette.ink),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                         val meta = listOfNotNull(
                             entry.seasonYear?.toString(),
                             entry.format?.replace('_', ' '),
                             entry.genres.take(2).takeIf { it.isNotEmpty() }?.joinToString(" / "),
                         ).joinToString(" · ")
-                        if (meta.isNotEmpty()) Label(meta, size = 13, muted = true, maxLines = 1)
+                        if (meta.isNotEmpty()) {
+                            BasicText(
+                                meta,
+                                style = StillTextStyles.description.copy(color = palette.muted, fontSize = 12.5.sp),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
                     StillIcon(AlphaIcon.Right, palette.muted, Modifier.size(18.dp))
                 }
@@ -1743,36 +2071,40 @@ private fun SearchScreen(
             item("search-status", contentType = "status") {
                 when {
                     search.loading -> StillLoadingView("Searching…")
-                    search.failed -> Box(Modifier.padding(20.dp)) {
+                    search.failed -> Box(Modifier.padding(16.dp)) {
                         StillStatusCard(
                             title = "Search failed",
                             subtitle = "Check your connection and try again.",
                             actionLabel = "Retry",
                             onAction = { search.retry++ },
-                            isError = true,
+                            tone = StillStatusTone.Error,
                         )
                     }
                     search.appending -> StillLoadingView("Loading more…")
-                    search.appendFailed -> Box(Modifier.padding(20.dp)) {
+                    search.appendFailed -> Box(Modifier.padding(16.dp)) {
                         StillStatusCard(
                             title = "Could not load more results",
                             subtitle = "Tap retry to fetch the next page.",
                             actionLabel = "Retry",
                             onAction = { search.retry++ },
-                            isError = true,
+                            tone = StillStatusTone.Error,
                         )
                     }
-                    search.hasMore -> Box(Modifier.padding(horizontal = 20.dp, vertical = 10.dp)) {
+                    search.hasMore -> Box(Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
                         StillChip(
                             label = "Load more results",
                             selected = false,
                             onClick = { search.page = search.completedPage + 1 },
                         )
                     }
-                    !exploring && search.completedPage > 0 && search.rows.isEmpty() -> Box(Modifier.padding(20.dp)) {
+                    !exploring && search.completedPage > 0 && search.rows.isEmpty() -> Box(Modifier.padding(16.dp)) {
                         StillStatusCard(
                             title = "No matches found",
                             subtitle = "Try a shorter title or romaji spelling.",
+                            actionLabel = "Clear search",
+                            onAction = { onQuery("") },
+                            tone = StillStatusTone.Empty,
+                            icon = AlphaIcon.Search,
                         )
                     }
                 }
@@ -1799,11 +2131,16 @@ private fun SearchScreen(
                     .displayCutoutPadding()
                     .padding(bottom = 8.dp),
             ) {
-                Label(
+                BasicText(
                     "Search",
-                    Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
-                    size = 32,
-                    weight = FontWeight.SemiBold,
+                    Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                    style = TextStyle(
+                        fontFamily = StillTitleFont,
+                        color = palette.ink,
+                        fontSize = 32.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        letterSpacing = (-1.6).sp,
+                    ),
                 )
                 SearchField(
                     value = query,
@@ -1817,7 +2154,7 @@ private fun SearchScreen(
                     Row(
                         Modifier
                             .fillMaxWidth()
-                            .padding(start = 20.dp, end = 12.dp, top = 8.dp),
+                            .padding(start = 16.dp, end = 8.dp, top = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
@@ -1826,7 +2163,7 @@ private fun SearchScreen(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             StillIcon(AlphaIcon.History, palette.muted, Modifier.size(15.dp))
-                            Label("Recent searches", size = 13, muted = true, weight = FontWeight.Medium)
+                            Label("Recent searches", size = 13, muted = true, weight = FontWeight.SemiBold)
                         }
                         Action("Clear all") {
                             recentSearches = emptyList()
@@ -1834,7 +2171,7 @@ private fun SearchScreen(
                         }
                     }
                     LazyRow(
-                        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 4.dp),
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 2.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         items(recentSearches, key = { it }) { item ->
@@ -1865,35 +2202,48 @@ private fun SearchField(
     onSubmit: () -> Unit,
 ) {
     val palette = LocalStillPalette.current
+    val motion = LocalStillMotionEnabled.current
     val focus = remember { FocusRequester() }
-    val shape = RoundedCornerShape(27.dp)
+    var focused by remember { mutableStateOf(false) }
+    val borderColor by animateColorAsState(
+        targetValue = if (focused) palette.accent else palette.border,
+        animationSpec = if (motion) StillMotion.colorEffect else tween(0),
+        label = "Search field border",
+    )
+    val bgColor by animateColorAsState(
+        targetValue = if (focused) palette.surfaceHighest else palette.surfaceHigh,
+        animationSpec = if (motion) StillMotion.colorEffect else tween(0),
+        label = "Search field bg",
+    )
+    val shape = CircleShape
     Row(
         Modifier
             .fillMaxWidth()
-            .padding(horizontal = 20.dp, vertical = 4.dp)
-            .heightIn(min = 52.dp)
+            .padding(horizontal = 16.dp, vertical = 4.dp)
+            .heightIn(min = 50.dp)
             .clip(shape)
-            .background(palette.surfaceHigh)
-            .border(1.dp, palette.border, shape)
-            .padding(start = 17.dp, end = 6.dp),
+            .background(bgColor)
+            .border(if (focused) 1.5.dp else 1.dp, borderColor, shape)
+            .padding(start = 16.dp, end = 10.dp, top = 5.dp, bottom = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        StillIcon(AlphaIcon.Search, palette.muted, Modifier.size(20.dp))
+        StillIcon(AlphaIcon.Search, if (focused) palette.accent else palette.muted, Modifier.size(20.dp))
         BasicTextField(
             value = value,
             onValueChange = change,
             modifier = Modifier
                 .weight(1f)
-                .padding(horizontal = 12.dp, vertical = 10.dp)
-                .focusRequester(focus),
+                .padding(horizontal = 10.dp, vertical = 8.dp)
+                .focusRequester(focus)
+                .onFocusChanged { focused = it.isFocused },
             singleLine = true,
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
             keyboardActions = KeyboardActions(onSearch = { onSubmit() }),
-            textStyle = TextStyle(color = palette.ink, fontSize = 16.sp),
+            textStyle = TextStyle(color = palette.ink, fontSize = 14.sp, fontFamily = StillTitleFont, fontWeight = FontWeight.Medium),
             cursorBrush = SolidColor(palette.accent),
             decorationBox = { field ->
                 Box {
-                    if (value.isEmpty()) Label("Search anime", muted = true)
+                    if (value.isEmpty()) Label("Search anime", size = 14, muted = true)
                     field()
                 }
             },
@@ -2448,13 +2798,17 @@ private fun DetailsScreen(
                                 StillStatusCard(
                                     title = "No related titles",
                                     subtitle = "No sequels, prequels, or side stories listed on AniList.",
+                                    tone = StillStatusTone.Empty,
+                                    icon = AlphaIcon.Layers,
                                 )
                             }
                         }
                     } else {
-                        items(anime.related, key = { it.id.toLong() }, contentType = { "related-card" }) { related ->
+                        itemsIndexed(anime.related, key = { _, it -> it.id.toLong() }, contentType = { _, _ -> "related-card" }) { index, related ->
                             RelatedAnimeCard(
                                 related = related,
+                                index = index,
+                                count = anime.related.size,
                                 onClick = { open(related.id) },
                                 modifier = Modifier.padding(horizontal = 20.dp),
                             )
@@ -2600,10 +2954,12 @@ private fun DetailsHeroHeader(
                 BasicText(
                     text = title,
                     style = TextStyle(
+                        fontFamily = StillTitleFont,
                         color = palette.ink,
-                        fontSize = if (isLandscape) 24.sp else 27.sp,
-                        lineHeight = if (isLandscape) 29.sp else 32.sp,
-                        fontWeight = FontWeight.Bold,
+                        fontSize = if (isLandscape) 25.sp else 29.sp,
+                        lineHeight = if (isLandscape) 30.sp else 34.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        letterSpacing = (-1.1).sp,
                         textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                     ),
                     maxLines = 3,
@@ -2753,7 +3109,7 @@ private fun DockStatusPill(
     val shape = RoundedCornerShape(percent = 50)
     Row(
         modifier = modifier
-            .heightIn(min = 44.dp)
+            .heightIn(min = 48.dp)
             .clip(shape)
             .background(palette.surfaceHigh)
             .padding(horizontal = 16.dp),
@@ -2763,7 +3119,7 @@ private fun DockStatusPill(
         StillIcon(icon, palette.muted, Modifier.size(17.dp))
         BasicText(
             text = label,
-            style = TextStyle(color = palette.muted, fontSize = 13.5.sp, fontWeight = FontWeight.Medium),
+            style = TextStyle(fontFamily = StillTitleFont, color = palette.muted, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold),
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
@@ -2800,14 +3156,19 @@ private fun AiringCountdownBanner(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(18.dp))
+            .clip(RoundedCornerShape(22.dp))
             .background(palette.accentDim)
-            .border(1.dp, palette.accent.copy(alpha = 0.25f), RoundedCornerShape(18.dp))
-            .padding(horizontal = 14.dp, vertical = 11.dp),
+            .border(1.dp, palette.accent.copy(alpha = 0.25f), RoundedCornerShape(22.dp))
+            .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        StillIcon(AlphaIcon.Schedule, palette.accent, Modifier.size(19.dp))
+        Box(
+            Modifier.size(36.dp).background(palette.accent.copy(alpha = 0.16f), RoundedCornerShape(12.dp)),
+            contentAlignment = Alignment.Center,
+        ) {
+            StillIcon(AlphaIcon.Schedule, palette.accent, Modifier.size(18.dp))
+        }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             BasicText(
                 text = if (relativeCountdown != null) {
@@ -2815,11 +3176,22 @@ private fun AiringCountdownBanner(
                 } else {
                     "Episode $episodeNumber airing"
                 },
-                style = TextStyle(color = palette.ink, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold),
+                style = TextStyle(
+                    fontFamily = StillTitleFont,
+                    color = palette.ink,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFeatureSettings = "tnum",
+                ),
             )
             BasicText(
                 text = formattedDate,
-                style = TextStyle(color = palette.muted, fontSize = 12.sp),
+                style = TextStyle(
+                    fontFamily = StillTitleFont,
+                    color = palette.muted,
+                    fontSize = 12.sp,
+                    fontFeatureSettings = "tnum",
+                ),
             )
         }
     }
@@ -2848,27 +3220,41 @@ private fun DetailsInfoSummaryCard(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(StillSpacing.cardRadius))
+            .clip(RoundedCornerShape(24.dp))
             .background(palette.surfaceHigh)
-            .padding(horizontal = 16.dp, vertical = 14.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+            .padding(horizontal = 16.dp, vertical = 10.dp),
     ) {
-        rows.forEach { (key, value) ->
+        rows.forEachIndexed { idx, (key, value) ->
             Row(
-                Modifier.fillMaxWidth(),
+                Modifier.fillMaxWidth().padding(vertical = 8.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.Top,
             ) {
                 BasicText(
                     text = key,
-                    style = TextStyle(color = palette.muted, fontSize = 13.sp),
+                    style = TextStyle(fontFamily = StillTitleFont, color = palette.muted, fontSize = 13.sp, fontWeight = FontWeight.Medium),
                 )
                 Spacer(Modifier.width(16.dp))
                 BasicText(
                     text = value,
-                    style = TextStyle(color = palette.ink, fontSize = 13.sp, fontWeight = FontWeight.Medium),
+                    style = TextStyle(
+                        fontFamily = StillTitleFont,
+                        color = palette.ink,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFeatureSettings = "tnum",
+                        textAlign = TextAlign.End,
+                    ),
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (idx < rows.lastIndex) {
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .height(1.dp)
+                        .background(palette.border.copy(alpha = 0.55f)),
                 )
             }
         }
@@ -2878,19 +3264,24 @@ private fun DetailsInfoSummaryCard(
 @Composable
 private fun RelatedAnimeCard(
     related: RelatedAnime,
+    index: Int = 0,
+    count: Int = 1,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalStillPalette.current
     val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
     val relationLabel = formatRelationLabel(related.relationType, related.format)
     val isCoreRelation = related.relationType == "SEQUEL" || related.relationType == "PREQUEL"
+    val rowShape = stillGroupedItemShape(index, count, pressed)
     Row(
         modifier = modifier
             .fillMaxWidth()
+            .padding(vertical = 1.5.dp)
             .stillSpringPress(interaction, pressedScale = 0.98f)
-            .clip(RoundedCornerShape(18.dp))
-            .background(palette.surfaceHigh)
+            .clip(rowShape)
+            .background(if (pressed) palette.surfaceHighest else palette.surfaceHigh)
             .clickable(
                 interactionSource = interaction,
                 indication = null,
@@ -2904,28 +3295,28 @@ private fun RelatedAnimeCard(
         Poster(
             url = related.coverImage?.forWidth(140),
             modifier = Modifier
-                .size(54.dp, 78.dp)
-                .stillSharedPosterBounds("related-poster-${related.id}"),
+                .size(54.dp, 78.dp),
         )
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
             if (relationLabel != null) {
                 Box(
                     Modifier
-                        .clip(RoundedCornerShape(7.dp))
+                        .clip(RoundedCornerShape(8.dp))
                         .background(if (isCoreRelation) palette.accentDim else palette.surfaceHighest)
                         .padding(horizontal = 7.dp, vertical = 2.dp),
                 ) {
                     BasicText(
                         text = relationLabel,
                         style = TextStyle(
+                            fontFamily = StillTitleFont,
                             color = if (isCoreRelation) palette.accent else palette.muted,
                             fontSize = 10.5.sp,
-                            fontWeight = FontWeight.SemiBold,
+                            fontWeight = FontWeight.Bold,
                         ),
                     )
                 }
             }
-            Label(related.title.display(), maxLines = 2, size = 14, weight = FontWeight.SemiBold)
+            Label(related.title.display(), maxLines = 2, size = 14, weight = FontWeight.Bold)
             val meta = listOfNotNull(
                 formatDisplayFormat(related.format),
                 related.startDate.year?.toString(),
@@ -3172,7 +3563,7 @@ private fun Label(
         style = TextStyle(
             color = if (muted) palette.muted else palette.ink,
             fontSize = size.sp,
-            fontFamily = if (weight >= FontWeight.SemiBold) StillTitleFont else null,
+            fontFamily = StillTitleFont,
             fontWeight = weight,
         ),
         maxLines = maxLines,

@@ -4,9 +4,21 @@ import androidx.activity.compose.BackHandler
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -62,9 +74,13 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.onFocusEvent
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -314,6 +330,13 @@ internal object StillSettingsIndex {
             keywords = "title logo artwork text tmdb featured hero details",
         ),
         SettingsSearchEntry(
+            prefKey = "appearance.poster_layout",
+            category = SettingsPage.Appearance,
+            title = "Poster layout",
+            subtitle = "Choose portrait covers or landscape banners on Home",
+            keywords = "poster layout portrait landscape banner cover cards home",
+        ),
+        SettingsSearchEntry(
             prefKey = "appearance.motion",
             category = SettingsPage.Appearance,
             title = "Expressive motion",
@@ -549,6 +572,7 @@ internal fun AlphaSettings(
     var historyCount by remember { mutableIntStateOf(0) }
     var clearingCache by remember { mutableStateOf(false) }
     var confirmingHistoryClear by remember { mutableStateOf(false) }
+    var confirmingResetAppearance by remember { mutableStateOf(false) }
     var storageMessage by remember { mutableStateOf<String?>(null) }
     var licensesDialogOpen by remember { mutableStateOf(false) }
 
@@ -612,105 +636,211 @@ internal fun AlphaSettings(
     }
 
     val rootScroll = rememberScrollState()
-    val selection = activePage
-    if (selection == null) {
-        Box(
-            Modifier.fillMaxSize().statusBarsPadding().displayCutoutPadding().imePadding(),
-            contentAlignment = Alignment.TopCenter,
-        ) {
-            Column(
-                Modifier.widthIn(max = 640.dp).fillMaxWidth()
-                    .verticalScroll(rootScroll)
-                    .padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = LocalCatalogBottomPadding.current),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                SettingsText("Settings", size = 44, weight = FontWeight.ExtraBold)
-                Row(
-                    Modifier.fillMaxWidth().heightIn(min = 49.dp).clip(CircleShape)
-                        .background(palette.surfaceHigh).padding(horizontal = 15.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    StillIcon(AlphaIcon.Search, palette.muted, Modifier.size(20.dp))
-                    SettingsField(
-                        value = query,
-                        onChange = { query = it.take(100) },
-                        hint = "Find a setting",
-                        modifier = Modifier.weight(1f),
-                        onImeAction = { focusManager.clearFocus() },
-                    )
-                    if (query.isNotEmpty()) {
-                        StillIconButton(description = "Clear settings search", onClick = { query = "" },
-                            size = 36.dp, border = false, containerColor = Color.Transparent) {
-                            StillIcon(AlphaIcon.Close, palette.muted, Modifier.size(17.dp))
-                        }
-                    }
-                }
-
-                if (query.isBlank()) {
-                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                        folders.forEachIndexed { index, folder ->
-                            StillTonalActionRow(folder.title, folder.subtitle, folder.icon, index, folders.size,
-                                minHeight = 73.dp, onClick = { openSettingsPage(folder) })
-                        }
-                    }
-                } else if (searchMatches.isEmpty()) {
-                    StillStatusCard("No matching settings", "Try a setting name or keyword.")
-                } else {
-                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                        searchMatches.forEachIndexed { index, entry ->
-                            StillTonalActionRow(
-                                title = entry.title,
-                                description = "${entry.category.title} · ${entry.subtitle}",
-                                icon = entry.category.icon,
-                                index = index,
-                                count = searchMatches.size,
-                                onClick = { openSettingsPage(entry.category, entry.prefKey) },
-                            )
-                        }
-                    }
-                }
-            }
-        }
-        return
-    }
-
+    val effectiveMotion = LocalStillMotionEnabled.current
+    val density = LocalDensity.current
+    val slidePx = remember(density) { with(density) { 12.dp.roundToPx() } }
+    val screenWidthDp = LocalConfiguration.current.screenWidthDp
+    val settingsTitleSize = (screenWidthDp * 0.10f).coerceIn(36f, 46f)
     val back: () -> Unit = {
         focusManager.clearFocus()
         activePage = null
         highlightedPrefKey = null
         tokenInput = ""
         confirmingHistoryClear = false
+        confirmingResetAppearance = false
         licensesDialogOpen = false
     }
-    BackHandler(onBack = back)
-    Box(
-        Modifier.fillMaxSize().statusBarsPadding().displayCutoutPadding().imePadding(),
-        contentAlignment = Alignment.TopCenter,
-    ) {
-        val pageScroll = key(selection) { rememberScrollState() }
-        Column(
-            Modifier.widthIn(max = 640.dp).fillMaxWidth()
-                .verticalScroll(pageScroll)
-                .padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = LocalCatalogBottomPadding.current),
-            verticalArrangement = Arrangement.spacedBy(3.dp),
-        ) {
-            Row(
-                Modifier.fillMaxWidth().padding(bottom = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(9.dp),
+    BackHandler(enabled = activePage != null, onBack = back)
+
+    Box(Modifier.fillMaxSize()) {
+    AnimatedContent(
+        targetState = activePage,
+        transitionSpec = {
+            if (!effectiveMotion) {
+                EnterTransition.None togetherWith ExitTransition.None
+            } else {
+                val opening = targetState != null && initialState == null
+                val dur = StillMotion.FolderEntranceMs
+                if (opening) {
+                    (fadeIn(tween(dur)) +
+                        slideInHorizontally(tween(dur)) { slidePx } +
+                        scaleIn(tween(dur), initialScale = 0.992f)) togetherWith
+                        (fadeOut(tween(dur / 2)) +
+                            slideOutHorizontally(tween(dur)) { -slidePx / 2 } +
+                            scaleOut(tween(dur), targetScale = 0.992f))
+                } else {
+                    (fadeIn(tween(dur)) +
+                        slideInHorizontally(tween(dur)) { -slidePx } +
+                        scaleIn(tween(dur), initialScale = 0.992f)) togetherWith
+                        (fadeOut(tween(dur / 2)) +
+                            slideOutHorizontally(tween(dur)) { slidePx } +
+                            scaleOut(tween(dur), targetScale = 0.992f))
+                }
+            }
+        },
+        label = "Settings folder transition",
+    ) { selection ->
+        if (selection == null) {
+            Box(
+                Modifier.fillMaxSize().statusBarsPadding().displayCutoutPadding(),
+                contentAlignment = Alignment.TopCenter,
             ) {
-                StillIconButton(description = "Back to settings", onClick = back, size = 44.dp, border = false) {
-                    StillIcon(AlphaIcon.Back, palette.ink, Modifier.size(20.dp))
-                }
-                Column(Modifier.weight(1f)) {
-                    SettingsText("Settings", size = 12, weight = FontWeight.SemiBold, color = palette.muted)
-                    SettingsText(selection.title, size = 28, weight = FontWeight.ExtraBold)
+                Column(
+                    Modifier.widthIn(max = 760.dp).fillMaxWidth()
+                        .verticalScroll(rootScroll)
+                        .padding(start = 16.dp, end = 16.dp, top = 20.dp, bottom = LocalCatalogBottomPadding.current),
+                    verticalArrangement = Arrangement.spacedBy(15.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                    ) {
+                        StillIcon(AlphaIcon.Brand, palette.accent, Modifier.size(22.dp))
+                        BasicText(
+                            text = "still.",
+                            style = TextStyle(
+                                color = palette.ink,
+                                fontFamily = StillTitleFont,
+                                fontSize = 29.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                letterSpacing = (-2.32).sp,
+                                lineHeight = 29.sp,
+                            ),
+                        )
+                    }
+                    BasicText(
+                        text = "Settings",
+                        style = TextStyle(
+                            color = palette.ink,
+                            fontFamily = StillTitleFont,
+                            fontSize = settingsTitleSize.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            letterSpacing = (-settingsTitleSize * 0.065f).sp,
+                            lineHeight = (settingsTitleSize * 1.05f).sp,
+                        ),
+                    )
+                    Row(
+                        Modifier.fillMaxWidth().heightIn(min = 49.dp).clip(CircleShape)
+                            .background(palette.surfaceHigh)
+                            .padding(start = 16.dp, end = 13.dp, top = 5.dp, bottom = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        StillIcon(AlphaIcon.Search, palette.muted, Modifier.size(20.dp))
+                        SettingsField(
+                            value = query,
+                            onChange = { query = it.take(100) },
+                            hint = "Find a setting",
+                            modifier = Modifier.weight(1f),
+                            onImeAction = { focusManager.clearFocus() },
+                        )
+                        if (query.isNotEmpty()) {
+                            StillIconButton(description = "Clear settings search", onClick = { query = "" },
+                                size = 36.dp, border = false, containerColor = Color.Transparent) {
+                                StillIcon(AlphaIcon.Close, palette.muted, Modifier.size(17.dp))
+                            }
+                        }
+                    }
+
+                    if (query.isBlank()) {
+                        val groupedFolders = remember(folders) { folders.groupBy { it.group } }
+                        Column(verticalArrangement = Arrangement.spacedBy(22.dp)) {
+                            groupedFolders.forEach { (groupLabel, groupItems) ->
+                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    BasicText(
+                                        text = groupLabel,
+                                        modifier = Modifier.padding(start = 5.dp),
+                                        style = TextStyle(
+                                            color = palette.muted,
+                                            fontFamily = StillTitleFont,
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            letterSpacing = 0.24.sp,
+                                        ),
+                                    )
+                                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                        groupItems.forEachIndexed { index, folder ->
+                                            SettingsFolderRow(
+                                                title = folder.title,
+                                                description = folder.subtitle,
+                                                icon = folder.icon,
+                                                index = index,
+                                                count = groupItems.size,
+                                                page = folder,
+                                                onClick = { openSettingsPage(folder) },
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if (searchMatches.isEmpty()) {
+                        StillStatusCard("No matching settings", "Try a setting name or keyword.")
+                    } else {
+                        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            searchMatches.forEachIndexed { index, entry ->
+                                SettingsFolderRow(
+                                    title = entry.title,
+                                    description = "${entry.category.title} · ${entry.subtitle}",
+                                    icon = entry.category.icon,
+                                    index = index,
+                                    count = searchMatches.size,
+                                    page = entry.category,
+                                    onClick = { openSettingsPage(entry.category, entry.prefKey) },
+                                )
+                            }
+                        }
+                    }
                 }
             }
-            Box(Modifier.padding(bottom = 10.dp)) {
-                SettingsText(selection.subtitle, size = 13, color = palette.muted)
-            }
+        } else {
+            Box(
+                Modifier.fillMaxSize().statusBarsPadding().displayCutoutPadding(),
+                contentAlignment = Alignment.TopCenter,
+            ) {
+                val pageScroll = key(selection) { rememberScrollState() }
+                Column(
+                    Modifier.widthIn(max = 760.dp).fillMaxWidth()
+                        .verticalScroll(pageScroll)
+                        .padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = LocalCatalogBottomPadding.current),
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(bottom = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Box(
+                            Modifier
+                                .size(48.dp)
+                                .clip(RoundedCornerShape(17.dp))
+                                .background(palette.surfaceHigh)
+                                .clickable(role = Role.Button, onClick = back)
+                                .semantics { contentDescription = "Back to settings" },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            StillIcon(AlphaIcon.Back, palette.ink, Modifier.size(20.dp))
+                        }
+                        Column(Modifier.weight(1f)) {
+                            SettingsText("Settings", size = 12, weight = FontWeight.SemiBold, color = palette.muted)
+                            BasicText(
+                                selection.title,
+                                style = TextStyle(
+                                    color = palette.ink,
+                                    fontFamily = StillTitleFont,
+                                    fontSize = 32.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    letterSpacing = (-2.08).sp,
+                                    lineHeight = 33.6.sp,
+                                ),
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    Box(Modifier.padding(bottom = 10.dp)) {
+                        SettingsText(selection.subtitle, size = 13, color = palette.muted)
+                    }
 
             when (selection) {
                 SettingsPage.Watching -> WatchingSheetContent(
@@ -734,6 +864,7 @@ internal fun AlphaSettings(
                     highlightedKey = highlightedPrefKey,
                     onBlurSync = onBlur,
                     onMotionSync = onMotion,
+                    onRequestResetAppearance = { confirmingResetAppearance = true },
                 )
                 SettingsPage.Sources -> SourcesSheetContent(
                     anikotoState = anikotoState,
@@ -826,7 +957,104 @@ internal fun AlphaSettings(
                 )
             }
             Spacer(Modifier.height(4.dp))
+                }
+            }
         }
+    }
+
+    if (confirmingResetAppearance) {
+        StillConfirmDialog(
+            title = "Reset appearance?",
+            message = "Restore theme mode, accent colour, poster layout, blur, motion, and haptics back to STILL defaults.",
+            confirmLabel = "Reset",
+            destructive = false,
+            icon = AlphaIcon.RestartAlt,
+            onDismiss = { confirmingResetAppearance = false },
+            onConfirm = {
+                confirmingResetAppearance = false
+                store.resetAppearanceToDefaults()
+                onBlur(true)
+                onMotion(true)
+            },
+        )
+    }
+
+    if (confirmingHistoryClear) {
+        StillConfirmDialog(
+            title = "Clear viewing history?",
+            message = "Remove all $historyCount saved episode checkpoints from viewing history? Your watchlist and settings stay intact.",
+            confirmLabel = "Clear history",
+            destructive = true,
+            icon = AlphaIcon.Delete,
+            onDismiss = { confirmingHistoryClear = false },
+            onConfirm = {
+                confirmingHistoryClear = false
+                scope.launch {
+                    withContext(Dispatchers.IO) { database.clearHistory() }
+                    historyCount = 0
+                    storageMessage = "Viewing history cleared"
+                }
+            },
+        )
+    }
+
+    if (changingToken) {
+        val palette = LocalStillPalette.current
+        StillSheet(
+            onDismiss = {
+                if (!saving) {
+                    changingToken = false
+                    tokenInput = ""
+                }
+            },
+            eyebrow = "Sources & Artwork",
+            title = if (configured) "Replace TMDB token" else "Add TMDB token",
+        ) {
+            SettingsText(
+                "Paste a TMDB v3 API key or v4 read token. Credentials are validated and stored encrypted on this device.",
+                size = 13,
+                color = palette.muted,
+            )
+            SettingsField(
+                value = tokenInput,
+                onChange = { tokenInput = it.take(4096) },
+                hint = "TMDB API key or read token",
+                secret = true,
+                imeAction = ImeAction.Done,
+                onImeAction = {
+                    val value = tokenInput.trim()
+                    if (value.isNotEmpty() && !saving) {
+                        tokenInput = ""
+                        scope.launch {
+                            tokenResult = onToken(value)
+                            changingToken = false
+                        }
+                    }
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(palette.surfaceHigh)
+                    .border(1.dp, palette.borderStrong, RoundedCornerShape(16.dp))
+                    .padding(14.dp),
+            )
+            SettingsActionButton(
+                label = if (saving) "Validating…" else "Validate and save",
+                accent = true,
+                enabled = tokenInput.trim().isNotEmpty() && !saving,
+                onClick = {
+                    val value = tokenInput.trim()
+                    if (value.isNotEmpty() && !saving) {
+                        tokenInput = ""
+                        scope.launch {
+                            tokenResult = onToken(value)
+                            changingToken = false
+                        }
+                    }
+                },
+            )
+        }
+    }
     }
 }
 
@@ -916,6 +1144,7 @@ private fun WatchingSheetContent(
             label = "Auto-next episode",
             subtitle = "Automatically advance when an episode ends",
             checked = prefs.autoNext,
+            grouped = true,
             onCheckedChange = { store.setAutoNext(it) },
         )
     }
@@ -965,6 +1194,7 @@ private fun ControlsSheetContent(
             label = "Double-tap to seek",
             subtitle = "Tap left or right side of the player to jump ${prefs.seekIntervalSeconds}s",
             checked = prefs.doubleTapSeekEnabled,
+            grouped = true,
             onCheckedChange = { store.setDoubleTapSeekEnabled(it) },
         )
     }
@@ -974,6 +1204,7 @@ private fun ControlsSheetContent(
             label = "Brightness gesture",
             subtitle = "Vertical swipe on left side adjusts screen brightness",
             checked = prefs.brightnessGestureEnabled,
+            grouped = true,
             onCheckedChange = { store.setBrightnessGestureEnabled(it) },
         )
     }
@@ -983,6 +1214,7 @@ private fun ControlsSheetContent(
             label = "Volume gesture",
             subtitle = "Vertical swipe on right side adjusts media volume",
             checked = prefs.volumeGestureEnabled,
+            grouped = true,
             onCheckedChange = { store.setVolumeGestureEnabled(it) },
         )
     }
@@ -1046,6 +1278,7 @@ private fun AppearanceSheetContent(
     highlightedKey: String?,
     onBlurSync: (Boolean) -> Unit,
     onMotionSync: (Boolean) -> Unit,
+    onRequestResetAppearance: () -> Unit,
 ) {
     val palette = LocalStillPalette.current
     val focusManager = LocalFocusManager.current
@@ -1119,23 +1352,17 @@ private fun AppearanceSheetContent(
         }
     }
 
-    SettingRowBlock("appearance.theme_mode", highlightedKey, index = 0, count = 12) {
+    SettingRowBlock("appearance.theme_mode", highlightedKey, index = 0, count = 13) {
         SettingsText("Theme mode", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            StillThemeMode.entries.forEach { mode ->
-                StillChip(
-                    label = mode.label,
-                    selected = config.mode == mode,
-                    onClick = { store.setThemeMode(mode) },
-                )
-            }
-        }
+        StillSegmentedGroup(
+            options = StillThemeMode.entries,
+            selected = config.mode,
+            labelOf = { it.label },
+            onSelect = { store.setThemeMode(it) },
+        )
     }
 
-    SettingRowBlock("appearance.surface_source", highlightedKey, index = 1, count = 12) {
+    SettingRowBlock("appearance.surface_source", highlightedKey, index = 1, count = 13) {
         SettingsText("Surface color source", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
         val dynamicSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
         FlowRow(
@@ -1154,7 +1381,7 @@ private fun AppearanceSheetContent(
         }
     }
 
-    SettingRowBlock("appearance.color_source", highlightedKey, index = 2, count = 12) {
+    SettingRowBlock("appearance.color_source", highlightedKey, index = 2, count = 13) {
         SettingsText("Accent color source", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
         val dynamicSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
         FlowRow(
@@ -1173,7 +1400,7 @@ private fun AppearanceSheetContent(
         }
     }
 
-    SettingRowBlock("appearance.accent_preset", highlightedKey, index = 3, count = 12) {
+    SettingRowBlock("appearance.accent_preset", highlightedKey, index = 3, count = 13) {
         SettingsText("Accent presets", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -1184,21 +1411,21 @@ private fun AppearanceSheetContent(
                 val swatchColor = Color(preset.colorArgb)
                 Row(
                     Modifier
-                        .heightIn(min = 42.dp)
-                        .clip(RoundedCornerShape(14.dp))
+                        .heightIn(min = 48.dp)
+                        .clip(RoundedCornerShape(if (selected) 20.dp else 14.dp))
                         .background(if (selected) palette.accentDim else palette.surfaceHigh)
-                        .border(1.5.dp, if (selected) palette.accent else palette.border, RoundedCornerShape(14.dp))
+                        .border(1.5.dp, if (selected) palette.accent else palette.border, RoundedCornerShape(if (selected) 20.dp else 14.dp))
                         .clickable(role = Role.RadioButton) { store.setAccentPreset(preset) }
-                        .padding(horizontal = 11.dp, vertical = 8.dp),
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Box(
                         Modifier
-                            .size(18.dp)
-                            .clip(CircleShape)
+                            .size(20.dp)
+                            .clip(if (selected) RoundedCornerShape(7.dp) else CircleShape)
                             .background(swatchColor)
-                            .border(1.dp, palette.borderStrong, CircleShape),
+                            .border(1.dp, palette.borderStrong, if (selected) RoundedCornerShape(7.dp) else CircleShape),
                         contentAlignment = Alignment.Center,
                     ) {
                         if (selected) {
@@ -1208,9 +1435,10 @@ private fun AppearanceSheetContent(
                     BasicText(
                         preset.label,
                         style = TextStyle(
+                            fontFamily = StillTitleFont,
                             color = if (selected) palette.accent else palette.ink,
                             fontSize = 12.5.sp,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
                         ),
                     )
                 }
@@ -1218,22 +1446,21 @@ private fun AppearanceSheetContent(
         }
     }
 
-    SettingRowBlock("appearance.custom_color", highlightedKey, index = 4, count = 12) {
+    SettingRowBlock("appearance.custom_color", highlightedKey, index = 4, count = 13) {
         SettingsText("Custom accent color", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
         val customSwatches = listOf(0xFF4ECDC4L, 0xFF7B9EFFL, 0xFFFF8A80L, 0xFFFFD166L, 0xFFB39DDBL, 0xFF80CBC4L)
         Row(
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             customSwatches.forEach { argb ->
                 val isSelected = config.accentSource == StillAccentSource.Custom &&
                     (config.customAccentArgb and 0x00FFFFFFL) == (argb and 0x00FFFFFFL)
+                val swatchShape = if (isSelected) RoundedCornerShape(11.dp) else CircleShape
                 Box(
                     Modifier
-                        .size(34.dp)
+                        .size(48.dp)
                         .clip(CircleShape)
-                        .background(Color(argb))
-                        .border(2.dp, if (isSelected) palette.ink else palette.borderStrong, CircleShape)
                         .clickable(role = Role.RadioButton) {
                             hexError = null
                             hexInput = formatHexColor(argb)
@@ -1242,8 +1469,17 @@ private fun AppearanceSheetContent(
                         .semantics { contentDescription = "Custom swatch ${formatHexColor(argb)}" },
                     contentAlignment = Alignment.Center,
                 ) {
-                    if (isSelected) {
-                        StillIcon(AlphaIcon.Check, resolveAccessibleOnAccent(Color(argb)), Modifier.size(16.dp))
+                    Box(
+                        Modifier
+                            .size(34.dp)
+                            .clip(swatchShape)
+                            .background(Color(argb))
+                            .border(if (isSelected) 2.5.dp else 1.dp, if (isSelected) palette.ink else palette.borderStrong, swatchShape),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (isSelected) {
+                            StillIcon(AlphaIcon.Check, resolveAccessibleOnAccent(Color(argb)), Modifier.size(16.dp))
+                        }
                     }
                 }
             }
@@ -1319,11 +1555,12 @@ private fun AppearanceSheetContent(
         }
     }
 
-    SettingRowBlock("appearance.blur", highlightedKey, index = 5, count = 12) {
+    SettingRowBlock("appearance.blur", highlightedKey, index = 5, count = 13) {
         StillSwitchRow(
             label = "Background blur",
             subtitle = "Frosted glass navigation capsule and modal sheets",
             checked = config.blurEnabled,
+            grouped = true,
             onCheckedChange = {
                 store.setBlurEnabled(it)
                 onBlurSync(it)
@@ -1331,7 +1568,7 @@ private fun AppearanceSheetContent(
         )
     }
 
-    SettingRowBlock("appearance.blur_intensity", highlightedKey, index = 6, count = 12) {
+    SettingRowBlock("appearance.blur_intensity", highlightedKey, index = 6, count = 13) {
         Row(
             Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -1353,36 +1590,84 @@ private fun AppearanceSheetContent(
         )
     }
 
-    SettingRowBlock("appearance.ambient_glow", highlightedKey, index = 7, count = 12) {
+    SettingRowBlock("appearance.ambient_glow", highlightedKey, index = 7, count = 13) {
         StillSwitchRow(
             label = "Ambient artwork glow",
             subtitle = "Soft atmospheric highlight behind featured heroes",
             checked = config.ambientGlow,
+            grouped = true,
             onCheckedChange = { store.setAmbientGlow(it) },
         )
     }
 
-    SettingRowBlock("appearance.title_artwork", highlightedKey, index = 8, count = 12) {
+    SettingRowBlock("appearance.title_artwork", highlightedKey, index = 8, count = 13) {
         SettingsText("Title artwork", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
-        FlowRow(
+        StillSegmentedGroup(
+            options = TitleArtworkMode.entries,
+            selected = config.titleArtworkMode,
+            labelOf = { it.label },
+            onSelect = { store.setTitleArtworkMode(it) },
+        )
+    }
+
+    SettingRowBlock("appearance.poster_layout", highlightedKey, index = 9, count = 13) {
+        SettingsText("Poster layout", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
+        SettingsText(
+            "Choose portrait covers or landscape banners for Home shelves.",
+            size = 12.5f.toInt(),
+            color = palette.muted,
+        )
+        Row(
+            Modifier.fillMaxWidth().padding(top = 2.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            TitleArtworkMode.entries.forEach { mode ->
-                StillChip(
-                    label = mode.label,
-                    selected = config.titleArtworkMode == mode,
-                    onClick = { store.setTitleArtworkMode(mode) },
-                )
+            PosterLayoutMode.entries.forEach { mode ->
+                val selected = config.posterLayout == mode
+                Column(
+                    Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(if (selected) 20.dp else 14.dp))
+                        .background(if (selected) palette.accentDim else palette.surfaceHigh)
+                        .border(1.5.dp, if (selected) palette.accent else palette.border, RoundedCornerShape(if (selected) 20.dp else 14.dp))
+                        .clickable(role = Role.RadioButton) { store.setPosterLayout(mode) }
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        val cardBg = if (selected) palette.accent.copy(alpha = 0.35f) else palette.surfaceHighest
+                        if (mode == PosterLayoutMode.Portrait) {
+                            repeat(3) {
+                                Box(Modifier.size(width = 20.dp, height = 28.dp).clip(RoundedCornerShape(5.dp)).background(cardBg))
+                            }
+                        } else {
+                            Box(Modifier.size(width = 36.dp, height = 20.dp).clip(RoundedCornerShape(5.dp)).background(cardBg))
+                            Box(Modifier.size(width = 28.dp, height = 20.dp).clip(RoundedCornerShape(5.dp)).background(cardBg))
+                        }
+                    }
+                    BasicText(
+                        mode.label,
+                        style = TextStyle(
+                            fontFamily = StillTitleFont,
+                            color = if (selected) palette.accent else palette.ink,
+                            fontSize = 12.5.sp,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
+                        ),
+                    )
+                }
             }
         }
     }
 
-    SettingRowBlock("appearance.motion", highlightedKey, index = 9, count = 12) {
+    SettingRowBlock("appearance.motion", highlightedKey, index = 10, count = 13) {
         StillSwitchRow(
             label = "Expressive motion",
             subtitle = "Spring physics and Material 3 expressive transitions",
             checked = config.expressiveMotion,
+            grouped = true,
             onCheckedChange = {
                 store.setExpressiveMotion(it)
                 onMotionSync(it)
@@ -1390,33 +1675,30 @@ private fun AppearanceSheetContent(
         )
     }
 
-    SettingRowBlock("appearance.haptics", highlightedKey, index = 10, count = 12) {
+    SettingRowBlock("appearance.haptics", highlightedKey, index = 11, count = 13) {
         StillSwitchRow(
             label = "Haptic feedback",
             subtitle = "Subtle tactile confirmation on switches and navigation",
             checked = config.hapticsEnabled,
+            grouped = true,
             onCheckedChange = { store.setHapticsEnabled(it) },
         )
     }
 
-    SettingRowBlock("appearance.reset", highlightedKey, index = 11, count = 12) {
+    SettingRowBlock("appearance.reset", highlightedKey, index = 12, count = 13) {
         Row(
             Modifier
                 .fillMaxWidth()
                 .heightIn(min = 48.dp)
-                .clip(RoundedCornerShape(12.dp))
+                .clip(RoundedCornerShape(14.dp))
                 .background(palette.secondaryButton)
-                .border(1.dp, palette.border, RoundedCornerShape(12.dp))
-                .clickable(role = Role.Button) {
-                    store.resetAppearanceToDefaults()
-                    onBlurSync(true)
-                    onMotionSync(true)
-                }
+                .border(1.dp, palette.border, RoundedCornerShape(14.dp))
+                .clickable(role = Role.Button, onClick = onRequestResetAppearance)
                 .padding(horizontal = 14.dp, vertical = 12.dp),
             horizontalArrangement = Arrangement.Center,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            SettingsText("Reset appearance to defaults", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
+            SettingsText("Reset appearance to defaults", size = 14, weight = FontWeight.Bold, color = palette.ink)
         }
     }
 }
@@ -1513,6 +1795,7 @@ private fun SourcesSheetContent(
             subtitle = connection.message,
             checked = enhancement,
             enabled = configured && !saving,
+            grouped = true,
             onCheckedChange = setEnhancement,
         )
         if (configured && enhancement && connection != ArtworkConnection.Checking && connection != ArtworkConnection.Connected) {
@@ -1522,49 +1805,10 @@ private fun SourcesSheetContent(
 
     SettingRowBlock("sources.tmdb_token", highlightedKey, index = 2, count = 3) {
         SettingsText("TMDB API read token", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
-        if (!changingToken) {
-            SettingsActionButton(
-                label = if (configured) "Replace TMDB token" else "Add TMDB token",
-                onClick = onStartChangeToken,
-            )
-        }
-        AnimatedVisibility(visible = changingToken) {
-            val bringIntoView = remember { BringIntoViewRequester() }
-            Column(
-                Modifier
-                    .fillMaxWidth()
-                    .bringIntoViewRequester(bringIntoView)
-                    .padding(top = 4.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                SettingsField(
-                    value = tokenInput,
-                    onChange = onTokenInputChange,
-                    hint = "Paste TMDB v3 API key or v4 read token",
-                    secret = true,
-                    imeAction = ImeAction.Done,
-                    onImeAction = onSubmitToken,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .onFocusEvent { focusState ->
-                            if (focusState.isFocused) {
-                                scope.launch { bringIntoView.bringIntoView() }
-                            }
-                        }
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(palette.surfaceHigh)
-                        .border(1.dp, palette.borderStrong, RoundedCornerShape(12.dp))
-                        .padding(14.dp),
-                )
-                if (tokenInput.isNotBlank() && !saving) {
-                    SettingsActionButton(
-                        label = "Validate and save",
-                        accent = true,
-                        onClick = onSubmitToken,
-                    )
-                }
-            }
-        }
+        SettingsActionButton(
+            label = if (configured) "Replace TMDB token" else "Add TMDB token",
+            onClick = onStartChangeToken,
+        )
         if (configured && !saving) {
             SettingsActionButton("Remove TMDB token", onClick = onRemoveToken)
         }
@@ -1597,13 +1841,13 @@ private fun StorageSheetContent(
     metadataCacheBytes: Long?,
     historyCount: Int,
     clearingCache: Boolean,
-    confirmingHistoryClear: Boolean,
+    @Suppress("UNUSED_PARAMETER") confirmingHistoryClear: Boolean,
     storageMessage: String?,
     highlightedKey: String?,
     onClearCache: () -> Unit,
     onRequestClearHistory: () -> Unit,
-    onCancelClearHistory: () -> Unit,
-    onConfirmClearHistory: () -> Unit,
+    @Suppress("UNUSED_PARAMETER") onCancelClearHistory: () -> Unit,
+    @Suppress("UNUSED_PARAMETER") onConfirmClearHistory: () -> Unit,
 ) {
     val palette = LocalStillPalette.current
 
@@ -1639,19 +1883,11 @@ private fun StorageSheetContent(
             SettingsText("Viewing history", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
             SettingsText("$historyCount ${if (historyCount == 1) "entry" else "entries"}", size = 12.5f.toInt(), color = palette.muted)
         }
-        if (!confirmingHistoryClear) {
-            SettingsActionButton(
-                label = "Clear viewing history",
-                enabled = historyCount > 0,
-                onClick = onRequestClearHistory,
-            )
-        } else {
-            SettingsText("Remove all saved episode checkpoints from viewing history?", size = 12.5f.toInt(), color = palette.error)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                StillChip(label = "Cancel", selected = false, onClick = onCancelClearHistory)
-                StillChip(label = "Confirm clear", selected = true, onClick = onConfirmClearHistory)
-            }
-        }
+        SettingsActionButton(
+            label = "Clear viewing history",
+            enabled = historyCount > 0,
+            onClick = onRequestClearHistory,
+        )
     }
 
     storageMessage?.let { msg ->
@@ -1709,7 +1945,7 @@ private fun AboutSheetContent(
         Row(
             Modifier
                 .fillMaxWidth()
-                .heightIn(min = 44.dp)
+                .heightIn(min = 48.dp)
                 .clip(RoundedCornerShape(10.dp))
                 .clickable(role = Role.Button, onClick = onToggleLicenses)
                 .padding(vertical = 4.dp),
@@ -1836,4 +2072,131 @@ private fun SettingsText(
     color: Color = LocalStillPalette.current.ink,
 ) {
     BasicText(text, style = TextStyle(color = color, fontSize = size.sp, fontFamily = StillTitleFont, fontWeight = weight))
+}
+
+@Composable
+private fun settingsFolderAccent(page: SettingsPage): Color {
+    val palette = LocalStillPalette.current
+    return if (palette.isDark) {
+        when (page) {
+            SettingsPage.Watching -> palette.accent
+            SettingsPage.Controls -> lerp(palette.accent, Color(0xFF9AD5C8), 0.35f)
+            SettingsPage.Tracks -> StillForcedSubtitleAccent // amber
+            SettingsPage.Appearance -> Color(0xFFD7C7F3) // lavender
+            SettingsPage.Sources -> Color(0xFFB0D9EE) // ocean blue
+            SettingsPage.Extensions -> Color(0xFFEFC0C9) // rose
+            SettingsPage.Storage -> lerp(palette.muted, palette.accent, 0.45f)
+            SettingsPage.About -> lerp(palette.ink, palette.accent, 0.35f)
+        }
+    } else {
+        when (page) {
+            SettingsPage.Watching -> palette.accent
+            SettingsPage.Controls -> lerp(palette.accent, Color(0xFF1F6E61), 0.35f)
+            SettingsPage.Tracks -> Color(0xFF9A6614)
+            SettingsPage.Appearance -> Color(0xFF664CA4)
+            SettingsPage.Sources -> Color(0xFF21668B)
+            SettingsPage.Extensions -> Color(0xFF9E3B5C)
+            SettingsPage.Storage -> lerp(palette.muted, palette.accent, 0.55f)
+            SettingsPage.About -> lerp(palette.ink, palette.accent, 0.40f)
+        }
+    }
+}
+
+private fun settingsFolderIconShape(page: SettingsPage): Shape = when (page) {
+    SettingsPage.Watching -> CircleShape
+    SettingsPage.Controls -> RoundedCornerShape(14.dp)
+    SettingsPage.Tracks -> RoundedCornerShape(16.dp)
+    SettingsPage.Appearance -> RoundedCornerShape(topStart = 17.dp, topEnd = 17.dp, bottomEnd = 17.dp, bottomStart = 8.dp)
+    SettingsPage.Sources -> RoundedCornerShape(topStart = 22.dp, topEnd = 9.dp, bottomEnd = 22.dp, bottomStart = 9.dp)
+    SettingsPage.Extensions -> RoundedCornerShape(topStart = 12.dp, topEnd = 20.dp, bottomEnd = 12.dp, bottomStart = 20.dp)
+    SettingsPage.Storage -> RoundedCornerShape(16.dp)
+    SettingsPage.About -> CircleShape
+}
+
+@Composable
+private fun SettingsFolderRow(
+    title: String,
+    description: String?,
+    icon: AlphaIcon,
+    index: Int,
+    count: Int,
+    page: SettingsPage,
+    onClick: () -> Unit,
+) {
+    val palette = LocalStillPalette.current
+    val motion = LocalStillMotionEnabled.current
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val tint = settingsFolderAccent(page)
+    val iconShape = settingsFolderIconShape(page)
+    val iconContainerBg = lerp(palette.surfaceHigh, tint, 0.13f)
+    val topCorner by animateDpAsState(
+        targetValue = if (pressed || index == 0 || count == 1) 26.dp else 8.dp,
+        animationSpec = if (motion) StillMotion.dpMorph else tween(0),
+        label = "Folder row top corner",
+    )
+    val bottomCorner by animateDpAsState(
+        targetValue = if (pressed || index == count - 1 || count == 1) 26.dp else 8.dp,
+        animationSpec = if (motion) StillMotion.dpMorph else tween(0),
+        label = "Folder row bottom corner",
+    )
+    val rowBg by animateColorAsState(
+        targetValue = if (pressed) palette.surfaceHigh else palette.surface,
+        animationSpec = if (motion) StillMotion.colorEffect else tween(0),
+        label = "Folder row press bg",
+    )
+    val iconScale by animateFloatAsState(
+        targetValue = if (pressed && motion) 1.07f else 1f,
+        animationSpec = if (motion) StillMotion.spatialFast else tween(0),
+        label = "Folder icon press scale",
+    )
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .heightIn(min = 73.dp)
+            .clip(RoundedCornerShape(topStart = topCorner, topEnd = topCorner, bottomStart = bottomCorner, bottomEnd = bottomCorner))
+            .background(rowBg)
+            .clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = onClick)
+            .padding(horizontal = 15.dp, vertical = 13.dp),
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            Modifier
+                .size(43.dp)
+                .graphicsLayer {
+                    scaleX = iconScale
+                    scaleY = iconScale
+                }
+                .background(iconContainerBg, iconShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            StillIcon(icon, tint, Modifier.size(21.dp))
+        }
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            BasicText(
+                text = title,
+                style = TextStyle(
+                    fontFamily = StillTitleFont,
+                    color = palette.ink,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = (-0.4).sp,
+                ),
+            )
+            if (!description.isNullOrBlank()) {
+                BasicText(
+                    text = description,
+                    style = TextStyle(
+                        fontFamily = StillTitleFont,
+                        color = palette.muted,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Normal,
+                        lineHeight = 16.8.sp,
+                    ),
+                )
+            }
+        }
+        StillIcon(AlphaIcon.Right, palette.muted, Modifier.size(19.dp))
+    }
 }

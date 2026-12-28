@@ -41,6 +41,11 @@ internal enum class StillAccentPreset(
     Neutral("neutral", "Neutral", 0xFFD4D8DAL),
 }
 
+internal enum class PosterLayoutMode(val key: String, val label: String) {
+    Portrait("portrait", "Portrait"),
+    Landscape("landscape", "Landscape"),
+}
+
 @Immutable
 internal data class StillThemeConfig(
     val mode: StillThemeMode = StillThemeMode.StillDark,
@@ -54,6 +59,7 @@ internal data class StillThemeConfig(
     val expressiveMotion: Boolean = true,
     val hapticsEnabled: Boolean = true,
     val titleArtworkMode: TitleArtworkMode = TitleArtworkMode.WhereverAppropriate,
+    val posterLayout: PosterLayoutMode = PosterLayoutMode.Portrait,
 )
 
 @Immutable
@@ -81,6 +87,20 @@ internal data class StillPalette(
     val sheetFallbackBg: Color,
     val sheetHandle: Color,
     val isDark: Boolean,
+    val onError: Color = if (isDark) Color(0xFF601410) else Color(0xFFFFFFFF),
+    val onErrorContainer: Color = if (isDark) Color(0xFFF9DEDC) else Color(0xFF410E0B),
+    val tertiary: Color = if (isDark) Color(0xFFD7C7F3) else Color(0xFF5B4399),
+    val onTertiary: Color = if (isDark) Color(0xFF2E1A55) else Color(0xFFFFFFFF),
+    val tertiaryContainer: Color = if (isDark) Color(0xFF3E2D5F) else Color(0xFFEADDFF),
+    val onTertiaryContainer: Color = if (isDark) Color(0xFFEDE4FF) else Color(0xFF21005D),
+    val positive: Color = if (isDark) Color(0xFF7FD9A3) else Color(0xFF1B6D3B),
+    val positiveContainer: Color = if (isDark) Color(0xFF0F4A28) else Color(0xFFC3EFCF),
+    val onPositiveContainer: Color = if (isDark) Color(0xFFC3EFCF) else Color(0xFF00210C),
+    val highlight: Color = if (isDark) Color(0xFFF2CA85) else Color(0xFFD99318),
+    val onHighlight: Color = Color(0xFF2B1A00),
+    val inverseSurface: Color = if (isDark) Color(0xFFF2F4F1) else Color(0xFF1E262A),
+    val inverseOnSurface: Color = if (isDark) Color(0xFF182024) else Color(0xFFF2F4F1),
+    val inversePrimary: Color = if (isDark) Color(0xFF1C6B5D) else Color(0xFFC4E7DE),
 ) {
     companion object {
         val DefaultDark = StillPalette(

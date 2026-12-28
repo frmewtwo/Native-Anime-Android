@@ -1,8 +1,8 @@
 package dev.nativeanime.alpha
 
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -28,20 +28,17 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -172,10 +169,10 @@ internal fun EpisodeBrowserToolbar(
                     StillIconButton(
                         description = "Refresh episodes",
                         onClick = onRefresh,
-                        size = 36.dp,
+                        size = 48.dp,
                         border = false,
                     ) {
-                        StillIcon(AlphaIcon.Refresh, palette.accent, Modifier.size(17.dp))
+                        StillIcon(AlphaIcon.Refresh, palette.accent, Modifier.size(18.dp))
                     }
                 }
             }
@@ -184,35 +181,25 @@ internal fun EpisodeBrowserToolbar(
     }
 }
 
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 internal fun EpisodeRefreshIndicator(modifier: Modifier = Modifier) {
     val palette = LocalStillPalette.current
     val motion = LocalStillMotionEnabled.current
-    val phase = remember { mutableFloatStateOf(0.5f) }
-    LaunchedEffect(motion) {
-        if (!motion) {
-            phase.floatValue = 0.5f
-            return@LaunchedEffect
-        }
-        val start = withFrameNanos { it }
-        while (true) {
-            withFrameNanos { now -> phase.floatValue = ((now - start) % 1_100_000_000L) / 1_100_000_000f }
-        }
-    }
-    Canvas(
-        modifier.fillMaxWidth().height(4.dp).semantics { contentDescription = "Loading episodes" },
-    ) {
-        val radius = CornerRadius(size.height / 2f)
-        val center = size.width * (phase.floatValue * 1.5f - 0.25f)
-        val halfWidth = size.width / 4f
-        drawRoundRect(palette.surfaceHigh, cornerRadius = radius)
-        drawRoundRect(
-            Brush.horizontalGradient(
-                listOf(Color.Transparent, palette.accent, Color.Transparent),
-                startX = center - halfWidth,
-                endX = center + halfWidth,
-            ),
-            cornerRadius = radius,
+    if (motion) {
+        LinearWavyProgressIndicator(
+            modifier = modifier.fillMaxWidth().semantics { contentDescription = "Loading episodes" },
+            color = palette.accent,
+            trackColor = palette.surfaceHigh,
+        )
+    } else {
+        Box(
+            modifier
+                .fillMaxWidth()
+                .height(4.dp)
+                .clip(CircleShape)
+                .background(palette.accent.copy(alpha = 0.55f))
+                .semantics { contentDescription = "Loading episodes" },
         )
     }
 }
@@ -227,45 +214,66 @@ internal fun EpisodeFilterPill(
 ) {
     val palette = LocalStillPalette.current
     val motion = LocalStillMotionEnabled.current && LocalStillThemeConfig.current.expressiveMotion
+    val haptics = rememberStillHaptics()
     val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
     val bg by animateColorAsState(
         targetValue = if (selected) palette.accent else palette.surfaceHigh,
         animationSpec = if (motion) StillMotion.colorEffect else tween(0),
         label = "Episode filter pill bg",
     )
+    val corner by animateDpAsState(
+        targetValue = when {
+            pressed -> 10.dp
+            selected -> 18.dp
+            else -> 13.dp
+        },
+        animationSpec = if (motion) StillMotion.dpSpatial else tween(0),
+        label = "Episode filter pill corner",
+    )
     val fg = if (selected) palette.onAccent else palette.ink
-    val shape = RoundedCornerShape(if (selected) 16.dp else 12.dp)
-    Row(
+    val shape = RoundedCornerShape(corner)
+    Box(
         modifier = modifier
-            .stillSpringPress(interaction, pressedScale = 0.94f)
-            .clip(shape)
-            .background(bg)
-            .then(
-                if (!selected) Modifier.border(1.dp, palette.border, shape) else Modifier,
-            )
+            .heightIn(min = 48.dp)
             .clickable(
                 interactionSource = interaction,
                 indication = null,
                 role = Role.Button,
-                onClick = onClick,
-            )
-            .heightIn(min = 36.dp)
-            .padding(horizontal = 12.dp, vertical = 7.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(5.dp),
-    ) {
-        if (icon != null) {
-            StillIcon(icon, fg, Modifier.size(15.dp))
-        }
-        BasicText(
-            text = label,
-            style = TextStyle(
-                color = fg,
-                fontSize = 12.5.sp,
-                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                onClick = {
+                    haptics(StillHaptic.Tap)
+                    onClick()
+                },
             ),
-            maxLines = 1,
-        )
+        contentAlignment = Alignment.Center,
+    ) {
+        Row(
+            modifier = Modifier
+                .stillSpringPress(interaction, pressedScale = 0.94f)
+                .clip(shape)
+                .background(bg)
+                .then(
+                    if (!selected) Modifier.border(1.dp, palette.border, shape) else Modifier,
+                )
+                .heightIn(min = 36.dp)
+                .padding(horizontal = 12.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            if (icon != null) {
+                StillIcon(icon, fg, Modifier.size(15.dp))
+            }
+            BasicText(
+                text = label,
+                style = TextStyle(
+                    fontFamily = StillTitleFont,
+                    color = fg,
+                    fontSize = 12.5.sp,
+                    fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
+                ),
+                maxLines = 1,
+            )
+        }
     }
 }
 
@@ -438,9 +446,10 @@ internal fun EpisodeBrowserRow(
                         item.title
                     },
                     style = TextStyle(
+                        fontFamily = StillTitleFont,
                         color = if (item.completed && !item.isCurrent) palette.muted else palette.ink,
                         fontSize = 14.5.sp,
-                        fontWeight = if (item.isCurrent) FontWeight.SemiBold else FontWeight.Medium,
+                        fontWeight = if (item.isCurrent) FontWeight.Bold else FontWeight.SemiBold,
                     ),
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
@@ -451,7 +460,7 @@ internal fun EpisodeBrowserRow(
                 if (cleanJpTitle != null) {
                     BasicText(
                         text = cleanJpTitle,
-                        style = TextStyle(
+                        style = StillTextStyles.description.copy(
                             color = palette.subtle,
                             fontSize = 11.5.sp,
                         ),
@@ -482,8 +491,10 @@ internal fun EpisodeBrowserRow(
                         BasicText(
                             text = secondaryLine,
                             style = TextStyle(
+                                fontFamily = StillTitleFont,
                                 color = if (item.isCurrent) palette.accent else palette.muted,
                                 fontSize = 12.sp,
+                                fontWeight = if (item.isCurrent) FontWeight.SemiBold else FontWeight.Normal,
                             ),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -570,67 +581,67 @@ private fun EpisodeBadgePill(
 @Composable
 internal fun EpisodeActionsSheet(
     item: BrowserEpisodeItem,
-    blur: Boolean,
+    @Suppress("UNUSED_PARAMETER") blur: Boolean,
     onDismiss: () -> Unit,
     onPlayFromStart: (() -> Unit)? = null,
     onResume: (() -> Unit)? = null,
     onToggleWatched: (() -> Unit)? = null,
 ) {
     val palette = LocalStillPalette.current
-    AlphaSheet(onDismiss = onDismiss, blur = blur) {
-        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            BasicText(
-                text = "Episode ${item.number}",
-                style = TextStyle(color = palette.accent, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold),
+    val hasResume = item.positionMs > 0L && !item.completed && onResume != null
+    val actions = buildList {
+        if (hasResume) {
+            add(
+                Triple(
+                    AlphaIcon.PlayCircle,
+                    "Resume from ${formatPlayerTime(item.positionMs)}",
+                    true to { onDismiss(); onResume?.invoke(); Unit },
+                ),
             )
+        }
+        if (onPlayFromStart != null) {
+            add(
+                Triple(
+                    if (hasResume) AlphaIcon.RestartAlt else AlphaIcon.Play,
+                    if (hasResume) "Play from start" else "Play episode",
+                    (!hasResume) to { onDismiss(); onPlayFromStart(); Unit },
+                ),
+            )
+        }
+        if (onToggleWatched != null) {
+            add(
+                Triple(
+                    if (item.completed) AlphaIcon.History else AlphaIcon.CheckCircle,
+                    if (item.completed) "Mark unwatched" else "Mark watched",
+                    false to { onDismiss(); onToggleWatched(); Unit },
+                ),
+            )
+        }
+    }
+
+    StillSheet(
+        onDismiss = onDismiss,
+        eyebrow = "Episode ${item.number}",
+        title = item.title,
+    ) {
+        item.jpTitle?.takeIf { it.isNotBlank() && !it.equals(item.title, ignoreCase = true) }?.let { jp ->
             BasicText(
-                text = item.title,
-                style = TextStyle(color = palette.ink, fontSize = 20.sp, fontWeight = FontWeight.SemiBold),
-                maxLines = 2,
+                text = jp,
+                style = StillTextStyles.description.copy(color = palette.muted, fontSize = 13.sp),
+                maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            item.jpTitle?.takeIf { it.isNotBlank() && !it.equals(item.title, ignoreCase = true) }?.let { jp ->
-                BasicText(
-                    text = jp,
-                    style = TextStyle(color = palette.muted, fontSize = 12.5.sp),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
         }
-
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            if (item.positionMs > 0L && !item.completed && onResume != null) {
+        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            actions.forEachIndexed { index, (icon, label, pair) ->
+                val (highlighted, onClick) = pair
                 EpisodeActionSheetRow(
-                    icon = AlphaIcon.PlayCircle,
-                    label = "Resume from ${formatPlayerTime(item.positionMs)}",
-                    highlighted = true,
-                    onClick = {
-                        onDismiss()
-                        onResume()
-                    },
-                )
-            }
-            if (onPlayFromStart != null) {
-                EpisodeActionSheetRow(
-                    icon = if (item.positionMs > 0L && !item.completed) AlphaIcon.RestartAlt else AlphaIcon.Play,
-                    label = if (item.positionMs > 0L && !item.completed) "Play from start" else "Play episode",
-                    highlighted = item.positionMs <= 0L || item.completed,
-                    onClick = {
-                        onDismiss()
-                        onPlayFromStart()
-                    },
-                )
-            }
-            if (onToggleWatched != null) {
-                EpisodeActionSheetRow(
-                    icon = if (item.completed) AlphaIcon.History else AlphaIcon.CheckCircle,
-                    label = if (item.completed) "Mark unwatched" else "Mark watched",
-                    highlighted = false,
-                    onClick = {
-                        onDismiss()
-                        onToggleWatched()
-                    },
+                    icon = icon,
+                    label = label,
+                    highlighted = highlighted,
+                    index = index,
+                    count = actions.size,
+                    onClick = onClick,
                 )
             }
         }
@@ -642,34 +653,74 @@ private fun EpisodeActionSheetRow(
     icon: AlphaIcon,
     label: String,
     highlighted: Boolean,
+    index: Int,
+    count: Int,
     onClick: () -> Unit,
 ) {
     val palette = LocalStillPalette.current
+    val haptics = rememberStillHaptics()
     val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val shape = if (highlighted) {
+        RoundedCornerShape(if (pressed) 16.dp else 22.dp)
+    } else {
+        stillGroupedItemShape(index, count, pressed)
+    }
+    val bg = when {
+        highlighted -> palette.accent
+        pressed -> palette.surfaceHigh
+        else -> palette.surface
+    }
+    val fg = if (highlighted) palette.onAccent else palette.ink
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 50.dp)
+            .heightIn(min = 54.dp)
             .stillSpringPress(interaction, pressedScale = 0.98f)
-            .clip(RoundedCornerShape(14.dp))
-            .background(if (highlighted) palette.accentDim else palette.surfaceHigh)
-            .clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 12.dp),
+            .clip(shape)
+            .background(bg)
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                role = Role.Button,
+                onClick = {
+                    haptics(if (highlighted) StillHaptic.Confirm else StillHaptic.Tap)
+                    onClick()
+                },
+            )
+            .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        StillIcon(
-            icon = icon,
-            tint = if (highlighted) palette.accent else palette.ink,
-            modifier = Modifier.size(20.dp),
-        )
+        Box(
+            Modifier
+                .size(36.dp)
+                .background(
+                    if (highlighted) palette.onAccent.copy(alpha = 0.16f) else palette.accent.copy(alpha = 0.12f),
+                    RoundedCornerShape(12.dp),
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            StillIcon(
+                icon = icon,
+                tint = if (highlighted) palette.onAccent else palette.accent,
+                modifier = Modifier.size(19.dp),
+            )
+        }
         BasicText(
             text = label,
             style = TextStyle(
-                color = if (highlighted) palette.accent else palette.ink,
+                fontFamily = StillTitleFont,
+                color = fg,
                 fontSize = 15.sp,
-                fontWeight = if (highlighted) FontWeight.SemiBold else FontWeight.Medium,
+                fontWeight = FontWeight.Bold,
             ),
+            modifier = Modifier.weight(1f),
+        )
+        StillIcon(
+            icon = AlphaIcon.Right,
+            tint = if (highlighted) palette.onAccent.copy(alpha = 0.8f) else palette.muted,
+            modifier = Modifier.size(18.dp),
         )
     }
 }

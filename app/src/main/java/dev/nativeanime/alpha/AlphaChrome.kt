@@ -8,6 +8,7 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -66,7 +67,9 @@ internal val alphaInk = StillPalette.DefaultDark.ink
 internal val alphaMuted = StillPalette.DefaultDark.muted
 internal val alphaAccent = StillPalette.DefaultDark.accent
 internal val alphaOnAccent = StillPalette.DefaultDark.onAccent
-private val navigationShape = RoundedCornerShape(34.dp)
+private val navigationShape = RoundedCornerShape(38.dp)
+private val navigationActiveItemShape = RoundedCornerShape(24.dp)
+private val navigationInactiveItemShape = RoundedCornerShape(18.dp)
 
 internal enum class CatalogTab(val label: String, val icon: AlphaIcon) {
     Home("Home", AlphaIcon.Home),
@@ -195,13 +198,13 @@ internal fun AlphaNavigation(
                 hazeState = hazeState,
                 blurEnabled = effectiveBlur,
                 blurStyle = blurStyle,
-                fallbackColor = palette.navCapsuleFallbackBg,
+                fallbackColor = if (palette.isDark) palette.surface.copy(alpha = 0.80f) else palette.navCapsuleFallbackBg,
                 shape = navigationShape,
             )
             .padding(5.dp),
         contentAlignment = Alignment.CenterStart,
     ) {
-        val spacing = 4.dp
+        val spacing = 3.dp
         val cellWidth = (maxWidth - spacing * (tabCount - 1)) / tabCount
         val stepPx = with(density) { (cellWidth + spacing).toPx() }.coerceAtLeast(1f)
         val currentStepPx by rememberUpdatedState(stepPx)
@@ -216,14 +219,14 @@ internal fun AlphaNavigation(
                 }
                 .width(cellWidth)
                 .heightIn(min = with(density) { pillHeightPx.toDp() })
-                .clip(navigationShape)
+                .clip(navigationActiveItemShape)
                 .then(
                     Modifier.stillBackdropBlur(
                         hazeState = null,
                         blurEnabled = false,
                         blurStyle = blurStyle,
                         fallbackColor = palette.accent,
-                        shape = navigationShape,
+                        shape = navigationActiveItemShape,
                     ),
                 ),
         )
@@ -356,11 +359,11 @@ internal fun AlphaNavigation(
                 val proximity = (1f - abs(activeFraction - tab.ordinal)).coerceIn(0f, 1f)
                 val tint = lerp(palette.navInactiveInk, palette.onAccent, proximity)
                 val isSelected = selected == tab
-                Row(
+                Column(
                     Modifier
                         .weight(1f)
-                        .heightIn(min = 48.dp)
-                        .clip(navigationShape)
+                        .heightIn(min = 50.dp)
+                        .clip(if (isSelected) navigationActiveItemShape else navigationInactiveItemShape)
                         .selectable(
                             selected = isSelected,
                             role = Role.Tab,
@@ -371,11 +374,22 @@ internal fun AlphaNavigation(
                                 }
                             },
                         )
-                        .padding(horizontal = 4.dp, vertical = 10.dp),
-                    horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
-                    verticalAlignment = Alignment.CenterVertically,
+                        .padding(horizontal = 6.dp, vertical = 6.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterVertically),
                 ) {
-                    StillIcon(tab.icon, tint, Modifier.size(18.dp), filled = proximity > 0.5f)
+                    val iconScale = if (effectiveMotion) 1f + (proximity * 0.08f) else 1f
+                    StillIcon(
+                        tab.icon,
+                        tint,
+                        Modifier
+                            .size(20.dp)
+                            .graphicsLayer {
+                                scaleX = iconScale
+                                scaleY = iconScale
+                            },
+                        filled = proximity > 0.5f,
+                    )
                     BasicText(
                         tab.label,
                         maxLines = 1,
@@ -383,8 +397,10 @@ internal fun AlphaNavigation(
                         overflow = TextOverflow.Ellipsis,
                         style = TextStyle(
                             color = tint,
-                            fontSize = 12.5.sp,
-                            fontWeight = if (proximity > 0.5f) FontWeight.SemiBold else FontWeight.Medium,
+                            fontFamily = StillTitleFont,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            lineHeight = 12.sp,
                         ),
                     )
                 }

@@ -83,6 +83,8 @@ internal class StillPreferencesStore internal constructor(
 
     fun setTitleArtworkMode(mode: TitleArtworkMode) = updateThemeConfig { it.copy(titleArtworkMode = mode) }
 
+    fun setPosterLayout(mode: PosterLayoutMode) = updateThemeConfig { it.copy(posterLayout = mode) }
+
     fun setExpressiveMotion(enabled: Boolean) = updateThemeConfig { it.copy(expressiveMotion = enabled) }
 
     fun setHapticsEnabled(enabled: Boolean) = updateThemeConfig { it.copy(hapticsEnabled = enabled) }
@@ -382,6 +384,7 @@ internal class StillPreferencesStore internal constructor(
         private const val KEY_AMBIENT_GLOW = "ambient_glow"
         private const val KEY_LEGACY_TITLE_ARTWORK = "title_artwork"
         private const val KEY_TITLE_ARTWORK_MODE = "title_artwork_mode"
+        private const val KEY_POSTER_LAYOUT = "poster_layout"
         private const val KEY_EXPRESSIVE_MOTION = "expressive_motion"
         private const val KEY_HAPTICS_ENABLED = "haptics_enabled"
 

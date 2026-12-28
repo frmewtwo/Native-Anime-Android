@@ -61,6 +61,8 @@ internal fun ExtensionsSheetContent(highlightedKey: String?) {
     var trustOnAdd by remember { mutableStateOf(false) }
     var editingSettingsFor by remember { mutableStateOf<ExtensionInstalledUiItem?>(null) }
     var settingsDraft by remember { mutableStateOf("{}") }
+    var pendingRemoveRepo by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var pendingRemoveExt by remember { mutableStateOf<Pair<String, String>?>(null) }
 
     LaunchedEffect(Unit) {
         StillExtensionController.refreshState(context)
@@ -150,7 +152,7 @@ internal fun ExtensionsSheetContent(highlightedKey: String?) {
                             settingsDraft = item.settingsJson
                         },
                         onRemove = {
-                            scope.launch { StillExtensionController.removeExtension(context, item.id) }
+                            pendingRemoveExt = item.id to item.name
                         },
                     )
                 }
@@ -166,17 +168,17 @@ internal fun ExtensionsSheetContent(highlightedKey: String?) {
         SettingRowBlock("extensions.available", highlightedKey) {
             BasicText(
                 "Available (${notInstalled.size})",
-                style = TextStyle(color = palette.ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
+                style = TextStyle(fontFamily = StillTitleFont, color = palette.ink, fontSize = 14.sp, fontWeight = FontWeight.Bold),
             )
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                notInstalled.forEach { ext ->
+            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                notInstalled.forEachIndexed { index, ext ->
                     val repo = repositories.firstOrNull { r ->
                         r.trustState != ExtensionTrustState.REVOKED
                     }
                     Row(
                         Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(18.dp))
+                            .clip(stillGroupedItemShape(index, notInstalled.size))
                             .background(palette.surfaceHigh)
                             .padding(horizontal = 12.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -185,13 +187,13 @@ internal fun ExtensionsSheetContent(highlightedKey: String?) {
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             BasicText(
                                 "${ext.name} · v${ext.version}",
-                                style = TextStyle(color = palette.ink, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold),
+                                style = TextStyle(fontFamily = StillTitleFont, color = palette.ink, fontSize = 13.5.sp, fontWeight = FontWeight.Bold),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
                             BasicText(
                                 ext.description.ifBlank { "SDK ${ext.sdkVersion} · ${ext.networkPermissions.domains.joinToString(", ").ifBlank { "no network" }}" },
-                                style = TextStyle(color = palette.muted, fontSize = 11.5.sp),
+                                style = StillTextStyles.description.copy(color = palette.muted, fontSize = 11.5.sp),
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -221,69 +223,26 @@ internal fun ExtensionsSheetContent(highlightedKey: String?) {
         ) {
             BasicText(
                 "Repositories (${repositories.size})",
-                style = TextStyle(color = palette.ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
+                style = TextStyle(fontFamily = StillTitleFont, color = palette.ink, fontSize = 14.sp, fontWeight = FontWeight.Bold),
             )
             StillChip(
-                label = if (addingRepo) "Cancel" else "Add repo",
+                label = "Add repo",
                 selected = addingRepo,
-                onClick = { addingRepo = !addingRepo },
+                onClick = { addingRepo = true },
             )
         }
-        AnimatedVisibility(visible = addingRepo) {
-            Column(
-                Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(palette.surfaceHigh)
-                    .padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                SettingsField(
-                    value = repoUrlInput,
-                    onChange = { repoUrlInput = it.take(512) },
-                    hint = "https://example.com/index.json",
-                    imeAction = ImeAction.Done,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(palette.surface)
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                )
-                StillSwitchRow(
-                    label = "Trust this repository",
-                    subtitle = "Only trust sources you control or have audited.",
-                    checked = trustOnAdd,
-                    onCheckedChange = { trustOnAdd = it },
-                )
-                SettingsActionButton(
-                    label = "Add repository",
-                    accent = true,
-                    enabled = repoUrlInput.trim().startsWith("https://"),
-                    onClick = {
-                        val url = repoUrlInput.trim()
-                        val trusted = trustOnAdd
-                        repoUrlInput = ""
-                        trustOnAdd = false
-                        addingRepo = false
-                        scope.launch {
-                            StillExtensionController.addRepository(context, url, trusted)
-                        }
-                    },
-                )
-            }
-        }
-        if (repositories.isEmpty() && !addingRepo) {
+        if (repositories.isEmpty()) {
             BasicText(
                 "Add an HTTPS repository manifest URL. Installed extensions stay usable offline.",
-                style = TextStyle(color = palette.muted, fontSize = 12.sp),
+                style = StillTextStyles.description.copy(color = palette.muted),
             )
         } else {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                repositories.forEach { repo ->
+            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                repositories.forEachIndexed { index, repo ->
                     Column(
                         Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(18.dp))
+                            .clip(stillGroupedItemShape(index, repositories.size))
                             .background(palette.surfaceHigh)
                             .padding(12.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -296,7 +255,7 @@ internal fun ExtensionsSheetContent(highlightedKey: String?) {
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 BasicText(
                                     repo.name,
-                                    style = TextStyle(color = palette.ink, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold),
+                                    style = TextStyle(fontFamily = StillTitleFont, color = palette.ink, fontSize = 13.5.sp, fontWeight = FontWeight.Bold),
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
@@ -304,12 +263,17 @@ internal fun ExtensionsSheetContent(highlightedKey: String?) {
                                     "${repo.extensionCount} ext · ${repo.trustState.name.lowercase()}" +
                                         if (repo.isSigned) " · signed" else "",
                                     style = TextStyle(
-                                        color = if (repo.trustState == ExtensionTrustState.TRUSTED) palette.accent else palette.muted,
+                                        fontFamily = StillTitleFont,
+                                        color = if (repo.trustState == ExtensionTrustState.TRUSTED) palette.positive else palette.muted,
                                         fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.Medium,
                                     ),
                                 )
                             }
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
                                 StillChip(
                                     label = "Refresh",
                                     selected = false,
@@ -330,21 +294,21 @@ internal fun ExtensionsSheetContent(highlightedKey: String?) {
                                 )
                                 Box(
                                     Modifier
-                                        .size(32.dp)
+                                        .size(48.dp)
                                         .clip(CircleShape)
                                         .clickable(role = Role.Button) {
-                                            scope.launch { StillExtensionController.removeRepository(context, repo.id) }
+                                            pendingRemoveRepo = repo.id to repo.name
                                         },
                                     contentAlignment = Alignment.Center,
                                 ) {
-                                    StillIcon(AlphaIcon.Delete, palette.muted, Modifier.size(16.dp))
+                                    StillIcon(AlphaIcon.Delete, palette.muted, Modifier.size(18.dp))
                                 }
                             }
                         }
                         if (!repo.lastError.isNullOrBlank()) {
                             BasicText(
                                 repo.lastError,
-                                style = TextStyle(color = palette.error, fontSize = 11.sp),
+                                style = StillTextStyles.description.copy(color = palette.error, fontSize = 11.5.sp),
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -355,35 +319,84 @@ internal fun ExtensionsSheetContent(highlightedKey: String?) {
         }
     }
 
+    if (addingRepo) {
+        androidx.compose.ui.window.Dialog(
+            onDismissRequest = { addingRepo = false },
+            properties = androidx.compose.ui.window.DialogProperties(
+                usePlatformDefaultWidth = false,
+                decorFitsSystemWindows = false,
+            ),
+        ) {
+            StillSheet(
+                onDismiss = { addingRepo = false },
+                eyebrow = "Extensions",
+                title = "Add repository",
+            ) {
+                SettingsField(
+                    value = repoUrlInput,
+                    onChange = { repoUrlInput = it.take(512) },
+                    hint = "https://example.com/index.json",
+                    imeAction = ImeAction.Done,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(palette.surfaceHigh)
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                )
+                StillSwitchRow(
+                    label = "Trust this repository",
+                    subtitle = "Only trust sources you control or have audited.",
+                    checked = trustOnAdd,
+                    grouped = true,
+                    onCheckedChange = { trustOnAdd = it },
+                )
+                SettingsActionButton(
+                    label = "Add repository",
+                    accent = true,
+                    enabled = repoUrlInput.trim().startsWith("https://"),
+                    onClick = {
+                        val url = repoUrlInput.trim()
+                        val trusted = trustOnAdd
+                        repoUrlInput = ""
+                        trustOnAdd = false
+                        addingRepo = false
+                        scope.launch {
+                            StillExtensionController.addRepository(context, url, trusted)
+                        }
+                    },
+                )
+            }
+        }
+    }
+
     val editing = editingSettingsFor
     if (editing != null) {
-        Column(
-            Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(18.dp))
-                .background(palette.surfaceHigh)
-                .padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+        androidx.compose.ui.window.Dialog(
+            onDismissRequest = { editingSettingsFor = null },
+            properties = androidx.compose.ui.window.DialogProperties(
+                usePlatformDefaultWidth = false,
+                decorFitsSystemWindows = false,
+            ),
         ) {
-            BasicText(
-                "Settings · ${editing.name}",
-                style = TextStyle(color = palette.ink, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold),
-            )
-            SettingsField(
-                value = settingsDraft,
-                onChange = { settingsDraft = it.take(4096) },
-                hint = "{}",
-                imeAction = ImeAction.Done,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(palette.surface)
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                StillChip(
-                    label = "Save",
-                    selected = true,
+            StillSheet(
+                onDismiss = { editingSettingsFor = null },
+                eyebrow = "Extension config",
+                title = editing.name,
+            ) {
+                SettingsField(
+                    value = settingsDraft,
+                    onChange = { settingsDraft = it.take(4096) },
+                    hint = "{}",
+                    imeAction = ImeAction.Done,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(palette.surfaceHigh)
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                )
+                SettingsActionButton(
+                    label = "Save config",
+                    accent = true,
                     onClick = {
                         val id = editing.id
                         val json = settingsDraft.trim().ifBlank { "{}" }
@@ -391,12 +404,53 @@ internal fun ExtensionsSheetContent(highlightedKey: String?) {
                         scope.launch { StillExtensionController.saveSettings(context, id, json) }
                     },
                 )
-                StillChip(
-                    label = "Cancel",
-                    selected = false,
-                    onClick = { editingSettingsFor = null },
-                )
             }
+        }
+    }
+
+    val removeRepoTarget = pendingRemoveRepo
+    if (removeRepoTarget != null) {
+        androidx.compose.ui.window.Dialog(
+            onDismissRequest = { pendingRemoveRepo = null },
+            properties = androidx.compose.ui.window.DialogProperties(
+                usePlatformDefaultWidth = false,
+                decorFitsSystemWindows = false,
+            ),
+        ) {
+            StillConfirmDialog(
+                title = "Remove repository?",
+                message = "Remove ${removeRepoTarget.second}? Extensions already installed remain on this device.",
+                confirmLabel = "Remove",
+                destructive = true,
+                onDismiss = { pendingRemoveRepo = null },
+                onConfirm = {
+                    pendingRemoveRepo = null
+                    scope.launch { StillExtensionController.removeRepository(context, removeRepoTarget.first) }
+                },
+            )
+        }
+    }
+
+    val removeExtTarget = pendingRemoveExt
+    if (removeExtTarget != null) {
+        androidx.compose.ui.window.Dialog(
+            onDismissRequest = { pendingRemoveExt = null },
+            properties = androidx.compose.ui.window.DialogProperties(
+                usePlatformDefaultWidth = false,
+                decorFitsSystemWindows = false,
+            ),
+        ) {
+            StillConfirmDialog(
+                title = "Remove extension?",
+                message = "Uninstall ${removeExtTarget.second} and clear its local configuration?",
+                confirmLabel = "Uninstall",
+                destructive = true,
+                onDismiss = { pendingRemoveExt = null },
+                onConfirm = {
+                    pendingRemoveExt = null
+                    scope.launch { StillExtensionController.removeExtension(context, removeExtTarget.first) }
+                },
+            )
         }
     }
 }
@@ -414,86 +468,94 @@ private fun InstalledExtensionRow(
     onRemove: () -> Unit,
 ) {
     val palette = LocalStillPalette.current
+    val healthBg = when (item.healthStatus) {
+        ProviderHealthStatus.HEALTHY -> palette.positiveContainer.copy(alpha = 0.7f)
+        ProviderHealthStatus.DEGRADED -> palette.highlight.copy(alpha = 0.2f)
+        ProviderHealthStatus.COOLDOWN, ProviderHealthStatus.BROKEN -> palette.errorContainer.copy(alpha = 0.75f)
+    }
     val healthColor = when (item.healthStatus) {
-        ProviderHealthStatus.HEALTHY -> palette.accent
-        ProviderHealthStatus.DEGRADED -> StillForcedSubtitleAccent
+        ProviderHealthStatus.HEALTHY -> palette.positive
+        ProviderHealthStatus.DEGRADED -> palette.highlight
         ProviderHealthStatus.COOLDOWN, ProviderHealthStatus.BROKEN -> palette.error
+    }
+    val healthIcon = when (item.healthStatus) {
+        ProviderHealthStatus.HEALTHY -> AlphaIcon.CheckCircle
+        ProviderHealthStatus.DEGRADED -> AlphaIcon.Info
+        ProviderHealthStatus.COOLDOWN, ProviderHealthStatus.BROKEN -> AlphaIcon.Error
     }
     Column(
         Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(18.dp))
+            .clip(RoundedCornerShape(20.dp))
             .background(palette.surfaceHigh)
             .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        StillSwitchRow(
+            label = "${item.name} · v${item.version}",
+            subtitle = "${item.trustState.name.lowercase()}" +
+                if (item.hasUpdate && item.availableVersion != null) " · Update v${item.availableVersion}" else "",
+            checked = item.enabled,
+            grouped = true,
+            onCheckedChange = onToggleEnabled,
+        )
         Row(
-            Modifier.fillMaxWidth(),
+            Modifier
+                .clip(CircleShape)
+                .background(healthBg)
+                .padding(horizontal = 9.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
         ) {
-            Box(
-                Modifier
-                    .size(8.dp)
-                    .clip(CircleShape)
-                    .background(healthColor),
-            )
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                BasicText(
-                    "${item.name} · v${item.version}",
-                    style = TextStyle(color = palette.ink, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                BasicText(
-                    "${item.healthStatus.name.lowercase()} · ${item.trustState.name.lowercase()}" +
-                        if (item.hasUpdate && item.availableVersion != null) " · Update v${item.availableVersion}" else "",
-                    style = TextStyle(color = palette.muted, fontSize = 11.5.sp),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            StillChip(
-                label = if (item.enabled) "On" else "Off",
-                selected = item.enabled,
-                onClick = { onToggleEnabled(!item.enabled) },
+            StillIcon(healthIcon, healthColor, Modifier.size(13.dp))
+            BasicText(
+                item.healthStatus.name.lowercase().replaceFirstChar { it.uppercase() },
+                style = TextStyle(fontFamily = StillTitleFont, color = healthColor, fontSize = 11.sp, fontWeight = FontWeight.Bold),
             )
         }
         if (!item.lastError.isNullOrBlank()) {
             BasicText(
                 item.lastError,
-                style = TextStyle(color = palette.error, fontSize = 11.sp),
+                style = StillTextStyles.description.copy(color = palette.error, fontSize = 11.5.sp),
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
         }
         Row(
             Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (canMoveUp) {
                 Box(
                     Modifier
-                        .size(30.dp)
+                        .size(48.dp)
                         .clip(CircleShape)
-                        .background(palette.surface)
                         .clickable(role = Role.Button, onClick = onMoveUp),
                     contentAlignment = Alignment.Center,
                 ) {
-                    StillIcon(AlphaIcon.ArrowUpward, palette.ink, Modifier.size(15.dp))
+                    Box(
+                        Modifier.size(34.dp).clip(CircleShape).background(palette.surface),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        StillIcon(AlphaIcon.ArrowUpward, palette.ink, Modifier.size(16.dp))
+                    }
                 }
             }
             if (canMoveDown) {
                 Box(
                     Modifier
-                        .size(30.dp)
+                        .size(48.dp)
                         .clip(CircleShape)
-                        .background(palette.surface)
                         .clickable(role = Role.Button, onClick = onMoveDown),
                     contentAlignment = Alignment.Center,
                 ) {
-                    StillIcon(AlphaIcon.ArrowDownward, palette.ink, Modifier.size(15.dp))
+                    Box(
+                        Modifier.size(34.dp).clip(CircleShape).background(palette.surface),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        StillIcon(AlphaIcon.ArrowDownward, palette.ink, Modifier.size(16.dp))
+                    }
                 }
             }
             Spacer(Modifier.weight(1f))
@@ -501,15 +563,14 @@ private fun InstalledExtensionRow(
                 StillChip(label = "Rollback", selected = false, onClick = onRollback)
             }
             StillChip(label = "Config", selected = false, onClick = onSettings)
-            Spacer(Modifier.width(2.dp))
             Box(
                 Modifier
-                    .size(30.dp)
+                    .size(48.dp)
                     .clip(CircleShape)
                     .clickable(role = Role.Button, onClick = onRemove),
                 contentAlignment = Alignment.Center,
             ) {
-                StillIcon(AlphaIcon.Delete, palette.muted, Modifier.size(16.dp))
+                StillIcon(AlphaIcon.Delete, palette.muted, Modifier.size(18.dp))
             }
         }
     }

@@ -130,17 +130,15 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                SharedTransitionLayout {
-                    CompositionLocalProvider(LocalSharedTransitionScope provides this) {
-                        when {
-                            nativeSmoke -> FoundationStatus()
-                            smokeBuild && playback.session?.request?.animeId == 0L -> {
-                                playback.session?.let { session ->
-                                    PlaybackScreen(session) { playback.close(this@MainActivity) }
-                                }
+                CompositionLocalProvider(LocalSharedTransitionScope provides null) {
+                    when {
+                        nativeSmoke -> FoundationStatus()
+                        smokeBuild && playback.session?.request?.animeId == 0L -> {
+                            playback.session?.let { session ->
+                                PlaybackScreen(session) { playback.close(this@MainActivity) }
                             }
-                            else -> CatalogApp(playback)
                         }
+                        else -> CatalogApp(playback)
                     }
                 }
             }
