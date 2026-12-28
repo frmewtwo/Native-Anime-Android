@@ -86,7 +86,6 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -1604,7 +1603,7 @@ private fun SheetHeader(title: String, onDismiss: () -> Unit) {
         BasicText(
             text = title,
             modifier = Modifier.weight(1f),
-            style = TextStyle(color = palette.ink, fontSize = 22.sp, fontWeight = FontWeight.SemiBold),
+            style = TextStyle(color = palette.ink, fontFamily = StillTitleFont, fontSize = 24.sp, fontWeight = FontWeight.Bold),
         )
         StillIconButton(
             description = "Close",
@@ -1764,14 +1763,14 @@ internal fun PlayerOptionsSheet(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun PlayerSubtitleStyleSheet(
     style: SubtitleStyleConfig,
     onChange: (SubtitleStyleConfig) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    PlayerSheet(onDismiss = onDismiss) {
+    // The live engine remains visible above the portrait sheet or beside the landscape sheet.
+    PlayerSheet(onDismiss = onDismiss, portraitHeightFraction = 0.53f, scrimAlpha = 0.12f) {
         SheetHeader("Subtitle Studio", onDismiss)
         Column(
             Modifier.fillMaxWidth().weight(1f, fill = false).verticalScroll(rememberScrollState()),
@@ -1781,75 +1780,105 @@ private fun PlayerSubtitleStyleSheet(
     }
 }
 
+@Composable
+private fun StudioSection(title: String, content: @Composable () -> Unit) {
+    val palette = LocalStillPalette.current
+    Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+        BasicText(title, style = TextStyle(
+            fontFamily = StillTitleFont, color = palette.ink, fontSize = 13.sp, fontWeight = FontWeight.Bold,
+        ))
+        content()
+    }
+}
+
+@Composable
+private fun StudioPanel(index: Int, count: Int, content: @Composable () -> Unit) {
+    Column(
+        Modifier.fillMaxWidth()
+            .clip(stillGroupedItemShape(index, count))
+            .background(LocalStillPalette.current.surface)
+            .padding(horizontal = 12.dp, vertical = 9.dp),
+        verticalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        content()
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun SubtitleStudioControls(style: SubtitleStyleConfig, onChange: (SubtitleStyleConfig) -> Unit) {
     val palette = LocalStillPalette.current
-    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Box(
-            Modifier.fillMaxWidth().height(112.dp).clip(RoundedCornerShape(16.dp))
-                .background(palette.surfaceHigh).border(1.dp, palette.border, RoundedCornerShape(16.dp))
-                .padding(bottom = (7 + 100 * style.bottomMargin).dp, start = 8.dp, end = 8.dp),
-            contentAlignment = Alignment.BottomCenter,
-        ) {
-            val sample = "Even still frames carry momentum."
-            val outline = style.edge == SubtitleEdgePreset.Outline || style.edge == SubtitleEdgePreset.Both
-            val shadow = style.edge == SubtitleEdgePreset.DropShadow || style.edge == SubtitleEdgePreset.Both
-            val sampleStyle = TextStyle(
-                color = Color(style.color.argb),
-                fontSize = (16f * style.fontScale).sp,
-                fontWeight = FontWeight.Medium,
-                textAlign = TextAlign.Center,
-                shadow = if (shadow) Shadow(Color.Black, Offset(1.5f, 2f), 4f) else null,
-            )
-            val stroke = with(LocalDensity.current) { 2.dp.toPx() }
-            Box(
-                Modifier.background(Color(style.backgroundArgb), RoundedCornerShape(5.dp))
-                    .padding(horizontal = 7.dp, vertical = 3.dp),
-            ) {
-                if (outline) {
-                    BasicText(
-                        sample,
-                        Modifier.clearAndSetSemantics {},
-                        style = sampleStyle.copy(color = Color.Black, drawStyle = Stroke(stroke)),
+    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        StudioSection("Style presets") {
+            StudioPanel(0, 1) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    SubtitleStudioPreset.entries.forEach { preset ->
+                        val applied = preset.style.copy(autoPairForcedSigns = style.autoPairForcedSigns, delayMs = style.delayMs)
+                        SheetPillButton(preset.label, selected = style == applied) { onChange(applied) }
+                    }
+                }
+            }
+        }
+
+        StudioSection("Typography & placement") {
+            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                StudioPanel(0, 5) {
+                    SubtitleStudioSlider("Font size", style.fontScale, 0.7f..1.6f) { onChange(style.copy(fontScale = it)) }
+                }
+                StudioPanel(1, 5) {
+                    SubtitleStudioSlider("Background opacity", style.boxOpacity, 0f..1f) { onChange(style.copy(boxOpacity = it)) }
+                }
+                StudioPanel(2, 5) {
+                    SubtitleStudioSlider("Bottom margin", style.bottomMargin, 0f..0.25f) { onChange(style.copy(bottomMargin = it)) }
+                }
+                StudioPanel(3, 5) {
+                    BasicText("Text color", style = TextStyle(color = palette.ink, fontSize = 14.sp))
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        SubtitleColorPreset.entries.forEach { color ->
+                            Box(
+                                Modifier.size(48.dp)
+                                    .semantics { contentDescription = color.label; selected = style.color == color }
+                                    .clickable(role = Role.RadioButton) { onChange(style.copy(color = color)) },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Box(Modifier.size(36.dp).clip(CircleShape).background(Color(color.argb)),
+                                    contentAlignment = Alignment.Center) {
+                                    if (style.color == color) StillIcon(AlphaIcon.Check, alphaOnAccent, Modifier.size(18.dp))
+                                }
+                            }
+                        }
+                    }
+                }
+                StudioPanel(4, 5) {
+                    BasicText("Edge treatment", style = TextStyle(color = palette.ink, fontSize = 14.sp))
+                    StillSegmentedGroup(
+                        options = SubtitleEdgePreset.entries.filter { it != SubtitleEdgePreset.BackgroundBox },
+                        selected = style.edge,
+                        labelOf = { it.label },
+                        onSelect = { onChange(style.copy(edge = it)) },
                     )
                 }
-                BasicText(sample, style = sampleStyle)
             }
         }
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            SubtitleStudioPreset.entries.forEach { preset ->
-                val presetStyle = preset.style.copy(autoPairForcedSigns = style.autoPairForcedSigns, delayMs = style.delayMs)
-                SheetPillButton(preset.label, selected = style == presetStyle) { onChange(presetStyle) }
-            }
-        }
-        SubtitleStudioSlider("Font size", style.fontScale, 0.7f..1.6f) { onChange(style.copy(fontScale = it)) }
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            SubtitleColorPreset.entries.forEach { color ->
-                Box(
-                    Modifier.size(42.dp).clip(CircleShape).background(Color(color.argb))
-                        .border(if (style.color == color) 3.dp else 1.dp, palette.accent, CircleShape)
-                        .semantics { contentDescription = color.label; selected = style.color == color }
-                        .clickable(role = Role.RadioButton) { onChange(style.copy(color = color)) },
+
+        StudioSection("Tracks & synchronization") {
+            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                StillSwitchRow(
+                    "Auto-pair forced signs", checked = style.autoPairForcedSigns,
+                    subtitle = "Pairs signs with dialogue in Spyou-MPV",
+                    onCheckedChange = { onChange(style.copy(autoPairForcedSigns = it)) },
                 )
+                StillSwitchRow("Override ASS styles", checked = style.overrideAssStyles,
+                    onCheckedChange = { onChange(style.copy(overrideAssStyles = it)) })
+                StudioPanel(2, 3) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        BasicText("Delay\n${style.delayMs} ms", Modifier.weight(1f),
+                            style = TextStyle(color = palette.ink, fontSize = 14.sp))
+                        SheetPillButton("−50 ms", false) { onChange(style.copy(delayMs = (style.delayMs - 50).coerceAtLeast(-5000))) }
+                        SheetPillButton("+50 ms", false) { onChange(style.copy(delayMs = (style.delayMs + 50).coerceAtMost(5000))) }
+                    }
+                }
             }
-        }
-        StillSegmentedGroup(
-            options = SubtitleEdgePreset.entries.filter { it != SubtitleEdgePreset.BackgroundBox },
-            selected = style.edge,
-            labelOf = { it.label },
-            onSelect = { onChange(style.copy(edge = it)) },
-        )
-        SubtitleStudioSlider("Background box", style.boxOpacity, 0f..1f) { onChange(style.copy(boxOpacity = it)) }
-        SubtitleStudioSlider("Bottom margin", style.bottomMargin, 0f..0.25f) { onChange(style.copy(bottomMargin = it)) }
-        StillSwitchRow("Auto-pair forced signs", checked = style.autoPairForcedSigns,
-            subtitle = "Pairs signs with dialogue in Spyou-MPV", onCheckedChange = { onChange(style.copy(autoPairForcedSigns = it)) })
-        StillSwitchRow("Override ASS styles", checked = style.overrideAssStyles,
-            onCheckedChange = { onChange(style.copy(overrideAssStyles = it)) })
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            BasicText("Delay  ${style.delayMs} ms", Modifier.weight(1f), style = TextStyle(color = palette.ink, fontSize = 14.sp))
-            SheetPillButton("−50 ms", false) { onChange(style.copy(delayMs = (style.delayMs - 50).coerceAtLeast(-5000))) }
-            SheetPillButton("+50 ms", false) { onChange(style.copy(delayMs = (style.delayMs + 50).coerceAtMost(5000))) }
         }
     }
 }
@@ -1861,7 +1890,11 @@ private fun SubtitleStudioSlider(
     range: ClosedFloatingPointRange<Float>,
     onChange: (Float) -> Unit,
 ) {
-    BasicText(label, style = TextStyle(color = LocalStillPalette.current.ink, fontSize = 14.sp))
+    val palette = LocalStillPalette.current
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        BasicText(label, style = TextStyle(color = palette.ink, fontSize = 14.sp))
+        BasicText("${(value * 100).roundToInt()}%", style = TextStyle(color = palette.accent, fontSize = 13.sp))
+    }
     StillExpressiveSlider(
         value = value,
         valueRange = range,

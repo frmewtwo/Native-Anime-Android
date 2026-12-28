@@ -40,6 +40,8 @@ import androidx.compose.ui.unit.dp
 @Composable
 internal fun PlayerSheet(
     onDismiss: () -> Unit,
+    portraitHeightFraction: Float = 0.85f,
+    scrimAlpha: Float = 0.4f,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val palette = LocalStillPalette.current
@@ -53,7 +55,7 @@ internal fun PlayerSheet(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color(0x66000000))
+            .background(Color.Black.copy(alpha = scrimAlpha))
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
@@ -84,7 +86,7 @@ internal fun PlayerSheet(
             )
         } else {
             val sheetShape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
-            val maxSheetHeight = (config.screenHeightDp * 0.85f).dp.coerceAtLeast(260.dp)
+            val maxSheetHeight = (config.screenHeightDp * portraitHeightFraction).dp.coerceAtLeast(240.dp)
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
