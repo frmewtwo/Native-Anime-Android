@@ -16,3 +16,18 @@ internal enum class TitleArtworkMode(val key: String, val label: String) {
 }
 
 internal enum class TitleArtworkSurface { Hero, Featured, Compact }
+
+internal enum class HeroArtworkKind { TmdbBackdrop, AniListBanner, TmdbPoster, AniListCover }
+
+internal data class HeroArtworkCandidate(val kind: HeroArtworkKind, val url: String)
+
+internal fun heroArtworkCandidates(
+    backdrop: String?, banner: String?, poster: String?, cover: String?,
+): List<HeroArtworkCandidate> = listOf(
+    HeroArtworkKind.TmdbBackdrop to backdrop,
+    HeroArtworkKind.AniListBanner to banner,
+    HeroArtworkKind.TmdbPoster to poster,
+    HeroArtworkKind.AniListCover to cover,
+).mapNotNull { (kind, url) ->
+    url?.takeIf { it.startsWith("https://") }?.let { HeroArtworkCandidate(kind, it) }
+}.distinctBy(HeroArtworkCandidate::url)

@@ -210,6 +210,9 @@ impl ExtensionCache {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()?;
+        let _span = crate::extensions::latency::span(
+            crate::extensions::latency::Metric::PersistentCacheRead,
+        );
         let path = disk_path(&root, ns, key);
         let entry = read_disk_entry(&path, key, unix_secs())?;
         let remaining = entry.expires_secs.saturating_sub(unix_secs());

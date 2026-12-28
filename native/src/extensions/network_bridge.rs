@@ -503,7 +503,11 @@ impl ExtensionNetworkBridge {
                 }
                 self.admit(provider_id)?;
                 latency::add(Metric::HttpRequest, 1);
-                match req.send().await {
+                let result = {
+                    let _span = latency::span(Metric::HttpHeaders);
+                    req.send().await
+                };
+                match result {
                     Ok(resp) => {
                         let status = resp.status();
                         if matches!(
@@ -658,6 +662,7 @@ impl ExtensionNetworkBridge {
 
             let mut resp = response;
             let mut buf = Vec::new();
+            let _body_span = latency::span(Metric::HttpBody);
             while let Some(chunk) =
                 resp.chunk()
                     .await

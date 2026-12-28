@@ -20,9 +20,17 @@ pub enum Metric {
     HttpRequest,
     HttpReuse,
     WorkerAcquired,
+    WorkerLookup,
+    ContextCreation,
+    ModuleEvaluation,
+    ProviderInitialize,
+    ProviderSnapshotBuild,
+    PersistentCacheRead,
+    HttpHeaders,
+    HttpBody,
 }
 
-const LABELS: [&str; 12] = [
+const LABELS: [&str; 20] = [
     "queueUs",
     "quickJsColdUs",
     "quickJsWarmUs",
@@ -35,6 +43,14 @@ const LABELS: [&str; 12] = [
     "httpRequests",
     "httpReuse",
     "workerAcquired",
+    "workerLookupUs",
+    "quickJsContextUs",
+    "moduleEvaluationUs",
+    "providerInitializeUs",
+    "providerSnapshotBuildUs",
+    "persistentCacheReadUs",
+    "httpToHeadersUs",
+    "httpBodyUs",
 ];
 
 pub struct ProviderTrace {

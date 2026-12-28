@@ -845,6 +845,7 @@ internal class MpvPlayerTransport(
                     snapshot = snapshot.copy(
                         state = PlayerPlaybackState.Buffering,
                         loadingStage = "Preparing video",
+                        videoOutputReady = false,
                         errorMessage = null,
                         errorKind = PlayerErrorKind.None,
                     )

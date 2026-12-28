@@ -121,6 +121,18 @@ class StillApplication : Application(), SingletonImageLoader.Factory {
             .build()
     }
 
+    override fun onCreate() {
+        super.onCreate()
+        if (Build.VERSION.SDK_INT >= 29) {
+            val power = getSystemService(android.os.PowerManager::class.java)
+            power?.let {
+                val severe = android.os.PowerManager.THERMAL_STATUS_SEVERE
+                StillExtensionController.onThermalStatus(it.currentThermalStatus >= severe)
+                it.addThermalStatusListener { status -> StillExtensionController.onThermalStatus(status >= severe) }
+            }
+        }
+    }
+
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         StillExtensionController.onMemoryPressureIfInitialized(level)

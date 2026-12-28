@@ -236,6 +236,11 @@ impl PriorityScheduler {
         self.dispatch_locked(&mut guard);
     }
 
+    pub fn can_warm_up(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        !state.thermal_severe && state.memory_pressure < 10 && !state.active_playback
+    }
+
     pub fn stats(&self) -> RuntimePoolStats {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.remove_abandoned();

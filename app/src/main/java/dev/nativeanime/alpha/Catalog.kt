@@ -146,6 +146,7 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.async
+import androidx.compose.runtime.withFrameNanos
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.collectLatest
@@ -245,13 +246,11 @@ internal fun CatalogApp(playback: PlaybackSessionModel) {
             if (connection == ArtworkConnection.Rejected) validated = false
         }
     }
-    val posters = remember(artworkToken) {
+    val posters = remember(artworkToken, cacheClearEpoch) {
         VisiblePosters(artworkToken, scope, onError = reportArtworkError)
     }
-    LaunchedEffect(cacheClearEpoch) {
-        if (cacheClearEpoch > 0L) {
-            posters.clear()
-        }
+    androidx.compose.runtime.DisposableEffect(posters) {
+        onDispose { posters.clear() }
     }
 
     var home by remember { mutableStateOf<Discovery?>(null) }
@@ -305,6 +304,15 @@ internal fun CatalogApp(playback: PlaybackSessionModel) {
             homeError = true
         }
         homeLoading = false
+    }
+
+    val homeFrameEligible = home != null && animeId == null && tab == CatalogTab.Home && activePlayback == null
+    LaunchedEffect(homeFrameEligible) {
+        if (homeFrameEligible) {
+            withFrameNanos { }
+            withFrameNanos { }
+            StillExtensionController.warmUpAfterHomeFrame(context)
+        }
     }
 
     val back: () -> Unit = {
@@ -399,8 +407,7 @@ internal fun CatalogApp(playback: PlaybackSessionModel) {
                                     activity?.let { playback.open(it, request) }
                                 },
                                 rememberArtwork = { anime, artwork ->
-                                    artwork.poster?.let { posters.cache(anime.id, it) }
-                                    posters.cacheTitle(anime.id, anime.title.display(), artwork.logo)
+                                    posters.cacheHero(anime.id, anime.title.display(), artwork)
                                 },
                             )
                         } else tabState.SaveableStateProvider(activeTab.name) {
@@ -411,7 +418,6 @@ internal fun CatalogApp(playback: PlaybackSessionModel) {
                                     error = homeError,
                                     retry = { homeRetry++ },
                                     token = artworkToken,
-                                    cacheClearEpoch = cacheClearEpoch,
                                     posters = posters,
                                     state = homeListState,
                                     onSearch = { selectTab(CatalogTab.Search) },
@@ -611,7 +617,7 @@ private fun CatalogBody(
     }
 }
 
-private class VisiblePosters(
+internal class VisiblePosters(
     private val token: String,
     private val scope: CoroutineScope,
     private val elapsedMillis: () -> Long = { System.nanoTime() / 1_000_000L },
@@ -621,11 +627,79 @@ private class VisiblePosters(
     private class Pending(val request: Deferred<Unit>, var readers: Int = 0)
     data class TitleLogo(val title: String, val url: String)
 
+    private data class HeroEntry(val artwork: Artwork?, val retryAt: Long)
+    private val heroValues = mutableStateMapOf<UInt, HeroEntry>()
+    private val heroPending = mutableMapOf<UInt, Pending>()
+
+    fun hero(id: UInt): Artwork? = heroValues[id]?.artwork
+
+    fun cacheHero(id: UInt, title: String, artwork: Artwork) {
+        storeHero(id, HeroEntry(artwork, Long.MAX_VALUE))
+        artwork.poster?.let { cache(id, it) }
+        cacheTitle(id, title, artwork.logo)
+    }
+
+    private fun storeHero(id: UInt, entry: HeroEntry) {
+        if (heroValues.size >= 32 && id !in heroValues) {
+            heroValues.keys.firstOrNull()?.let(heroValues::remove)
+        }
+        heroValues[id] = entry
+    }
+
+    suspend fun loadHero(anime: AnimeSummary) {
+        val id = anime.id
+        if (token.isBlank()) return
+        val cached = heroValues[id]
+        if (cached != null && elapsedMillis() < cached.retryAt) {
+            android.util.Log.d("StillArtwork", "hero memory cache hit")
+            return
+        }
+        val job = heroPending.getOrPut(id) {
+            Pending(scope.async<Unit>(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+                try {
+                    val result = withContext(Dispatchers.IO) {
+                        uniffi.native_anime_core.loadHeroArtwork(id, token)
+                    }
+                    ensureActive()
+                    if (result.cacheHit) android.util.Log.d("StillArtwork", "hero shared cache hit")
+                    val art = result.artwork
+                    if (art == null) {
+                        storeHero(id, HeroEntry(null, elapsedMillis() + 3_600_000L))
+                        android.util.Log.d("StillArtwork", "hero title unmatched")
+                    } else {
+                        cacheHero(id, anime.title.display(), art)
+                        if (art.backdrop == null) android.util.Log.d("StillArtwork", "hero backdrop missing")
+                    }
+                } catch (error: CatalogException) {
+                    storeHero(id, HeroEntry(null, elapsedMillis() + 30_000L))
+                    val reason = if (error is CatalogException.Unauthorized) "authentication failed" else "lookup failed"
+                    android.util.Log.d("StillArtwork", "hero $reason")
+                    onError(error)
+                }
+            })
+        }
+        job.readers++
+        try {
+            job.request.await()
+        } finally {
+            job.readers--
+            if (job.readers == 0 && heroPending[id] === job) {
+                heroPending.remove(id)
+                job.request.cancel()
+            }
+        }
+    }
+
     private val titles = mutableStateMapOf<UInt, TitleLogo>()
     private val values = mutableStateMapOf<UInt, Entry>()
     private val pending = mutableMapOf<UInt, Pending>()
 
     fun clear() {
+        pending.values.forEach { it.request.cancel() }
+        heroPending.values.forEach { it.request.cancel() }
+        pending.clear()
+        heroPending.clear()
+        heroValues.clear()
         values.clear()
         titles.clear()
     }
@@ -728,7 +802,6 @@ private fun HomeScreen(
     error: Boolean,
     retry: () -> Unit,
     token: String,
-    cacheClearEpoch: Long,
     posters: VisiblePosters,
     state: LazyListState,
     onSearch: () -> Unit,
@@ -786,7 +859,6 @@ private fun HomeScreen(
                     featuredList = featuredList,
                     loading = loading && home == null,
                     token = token,
-                    cacheClearEpoch = cacheClearEpoch,
                     posters = posters,
                     progressVersion = progressVersion,
                     onRefresh = retry,
@@ -843,7 +915,6 @@ private fun HomeHeroShowcase(
     featuredList: List<AnimeSummary>,
     loading: Boolean,
     token: String,
-    cacheClearEpoch: Long,
     posters: VisiblePosters,
     progressVersion: Long,
     onRefresh: () -> Unit,
@@ -864,8 +935,6 @@ private fun HomeHeroShowcase(
         (screen.screenHeightDp * 0.58f).dp.coerceIn(405.dp, 490.dp)
     }
 
-    val enhancements = remember(token, cacheClearEpoch) { mutableStateMapOf<UInt, Artwork>() }
-    val failedBanners = remember(featuredList, cacheClearEpoch) { mutableStateMapOf<UInt, Boolean>() }
     var activeIndex by rememberSaveable(featuredList.size) { mutableIntStateOf(0) }
 
     if (featuredList.isEmpty()) {
@@ -908,12 +977,15 @@ private fun HomeHeroShowcase(
         }
     }
 
-    LaunchedEffect(activeFeatured.id, token, cacheClearEpoch) {
-        if (token.isBlank() || enhancements.containsKey(activeFeatured.id)) return@LaunchedEffect
-        delay(220)
-        catalogCall { loadArtwork(loadAnime(activeFeatured.id), token) }?.let { artwork ->
-            enhancements[activeFeatured.id] = artwork
-            posters.cacheTitle(activeFeatured.id, activeFeatured.title.display(), artwork.logo)
+    LaunchedEffect(activeFeatured.id, posters) {
+        if (token.isBlank()) return@LaunchedEffect
+        posters.loadHero(activeFeatured)
+        // Limit speculative lookups to the immediately adjacent slides.
+        if (featuredList.size > 1) {
+            listOf(
+                featuredList[(safeIndex + 1) % featuredList.size],
+                featuredList[(safeIndex + featuredList.size - 1) % featuredList.size],
+            ).distinctBy { it.id }.forEach { posters.loadHero(it) }
         }
     }
 
@@ -997,35 +1069,13 @@ private fun HomeHeroShowcase(
                 },
                 label = "Home hero artwork crossfade",
             ) { item ->
-                val bannerFailed = failedBanners[item.id] == true
-                val safeBanner = item.bannerImage?.takeIf { !bannerFailed && it.startsWith("https://") }
-                val cover = item.coverImage?.best()
-                val backdrop = enhancements[item.id]?.backdrop
-                val primaryArt = safeBanner ?: cover
-                val enhancementArt = backdrop
-                if (primaryArt == null && enhancementArt == null) {
-                    Box(
-                        Modifier
-                            .fillMaxSize()
-                            .background(
-                                Brush.verticalGradient(
-                                    0f to palette.surfaceHighest,
-                                    1f to palette.background,
-                                ),
-                            ),
-                    )
-                } else {
-                    LayeredArtwork(
-                        base = primaryArt,
-                        enhancement = enhancementArt,
-                        modifier = Modifier.fillMaxSize(),
-                        baseScale = ContentScale.Crop,
-                        baseAlignment = Alignment.TopCenter,
-                        onBaseError = {
-                            if (safeBanner != null) failedBanners[item.id] = true
-                        },
-                    )
-                }
+                val artwork = posters.hero(item.id).takeIf { token.isNotBlank() }
+                HomeHeroArtwork(
+                    candidates = heroArtworkCandidates(
+                        artwork?.backdrop, item.bannerImage, artwork?.poster, item.coverImage?.best(),
+                    ),
+                    repository = posters,
+                )
             }
 
             // Reference top scrim + artwork bottom fade starting at 60% of artwork bounds into canvas.
@@ -1090,7 +1140,7 @@ private fun HomeHeroShowcase(
                 ) {
                     HeroTitle(
                         title = featured.title.display(),
-                        logo = enhancements[featured.id]?.logo,
+                        logo = posters.hero(featured.id)?.logo,
                         logoModifier = Modifier.fillMaxWidth(.72f).height(62.dp),
                         contentAlignment = Alignment.CenterStart,
                     ) { title ->
@@ -3589,6 +3639,42 @@ internal fun HeroTitle(
                 onError = {
                     logoLoaded = false
                     logoFailed = true
+                },
+            )
+        }
+    }
+}
+
+@Composable
+private fun HomeHeroArtwork(candidates: List<HeroArtworkCandidate>, repository: VisiblePosters) {
+    val palette = LocalStillPalette.current
+    val context = LocalContext.current
+    val failed = remember(repository) { mutableStateMapOf<String, Boolean>() }
+    val current = candidates.firstOrNull { failed[it.url] != true }
+    var loaded by remember(repository, current) { mutableStateOf(false) }
+    Box(
+        Modifier.fillMaxSize().background(
+            Brush.verticalGradient(0f to palette.surfaceHighest, 1f to palette.background),
+        ),
+    ) {
+        if (current != null) {
+            val model = remember(context, current.url) {
+                // AsyncImage supplies the measured stage bounds to Coil.
+                ImageRequest.Builder(context).data(current.url).crossfade(160).build()
+            }
+            val anilist = current.kind == HeroArtworkKind.AniListBanner || current.kind == HeroArtworkKind.AniListCover
+            AsyncImage(
+                model = model,
+                contentDescription = null,
+                modifier = Modifier.matchParentSize().then(
+                    if (loaded && anilist) Modifier.testTag("anilist_artwork_loaded") else Modifier,
+                ),
+                contentScale = ContentScale.Crop,
+                alignment = Alignment.TopCenter,
+                onSuccess = { loaded = true },
+                onError = {
+                    failed[current.url] = true
+                    android.util.Log.d("StillArtwork", "hero image load failed: ${current.kind.name}")
                 },
             )
         }

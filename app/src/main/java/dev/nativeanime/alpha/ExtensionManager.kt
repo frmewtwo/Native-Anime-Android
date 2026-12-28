@@ -7,6 +7,9 @@ import androidx.compose.runtime.Immutable
 import androidx.media3.common.MimeTypes
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
@@ -260,6 +263,27 @@ internal object ExtensionSourcePolicy {
  * Lazy, lifecycle-aware controller isolating extension state from Home and playback timelines.
  * Performs zero JavaScript execution during application startup.
  */
+internal class StartupSingleFlight(private val scope: CoroutineScope) {
+    private var current: Deferred<Boolean>? = null
+    private var ready = false
+
+    suspend fun await(initialize: () -> Boolean): Boolean {
+        val job = synchronized(this) {
+            if (ready) return true
+            current ?: scope.async(start = CoroutineStart.LAZY) {
+                initialize().also { result -> synchronized(this@StartupSingleFlight) { ready = result } }
+            }.also { current = it }
+        }
+        try {
+            return job.await()
+        } finally {
+            if (job.isCompleted) synchronized(this) {
+                if (current === job) current = null
+            }
+        }
+    }
+}
+
 internal object StillExtensionController {
     @Volatile
     private var initialized = false
@@ -284,34 +308,68 @@ internal object StillExtensionController {
 
     fun sdkVersion(): String = runCatching { extensionSdkVersion() }.getOrDefault("1.0.0")
 
-    fun ensureInitialized(context: Context) {
+    private val lifecycleScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
+    private val initialization = StartupSingleFlight(lifecycleScope)
+    private val warmupScheduled = java.util.concurrent.atomic.AtomicBoolean()
+    private val foregroundExtensionUse = java.util.concurrent.atomic.AtomicBoolean()
+    @Volatile private var startupMemoryPressure = 0
+    @Volatile private var startupThermalSevere = false
+
+    suspend fun ensureInitialized(context: Context) {
         if (initialized) return
-        synchronized(this) {
-            if (initialized) return
-            val app = context.applicationContext
-            val storageDir = File(app.filesDir, "extensions-v1")
-            val cacheDir = File(app.cacheDir, "extensions-cache-v1")
+        val app = context.applicationContext
+        initialization.await {
+            val trace = StartupLatency.begin()
+            val started = android.os.SystemClock.elapsedRealtime()
             runCatching {
-                configureExtensions(storageDir.absolutePath, cacheDir.absolutePath)
+                configureExtensions(File(app.filesDir, "extensions-v1").absolutePath,
+                    File(app.cacheDir, "extensions-cache-v1").absolutePath)
                 val am = app.getSystemService(ActivityManager::class.java)
                 val memInfo = ActivityManager.MemoryInfo()
                 am?.getMemoryInfo(memInfo)
-                val totalRamMb = (memInfo.totalMem / (1024L * 1024L)).coerceAtLeast(1024L)
-                val cores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
-                configureExtensionDevice(
-                    ExtensionDeviceConfig(
-                        totalRamMb = totalRamMb.toULong(),
-                        cpuCores = cores.toUInt(),
-                        isLowRamDevice = am?.isLowRamDevice == true,
-                    ),
-                )
+                configureExtensionDevice(ExtensionDeviceConfig(
+                    totalRamMb = (memInfo.totalMem / (1024L * 1024L)).coerceAtLeast(1024L).toULong(),
+                    cpuCores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1).toUInt(),
+                    isLowRamDevice = am?.isLowRamDevice == true,
+                ))
                 initialized = true
+                if (startupMemoryPressure > 0) notifyExtensionMemoryPressure(startupMemoryPressure.toUInt())
+                if (startupThermalSevere) uniffi.native_anime_core.setExtensionThermalSevere(true)
+                trace.span("extension-native-initialize", started)
+                true
+            }.getOrDefault(false)
+        }
+    }
+
+    fun warmUpAfterHomeFrame(context: Context) {
+        if (foregroundExtensionUse.get() || startupMemoryPressure >= 10 || startupThermalSevere ||
+            !warmupScheduled.compareAndSet(false, true)
+        ) return
+        val app = context.applicationContext
+        lifecycleScope.launch {
+            ensureInitialized(app)
+            if (!initialized || foregroundExtensionUse.get() || startupMemoryPressure >= 10 || startupThermalSevere) return@launch
+            val trace = StartupLatency.begin()
+            try {
+                uniffi.native_anime_core.warmUpExtensionProvider(trace.id.toULong())
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: uniffi.native_anime_core.ExtensionException) {
+                // Providers requiring network initialization are prepared on demand.
             }
         }
     }
 
-    private val lifecycleScope by lazy {
-        CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
+    private fun promoteStartupWarmup() {
+        foregroundExtensionUse.set(true)
+        if (initialized) uniffi.native_anime_core.promoteExtensionWarmup()
+    }
+
+    fun onThermalStatus(severe: Boolean) {
+        startupThermalSevere = severe
+        if (initialized) lifecycleScope.launch {
+            uniffi.native_anime_core.setExtensionThermalSevere(startupThermalSevere)
+        }
     }
 
     fun setActivePlaybackIfInitialized(active: Boolean) {
@@ -320,6 +378,7 @@ internal object StillExtensionController {
     }
 
     fun onMemoryPressureIfInitialized(level: Int) {
+        startupMemoryPressure = level.coerceAtLeast(0)
         if (!initialized) return
         lifecycleScope.launch { runCatching { notifyExtensionMemoryPressure(level.coerceAtLeast(0).toUInt()) } }
     }
@@ -498,7 +557,9 @@ internal object StillExtensionController {
         episodeHint: uniffi.native_anime_core.EpisodeLookupHint? = null,
         onUpdate: ((DiscoveryUpdate) -> Unit)? = null,
     ): DiscoveryResult? = withContext(Dispatchers.IO) {
+        promoteStartupWarmup()
         ensureInitialized(context)
+        promoteStartupWarmup()
         if (!initialized) return@withContext null
         val query = AnimeQuery(
             anilistId = anilistId,
@@ -604,7 +665,9 @@ internal object StillExtensionController {
 
     suspend fun getEpisodeProviderSnapshot(context: Context): EpisodeProviderSnapshot =
         withContext(Dispatchers.IO) {
-            ensureInitialized(context)
+            promoteStartupWarmup()
+        ensureInitialized(context)
+        promoteStartupWarmup()
             val installed = if (initialized) runCatching { listInstalledExtensions() }.getOrDefault(emptyList())
                 else emptyList()
             val providers = installed.filter { it.enabled && it.trustState == ExtensionTrustState.TRUSTED }
@@ -632,7 +695,9 @@ internal object StillExtensionController {
         forceRefresh: Boolean = false,
         traceId: ULong = 0uL,
     ): Result<uniffi.native_anime_core.ExtensionEpisodeCatalog> = withContext(Dispatchers.IO) {
+        promoteStartupWarmup()
         ensureInitialized(context)
+        promoteStartupWarmup()
         if (!initialized) {
             return@withContext Result.failure(
                 ExtensionException.InitFailed("Extension runtime is not initialized"),

@@ -33,6 +33,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+const WARMUP_KEY: &str = "startup/provider-warmup";
 const STATE_FILE: &str = "state.json";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -49,6 +50,7 @@ pub struct ExtensionManager {
     cache: Arc<ExtensionCache>,
     provider_snapshot: RwLock<Option<Vec<EnabledExtension>>>,
     provider_generation: AtomicU64,
+    provider_snapshot_loader: Mutex<()>,
     network: Arc<ExtensionNetworkBridge>,
     storage: Arc<ExtensionStorage>,
     scheduler: Arc<PriorityScheduler>,
@@ -86,6 +88,7 @@ impl ExtensionManager {
             cache: Arc::new(ExtensionCache::default()),
             provider_snapshot: RwLock::new(None),
             provider_generation: AtomicU64::new(0),
+            provider_snapshot_loader: Mutex::new(()),
             network,
             storage: Arc::new(ExtensionStorage::default()),
             scheduler: Arc::new(PriorityScheduler::new(2)),
@@ -164,6 +167,9 @@ impl ExtensionManager {
     }
 
     pub fn on_memory_pressure(&self, level: u32) {
+        if level >= 10 {
+            self.cancel_request(WARMUP_KEY);
+        }
         self.scheduler.set_memory_pressure(level);
         if level >= 10 {
             self.cache.trim_memory();
@@ -818,6 +824,18 @@ impl ExtensionManager {
                 .cloned()
                 .collect()
         };
+        if let Some(snapshot) = self
+            .provider_snapshot
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            return Ok(select(snapshot));
+        }
+        let _single_loader = self
+            .provider_snapshot_loader
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         loop {
             if let Some(snapshot) = self
                 .provider_snapshot
@@ -827,6 +845,7 @@ impl ExtensionManager {
             {
                 return Ok(select(snapshot));
             }
+            let _span = latency::span(Metric::ProviderSnapshotBuild);
             let (root, generation, installed) = {
                 let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 let generation = self.provider_generation.load(Ordering::Acquire);
@@ -868,6 +887,82 @@ impl ExtensionManager {
                 .unwrap_or_else(|e| e.into_inner());
             return Ok(select(snapshot.get_or_insert(loaded)));
         }
+    }
+
+    pub fn set_thermal_severe(&self, severe: bool) {
+        self.scheduler.set_thermal_severe(severe);
+        if severe {
+            self.cancel_request(WARMUP_KEY);
+        }
+    }
+
+    pub fn promote_warmup(&self) {
+        self.promote_request(WARMUP_KEY);
+    }
+
+    pub async fn warm_up_provider(&self) -> Result<bool, ExtensionError> {
+        if self.low_ram_device.load(Ordering::Acquire) || !self.scheduler.can_warm_up() {
+            return Ok(false);
+        }
+        let cancel = {
+            let mut requests = self
+                .active_cancels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if requests.contains_key(WARMUP_KEY) {
+                return Ok(false);
+            }
+            let cancel = CancelHandle::new();
+            requests.insert(WARMUP_KEY.to_owned(), cancel.clone());
+            cancel
+        };
+        let _registration = DiscoveryCancellation {
+            requests: &self.active_cancels,
+            key: WARMUP_KEY,
+            handle: cancel.clone(),
+        };
+        let generation = self.provider_generation.load(Ordering::Acquire);
+        let Some(provider) =
+            self.load_enabled_providers(None)?
+                .into_iter()
+                .min_by(|left, right| {
+                    (left.priority, &left.manifest.id).cmp(&(right.priority, &right.manifest.id))
+                })
+        else {
+            return Ok(false);
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let permit = self
+                .scheduler
+                .acquire_for(
+                    Some(&provider.manifest.id),
+                    TaskPriority::Low,
+                    cancel.clone(),
+                )
+                .await?;
+            if cancel.is_cancelled()
+                || !self.scheduler.can_warm_up()
+                || generation != self.provider_generation.load(Ordering::Acquire)
+            {
+                return Ok(false);
+            }
+            self.ensure_runtime()
+                .call_json(
+                    &permit,
+                    provider.manifest,
+                    provider.script,
+                    provider.settings_json,
+                    "",
+                    String::new(),
+                    None,
+                    Duration::from_millis(750),
+                    cancel,
+                )
+                .await?;
+            Ok(true)
+        })
+        .await
+        .unwrap_or(Ok(false))
     }
 
     pub fn cancel_request(&self, request_key: &str) {

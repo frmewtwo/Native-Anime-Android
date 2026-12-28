@@ -197,6 +197,59 @@ pub async fn load_artwork(
     lookup_artwork(anime, read_token, true).await
 }
 
+#[derive(uniffi::Record)]
+pub struct HeroArtworkResult {
+    pub artwork: Option<Artwork>,
+    pub cache_hit: bool,
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn load_hero_artwork(
+    anilist_id: u32,
+    read_token: String,
+) -> Result<HeroArtworkResult, CatalogError> {
+    if read_token.trim().is_empty() {
+        return Ok(HeroArtworkResult {
+            artwork: None,
+            cache_hit: false,
+        });
+    }
+    let scope = SCOPE.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let key = artwork_key(API, &scope, anilist_id);
+    for candidate in [&key, &format!("{key}:hero")] {
+        if let Some(artwork) = cached_artwork(candidate, true) {
+            return Ok(HeroArtworkResult {
+                artwork,
+                cache_hit: true,
+            });
+        }
+        if let Some((artwork, ttl)) =
+            cache::get::<Option<Artwork>>(&format!("{candidate}:full")).await
+        {
+            remember_artwork(candidate, true, artwork.clone(), ttl);
+            return Ok(HeroArtworkResult {
+                artwork,
+                cache_hit: true,
+            });
+        }
+    }
+    // Only the uncached path needs verified details for prequel and season checks.
+    let details = crate::anilist::load_anime(anilist_id).await?;
+    let artwork =
+        lookup_artwork_at_mode(API, None, details, read_token, true, true, &scope).await?;
+    Ok(HeroArtworkResult {
+        artwork,
+        cache_hit: false,
+    })
+}
+
+fn artwork_key(api_base: &str, scope: &str, anilist_id: u32) -> String {
+    format!(
+        "tmdb:3:{api_base}:{scope}:{:016x}:{anilist_id}",
+        *REVIEWED_FINGERPRINT
+    )
+}
+
 #[uniffi::export]
 pub fn set_tmdb_artwork_scope(scope: String) {
     if scope.len() <= 64
@@ -223,21 +276,45 @@ async fn lookup_artwork_at(
     read_token: String,
     full: bool,
 ) -> Result<Option<Artwork>, CatalogError> {
+    let scope = SCOPE.read().unwrap_or_else(|e| e.into_inner()).clone();
+    lookup_artwork_at_mode(api_base, custom, anime, read_token, full, false, &scope).await
+}
+
+async fn lookup_artwork_at_mode(
+    api_base: &str,
+    custom: Option<(&reqwest::Client, &network::Budget)>,
+    anime: Details,
+    read_token: String,
+    full: bool,
+    hero: bool,
+    scope: &str,
+) -> Result<Option<Artwork>, CatalogError> {
     let token = read_token.trim();
     if token.is_empty() {
         return Ok(None);
     }
-    let scope = SCOPE.read().unwrap_or_else(|e| e.into_inner()).clone();
-    let key = format!(
-        "tmdb:3:{api_base}:{scope}:{:016x}:{}",
-        *REVIEWED_FINGERPRINT, anime.id
-    );
+    let shared_key = artwork_key(api_base, scope, anime.id);
+    let key = if hero {
+        format!("{shared_key}:hero")
+    } else {
+        shared_key.clone()
+    };
     if custom.is_none()
         && let Some(value) = cached_artwork(&key, full)
     {
         return Ok(value);
     }
-    let _request = cache::request(&key).await;
+    let _request = cache::request(&shared_key).await;
+    if hero && custom.is_none() {
+        if let Some(artwork) = cached_artwork(&shared_key, true) {
+            return Ok(artwork);
+        }
+        if let Some((artwork, _)) =
+            cache::get::<Option<Artwork>>(&format!("{shared_key}:full")).await
+        {
+            return Ok(artwork);
+        }
+    }
     if custom.is_none()
         && let Some(value) = cached_artwork(&key, full)
     {
@@ -265,7 +342,17 @@ async fn lookup_artwork_at(
     let result = if let Some(entry) = reviewed.iter().find(|entry| entry.anilist_id == anime.id) {
         reviewed_artwork(api_base, custom, entry, token).await?
     } else {
-        find_artwork(api_base, custom, &anime, token, full, &scope, &poster_key).await?
+        find_artwork(
+            api_base,
+            custom,
+            &anime,
+            token,
+            full,
+            !hero,
+            scope,
+            &poster_key,
+        )
+        .await?
     };
     if custom.is_none() {
         let positive = result
@@ -417,12 +504,14 @@ enum VerifiedLocator {
     },
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn find_artwork(
     api_base: &str,
     custom: Option<(&reqwest::Client, &network::Budget)>,
     anime: &Details,
     token: &str,
     full: bool,
+    include_stills: bool,
     scope: &str,
     poster_key: &str,
 ) -> Result<Option<Artwork>, CatalogError> {
@@ -471,6 +560,7 @@ async fn find_artwork(
             backdrop,
         } => {
             let stills = if full
+                && include_stills
                 && full_episode_map(
                     anime.episodes,
                     episode_count,

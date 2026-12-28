@@ -733,3 +733,125 @@ fn explicit_refresh_replaces_verified_episodes_and_rejects_an_old_reference() {
     assert_eq!(requests.load(Ordering::Relaxed), 2);
     server.join().unwrap();
 }
+
+#[test]
+fn first_uncached_title_and_second_uncached_title_reuse_provider_context() {
+    let script = r#"
+        let initialized = 0;
+        let calls = 0;
+        export default {
+            async initialize() {
+                await new Promise(resolve => setTimeout(resolve, 40));
+                initialized += 1;
+            },
+            resolveAnime(q) {
+                if (initialized !== 1) throw new Error("unexpected initialization");
+                return { provider_id: "bench.cold", provider_anime_id: String(q.anilist_id),
+                         anilist_id: q.anilist_id, title: q.title };
+            },
+            getEpisodes() {
+                calls += 1;
+                return [{ id: String(calls), number: 1, has_sub: true, has_dub: false }];
+            },
+            getStreams() { throw new Error("startup must not resolve streams"); }
+        };
+    "#;
+    let (storage, cache) = temp_dirs("cold-title");
+    let manager = Arc::new(ExtensionManager::new(true).unwrap());
+    manager.configure_dirs(storage.clone(), cache).unwrap();
+    manager
+        .install_extension_bytes(
+            make_manifest("bench.cold", "1.0.0", script, vec![], true),
+            script.as_bytes(),
+            None,
+            ExtensionTrustState::Trusted,
+            None,
+            false,
+        )
+        .unwrap();
+    let query = |id| AnimeQuery {
+        anilist_id: Some(id),
+        title: format!("Fixture {id}"),
+        title_hints: vec![],
+        season: None,
+        format: None,
+        release_year: None,
+    };
+    test_rt().block_on(async {
+        assert_eq!(manager.pool_stats().warm_runtimes, 0);
+        let cold = Instant::now();
+        let (_, first) = manager
+            .get_episodes_for_provider("bench.cold", query(201), TaskPriority::High)
+            .await
+            .unwrap();
+        let cold = cold.elapsed();
+        let warm = Instant::now();
+        let (_, second) = manager
+            .get_episodes_for_provider("bench.cold", query(202), TaskPriority::High)
+            .await
+            .unwrap();
+        let warm = warm.elapsed();
+        assert_eq!(first[0].id, "1");
+        assert_eq!(second[0].id, "2");
+        assert_eq!(manager.pool_stats().warm_runtimes, 1);
+        println!("cold_us={} warm_us={}", cold.as_micros(), warm.as_micros());
+
+        // Reopen the installed provider with a clean cache and a fresh worker pool.
+        let (_, fresh_cache) = temp_dirs("warmup-title");
+        let fresh = Arc::new(ExtensionManager::new(true).unwrap());
+        fresh.configure_dirs(storage, fresh_cache).unwrap();
+        let background = tokio::spawn({
+            let fresh = Arc::clone(&fresh);
+            async move { fresh.warm_up_provider().await }
+        });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while fresh.pool_stats().active_workers == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        fresh.promote_warmup();
+        let (_, third) = fresh
+            .get_episodes_for_provider("bench.cold", query(203), TaskPriority::High)
+            .await
+            .unwrap();
+        assert!(background.await.unwrap().unwrap());
+        assert_eq!(third[0].id, "1");
+        assert_eq!(fresh.pool_stats().warm_runtimes, 1);
+    });
+}
+
+#[test]
+fn network_dependent_initialization_is_deferred_until_foreground() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let script = format!(
+        r#"
+        export default {{
+            async initialize() {{ await fetch("http://{address}/initialize"); }},
+            getStreams() {{ throw new Error("not used"); }}
+        }};
+    "#
+    );
+    let (storage, cache) = temp_dirs("offline-warmup");
+    let manager = ExtensionManager::new(true).unwrap();
+    manager.configure_dirs(storage, cache).unwrap();
+    manager
+        .install_extension_bytes(
+            make_manifest("bench.offline", "1.0.0", &script, vec!["127.0.0.1"], true),
+            script.as_bytes(),
+            None,
+            ExtensionTrustState::Trusted,
+            None,
+            false,
+        )
+        .unwrap();
+    assert!(test_rt().block_on(manager.warm_up_provider()).is_err());
+    assert_eq!(manager.pool_stats().warm_runtimes, 0);
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}

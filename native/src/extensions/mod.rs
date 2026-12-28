@@ -55,6 +55,25 @@ pub fn notify_extension_memory_pressure(level: u32) {
     }
 }
 
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn warm_up_extension_provider(trace_id: u64) -> Result<bool, ExtensionError> {
+    latency::measure(trace_id, "startupWarmup", manager()?.warm_up_provider()).await
+}
+
+#[uniffi::export]
+pub fn promote_extension_warmup() {
+    if let Ok(m) = manager() {
+        m.promote_warmup();
+    }
+}
+
+#[uniffi::export]
+pub fn set_extension_thermal_severe(severe: bool) {
+    if let Ok(m) = manager() {
+        m.set_thermal_severe(severe);
+    }
+}
+
 #[uniffi::export]
 pub fn get_extension_pool_stats() -> RuntimePoolStats {
     manager()

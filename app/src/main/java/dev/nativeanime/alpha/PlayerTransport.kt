@@ -68,6 +68,27 @@ internal data class PlayerPlaybackSnapshot(
         get() = tracks.filter { it.kind == PlayerTrackKind.Text }
 }
 
+internal enum class PlayerCenterState {
+    Resolving, Preparing, Ready, Rebuffering, Error, Ended;
+
+    val showsTransport: Boolean
+        get() = this == Ready || this == Rebuffering || this == Ended
+}
+
+internal fun PlayerPlaybackSnapshot.centerState(): PlayerCenterState = when {
+    errorMessage != null -> PlayerCenterState.Error
+    state == PlayerPlaybackState.Ended -> PlayerCenterState.Ended
+    !firstFrameRendered && !videoOutputReady -> {
+        if (state == PlayerPlaybackState.Idle || loadingStage == "Finding source") {
+            PlayerCenterState.Resolving
+        } else {
+            PlayerCenterState.Preparing
+        }
+    }
+    state == PlayerPlaybackState.Buffering -> PlayerCenterState.Rebuffering
+    else -> PlayerCenterState.Ready
+}
+
 /**
  * Engine-independent playback transport consumed by the shared player controls.
  *

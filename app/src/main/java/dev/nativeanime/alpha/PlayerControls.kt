@@ -195,7 +195,12 @@ internal fun PlayerControlsOverlay(
     val effectiveMotion = LocalStillMotionEnabled.current
 
     val snapshot = transport.snapshot
-    val videoReady = snapshot.firstFrameRendered || snapshot.videoOutputReady
+    val centerState = snapshot.centerState()
+    val transportFade = animateFloatAsState(
+        targetValue = if (centerState.showsTransport) 1f else 0f,
+        animationSpec = if (effectiveMotion && centerState.showsTransport) tween(150) else tween(0),
+        label = "Playback transport readiness",
+    )
     val episode = episodes[currentIndex]
     val hasPrevious = currentIndex > 0
     val hasNext = currentIndex < episodes.lastIndex
@@ -253,6 +258,8 @@ internal fun PlayerControlsOverlay(
     val modalOpen = activeSheet != null || sourceSheetOpen
     LaunchedEffect(modalOpen) { onModalChanged(modalOpen) }
     val chromeVisible = controlsVisible && !locked && !modalOpen
+    val initialLoading = centerState == PlayerCenterState.Resolving || centerState == PlayerCenterState.Preparing
+    val headerVisible = chromeVisible || (initialLoading && !locked && !modalOpen)
     val isSmokeBuild = remember(context) { context.packageName.endsWith(".smoke") }
 
     val portrait = !isFullscreen
@@ -539,14 +546,13 @@ internal fun PlayerControlsOverlay(
             }
 
 
-            val showStandaloneStatus = !locked && !modalOpen && snapshot.errorMessage == null &&
-                (!videoReady || snapshot.state == PlayerPlaybackState.Buffering)
-            Box(Modifier.align(Alignment.Center), contentAlignment = Alignment.Center) {
-                AnimatedVisibility(
-                    visible = snapshot.errorMessage != null && !modalOpen && !locked,
-                    enter = if (effectiveMotion) fadeIn(tween(180)) + scaleIn(initialScale = 0.94f) else EnterTransition.None,
-                    exit = if (effectiveMotion) fadeOut(tween(140)) else ExitTransition.None,
-                ) {
+            if (centerState == PlayerCenterState.Rebuffering && !modalOpen && hudSide == 0) {
+                Box(Modifier.align(Alignment.TopCenter).padding(top = if (portrait) 10.dp else 64.dp)) {
+                    PlayerStatusBadge("Buffering…", showSpinner = true)
+                }
+            }
+            if (!modalOpen && !locked) Box(Modifier.align(Alignment.Center), contentAlignment = Alignment.Center) {
+                if (centerState == PlayerCenterState.Error) {
                     val offerMpvSwitch = (snapshot.fallbackAvailable || snapshot.isFallbackEligible) &&
                         mpvAvailable &&
                         snapshot.engine != PlayerEngineKind.LibMpv
@@ -596,20 +602,11 @@ internal fun PlayerControlsOverlay(
                         }
                     }
                 }
-                AnimatedVisibility(
-                    visible = showStandaloneStatus,
-                    enter = if (effectiveMotion) fadeIn(tween(180)) else EnterTransition.None,
-                    exit = if (effectiveMotion) fadeOut(tween(150)) else ExitTransition.None,
-                ) {
-                    val message = when {
-                        snapshot.state == PlayerPlaybackState.Ended -> "Episode ended"
-                        !snapshot.loadingStage.isNullOrBlank() -> snapshot.loadingStage
-                        videoReady -> "Buffering…"
-                        else -> "Preparing video"
-                    }
+                if (initialLoading) {
                     PlayerStatusBadge(
-                        text = message,
-                        showSpinner = snapshot.state != PlayerPlaybackState.Ended,
+                        text = if (centerState == PlayerCenterState.Resolving) "Resolving source"
+                            else snapshot.loadingStage ?: "Preparing video",
+                        showSpinner = true,
                     )
                 }
             }
@@ -890,7 +887,6 @@ internal fun PlayerControlsOverlay(
                                 )
                             },
                     )
-                    frameOverlays()
                     androidx.compose.animation.AnimatedVisibility(
                         visible = chromeVisible,
                         modifier = Modifier.matchParentSize(),
@@ -910,12 +906,13 @@ internal fun PlayerControlsOverlay(
                                 )
                                 .padding(horizontal = 12.dp, vertical = 8.dp),
                         ) {
-                            if (snapshot.errorMessage == null) {
+                            if (centerState.showsTransport) {
                                 Box(
                                     Modifier
                                         .align(Alignment.Center)
                                         .padding(bottom = 14.dp)
                                         .graphicsLayer {
+                                            alpha = transportFade.value
                                             scaleX = 0.88f
                                             scaleY = 0.88f
                                         },
@@ -948,6 +945,7 @@ internal fun PlayerControlsOverlay(
                             }
                         }
                     }
+                    frameOverlays()
                 }
                 if (!locked) {
                     // Episode title + compact metadata beneath video frame.
@@ -1080,7 +1078,7 @@ internal fun PlayerControlsOverlay(
                 if (locked) Box(Modifier.align(Alignment.BottomStart).padding(bottom = 8.dp)) { unlock() }
                 // Top bar: Back + title left, clean Episodes pill right.
                 AnimatedVisibility(
-                    visible = chromeVisible,
+                    visible = headerVisible,
                     modifier = Modifier.fillMaxWidth().align(Alignment.TopCenter).padding(top = 7.dp),
                     enter = if (effectiveMotion) fadeIn(tween(180)) else EnterTransition.None,
                     exit = if (effectiveMotion) fadeOut(tween(140)) else ExitTransition.None,
@@ -1100,9 +1098,9 @@ internal fun PlayerControlsOverlay(
                     }
                 }
                 // Dead-center playback cluster, independent of top/bottom bar heights.
-                AnimatedVisibility(
-                    visible = chromeVisible && snapshot.errorMessage == null,
-                    modifier = Modifier.align(Alignment.Center),
+                if (centerState.showsTransport) AnimatedVisibility(
+                    visible = chromeVisible,
+                    modifier = Modifier.align(Alignment.Center).graphicsLayer { alpha = transportFade.value },
                     enter = if (effectiveMotion) fadeIn(tween(180)) else EnterTransition.None,
                     exit = if (effectiveMotion) fadeOut(tween(140)) else ExitTransition.None,
                 ) { transportCluster() }

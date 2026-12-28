@@ -214,6 +214,11 @@ impl ExtensionStorage {
     }
 }
 
+// Only populated on the owning QuickJS worker during speculative initialization.
+thread_local! {
+    static OFFLINE_PREPARATION: std::cell::RefCell<Option<Arc<AtomicBool>>> = const { std::cell::RefCell::new(None) };
+}
+
 struct WorkerCall {
     manifest: ExtensionManifest,
     script: Arc<str>,
@@ -446,7 +451,10 @@ impl ExtensionRuntimeHost {
                 detail: "Extension task cancelled".to_owned(),
             });
         }
-        let tx = self.worker(permit.worker())?;
+        let tx = {
+            let _span = latency::span(Metric::WorkerLookup);
+            self.worker(permit.worker())?
+        };
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         let mut cancellation = CancelOnDrop(Some(cancel.clone()));
         let call = WorkerCall {
@@ -595,14 +603,27 @@ fn run_worker_loop(
                     }
                     match latency::with_worker(call.trace.clone(), || {
                         let _init = latency::span(Metric::ColdInit);
-                        create_and_init_slot(
+                        let blocked_fetch = call
+                            .method
+                            .is_empty()
+                            .then(|| Arc::new(AtomicBool::new(false)));
+                        OFFLINE_PREPARATION.set(blocked_fetch.clone());
+                        let initialized = create_and_init_slot(
                             &call,
                             &settings_hash,
                             limit,
                             &network,
                             &storage,
                             &tokio_handle,
-                        )
+                        );
+                        OFFLINE_PREPARATION.set(None);
+                        if blocked_fetch.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                            return Err(ExtensionError::InitFailed {
+                                detail: "Provider initialization requires network access"
+                                    .to_owned(),
+                            });
+                        }
+                        initialized
                     }) {
                         Ok(slot) => {
                             slots.insert(ext_id.clone(), slot);
@@ -629,6 +650,9 @@ fn run_worker_loop(
                             Metric::WarmInit,
                             init_started.elapsed().as_micros().max(1) as u64,
                         );
+                    }
+                    if call.method.is_empty() {
+                        return Ok(String::new());
                     }
                     execute_call_on_slot(
                         slot,
@@ -680,6 +704,7 @@ fn create_and_init_slot(
     storage: &Arc<ExtensionStorage>,
     tokio_handle: &tokio::runtime::Handle,
 ) -> Result<LoadedSlot, ExtensionError> {
+    let context_span = latency::span(Metric::ContextCreation);
     let runtime = Runtime::new().map_err(|e| ExtensionError::InitFailed {
         detail: format!("Failed creating QuickJS runtime: {e}"),
     })?;
@@ -695,6 +720,7 @@ fn create_and_init_slot(
         detail: format!("Failed creating QuickJS context: {e}"),
     })?;
 
+    drop(context_span);
     let slot = LoadedSlot {
         runtime,
         context,
@@ -708,6 +734,7 @@ fn create_and_init_slot(
     let pending_events = PendingHostEvents::new(ev_tx);
     let pending_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
+    let module_span = latency::span(Metric::ModuleEvaluation);
     let init_res = slot.context.with(|ctx| -> Result<(), ExtensionError> {
         let globals = ctx.globals();
         install_host_bridge(
@@ -761,6 +788,7 @@ fn create_and_init_slot(
         None,
     )?;
 
+    drop(module_span);
     let has_init = slot.context.with(|ctx| {
         let ext: Result<Object, _> = ctx.globals().get("__extension");
         ext.ok()
@@ -768,6 +796,7 @@ fn create_and_init_slot(
             .is_some()
     });
     if has_init {
+        let _span = latency::span(Metric::ProviderInitialize);
         let init_ctx = serde_json::json!({
             "sdkVersion": STILL_SDK_VERSION,
             "extensionId": call.manifest.id,
@@ -1219,11 +1248,16 @@ fn attach_fetch_and_timer_fns<'js>(
     let cancel_f = Arc::clone(cancel);
     let fetch_tasks = Arc::clone(&pending_events.tasks);
     let trace = latency::current();
+    let offline_preparation = OFFLINE_PREPARATION.with(|flag| flag.borrow().clone());
 
     target
         .set(
             "startFetch",
             Function::new(ctx.clone(), move |id: u32, req_json: String| {
+                if let Some(blocked) = &offline_preparation {
+                    blocked.store(true, Ordering::Release);
+                    return false;
+                }
                 let net = Arc::clone(&net);
                 let tx = tx.clone();
                 if pcount.load(Ordering::Acquire) >= MAX_HOST_EVENTS {
