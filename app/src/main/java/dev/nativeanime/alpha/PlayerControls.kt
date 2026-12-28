@@ -92,6 +92,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.onVisibilityChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -1098,7 +1099,8 @@ private fun PlayerTimeline(
     } else {
         0f
     }
-    val animateWave = isPlaying && motion && controlsVisible && scrubbingFraction == null && enabled
+    var inViewport by remember { mutableStateOf(false) }
+    val animateWave = isPlaying && motion && controlsVisible && inViewport && scrubbingFraction == null && enabled
 
     val phase = remember { mutableFloatStateOf(0f) }
     LaunchedEffect(animateWave) {
@@ -1132,7 +1134,7 @@ private fun PlayerTimeline(
         "--:--"
     }
 
-    Box(Modifier.fillMaxWidth()) {
+    Box(Modifier.fillMaxWidth().onVisibilityChanged { inViewport = it }) {
         // Scrubbing tooltip pill anchored dynamically above the thumb.
         val activeScrub = scrubbingFraction
         if (activeScrub != null && durationMs > 0L) {
