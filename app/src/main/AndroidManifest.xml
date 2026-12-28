@@ -11,6 +11,7 @@
         android:theme="@style/Theme.Still.Splash">
         <activity
             android:name=".MainActivity"
+            android:windowSoftInputMode="adjustResize"
             android:exported="true"
             android:theme="@style/Theme.Still.Splash">
             <intent-filter>

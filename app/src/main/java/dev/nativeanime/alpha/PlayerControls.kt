@@ -470,6 +470,68 @@ internal fun PlayerControlsOverlay(
             }
         }
 
+        val centerStatus: @Composable BoxScope.() -> Unit = {
+            if (!modalOpen && !locked) Box(Modifier.align(Alignment.Center), contentAlignment = Alignment.Center) {
+                if (centerState == PlayerCenterState.Error) {
+                    val offerMpvSwitch = (snapshot.fallbackAvailable || snapshot.isFallbackEligible) &&
+                        mpvAvailable &&
+                        snapshot.engine != PlayerEngineKind.LibMpv
+                    Column(
+                        modifier = Modifier
+                            .widthIn(max = 380.dp)
+                            .clip(RoundedCornerShape(18.dp))
+                            .background(PlayerBadgeFill)
+                            .padding(horizontal = 20.dp, vertical = 16.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        StillIcon(AlphaIcon.Error, palette.error, Modifier.size(26.dp))
+                        BasicText(
+                            text = errorHeading(snapshot.errorKind),
+                            style = TextStyle(
+                                color = PlayerInk,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                textAlign = TextAlign.Center,
+                            ),
+                        )
+                        BasicText(
+                            text = snapshot.errorMessage.orEmpty(),
+                            style = TextStyle(color = PlayerMuted, fontSize = 13.sp, textAlign = TextAlign.Center),
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            SheetPillButton(text = "Retry", selected = true) { transport.retry() }
+                            if (hasSources) {
+                                SheetPillButton(text = "Change source", selected = false, onClick = onOpenSources)
+                            }
+                            if (offerMpvSwitch) {
+                                SheetPillButton(text = "Try libmpv", selected = false, onClick = onSwitchToFallbackEngine)
+                            }
+                            val report = snapshot.diagnosticReport
+                            if (!report.isNullOrBlank()) {
+                                val errorContext = androidx.compose.ui.platform.LocalContext.current
+                                SheetPillButton(text = "Copy diagnostics", selected = false) {
+                                    val clipboard = errorContext.getSystemService(android.content.ClipboardManager::class.java)
+                                    clipboard?.setPrimaryClip(android.content.ClipData.newPlainText("STILL playback diagnostics", report))
+                                    onFeedback("Diagnostics copied")
+                                }
+                            }
+                        }
+                    }
+                }
+                if (initialLoading) {
+                    PlayerStatusBadge(
+                        text = if (centerState == PlayerCenterState.Resolving) "Resolving source"
+                            else snapshot.loadingStage ?: "Preparing video",
+                        showSpinner = true,
+                    )
+                }
+            }
+        }
+
         val frameOverlays: @Composable BoxScope.() -> Unit = {
             // Keep fixture diagnostics visible when normal controls auto-hide.
             if (isSmokeBuild && episode.isFixture) {
@@ -562,65 +624,7 @@ internal fun PlayerControlsOverlay(
                     PlayerStatusBadge("Buffering…", showSpinner = true)
                 }
             }
-            if (!modalOpen && !locked) Box(Modifier.align(Alignment.Center), contentAlignment = Alignment.Center) {
-                if (centerState == PlayerCenterState.Error) {
-                    val offerMpvSwitch = (snapshot.fallbackAvailable || snapshot.isFallbackEligible) &&
-                        mpvAvailable &&
-                        snapshot.engine != PlayerEngineKind.LibMpv
-                    Column(
-                        modifier = Modifier
-                            .widthIn(max = 380.dp)
-                            .clip(RoundedCornerShape(18.dp))
-                            .background(PlayerBadgeFill)
-                            .padding(horizontal = 20.dp, vertical = 16.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        StillIcon(AlphaIcon.Error, palette.error, Modifier.size(26.dp))
-                        BasicText(
-                            text = errorHeading(snapshot.errorKind),
-                            style = TextStyle(
-                                color = PlayerInk,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                textAlign = TextAlign.Center,
-                            ),
-                        )
-                        BasicText(
-                            text = snapshot.errorMessage.orEmpty(),
-                            style = TextStyle(color = PlayerMuted, fontSize = 13.sp, textAlign = TextAlign.Center),
-                        )
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            SheetPillButton(text = "Retry", selected = true) { transport.retry() }
-                            if (hasSources) {
-                                SheetPillButton(text = "Change source", selected = false, onClick = onOpenSources)
-                            }
-                            if (offerMpvSwitch) {
-                                SheetPillButton(text = "Try libmpv", selected = false, onClick = onSwitchToFallbackEngine)
-                            }
-                            val report = snapshot.diagnosticReport
-                            if (!report.isNullOrBlank()) {
-                                val errorContext = androidx.compose.ui.platform.LocalContext.current
-                                SheetPillButton(text = "Copy diagnostics", selected = false) {
-                                    val clipboard = errorContext.getSystemService(android.content.ClipboardManager::class.java)
-                                    clipboard?.setPrimaryClip(android.content.ClipData.newPlainText("STILL playback diagnostics", report))
-                                    onFeedback("Diagnostics copied")
-                                }
-                            }
-                        }
-                    }
-                }
-                if (initialLoading) {
-                    PlayerStatusBadge(
-                        text = if (centerState == PlayerCenterState.Resolving) "Resolving source"
-                            else snapshot.loadingStage ?: "Preparing video",
-                        showSpinner = true,
-                    )
-                }
-            }
+
             // Ephemeral feedback pill positioned cleanly between center and bottom controls.
             AnimatedVisibility(
                 visible = visibleFeedback != null && hudSide == 0,
@@ -957,6 +961,7 @@ internal fun PlayerControlsOverlay(
                         }
                     }
                     frameOverlays()
+                    centerStatus()
                 }
                 if (!locked) {
                     // Episode title + compact metadata beneath video frame.
@@ -1084,6 +1089,16 @@ internal fun PlayerControlsOverlay(
                     ),
                 )
             }
+            // Use the same viewport bounds as the video, including when a side panel narrows it.
+            Box(Modifier.width(stageWidth).fillMaxHeight()) {
+                centerStatus()
+                if (centerState.showsTransport) AnimatedVisibility(
+                    visible = chromeVisible,
+                    modifier = Modifier.align(Alignment.Center).graphicsLayer { alpha = transportFade.value },
+                    enter = hudEnter,
+                    exit = hudExit,
+                ) { transportCluster() }
+            }
             Box(Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal = edgePadding)) {
                 frameOverlays()
                 if (locked) Box(Modifier.align(Alignment.BottomStart).padding(bottom = 8.dp)) { unlock() }
@@ -1108,13 +1123,6 @@ internal fun PlayerControlsOverlay(
                         )
                     }
                 }
-                // Dead-center playback cluster, independent of top/bottom bar heights.
-                if (centerState.showsTransport) AnimatedVisibility(
-                    visible = chromeVisible,
-                    modifier = Modifier.align(Alignment.Center).graphicsLayer { alpha = transportFade.value },
-                    enter = hudEnter,
-                    exit = hudExit,
-                ) { transportCluster() }
                 // Bottom: full-width wavy timeline + two independent split floating docks.
                 AnimatedVisibility(
                     visible = chromeVisible,

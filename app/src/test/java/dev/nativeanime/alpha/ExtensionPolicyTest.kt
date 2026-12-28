@@ -143,7 +143,7 @@ class ExtensionPolicyTest {
         assertEquals("al-21-ep-1", playable[0].key)
         assertEquals("ext.b", playable[0].extensionProviderId)
         assertEquals(true, playable[0].isPlayableNatively)
-        assertNull(playable[0].providerEpisodeId)
+        assertEquals("ep-1", playable[0].extensionEpisodeId)
     }
 
     @Test
@@ -212,7 +212,7 @@ class ExtensionPolicyTest {
     }
 
     @Test
-    fun zeroEnabledExtensionsReturnsGenericUnavailableWithoutEmbedBlocked() = kotlinx.coroutines.runBlocking {
+    fun zeroEnabledExtensionsExplainsHowToEnableProviders() = kotlinx.coroutines.runBlocking {
         val gateway = object : ProviderCatalog.ExtensionGateway {
             override suspend fun listEnabledProviders() = emptyList<Pair<String, String>>()
             override suspend fun loadEpisodes(providerId: String, anime: uniffi.native_anime_core.Details) =
@@ -221,7 +221,7 @@ class ExtensionPolicyTest {
         val availability = ProviderCatalog.loadAnimeAvailability(sampleAnime(), gateway)
         assertEquals(PlaybackAvailabilityStatus.Unavailable, availability.status)
         assertEquals(false, availability.hasEnabledExtensions)
-        assertEquals(false, availability.statusMessage.contains("AniKoto", ignoreCase = true))
+        assertEquals(ProviderCatalog.NO_EXTENSIONS_ENABLED_MESSAGE, availability.statusMessage)
     }
 
     @Test

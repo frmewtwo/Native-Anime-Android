@@ -38,7 +38,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -98,14 +97,11 @@ import androidx.compose.ui.unit.sp
 import coil3.SingletonImageLoader
 import java.io.File
 import java.util.Locale
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import uniffi.native_anime_core.AnikotoHealth
 import uniffi.native_anime_core.CatalogException
-import uniffi.native_anime_core.checkAnikotoHealth
 import uniffi.native_anime_core.clearCatalogCache
 import uniffi.native_anime_core.validateTmdbToken
 
@@ -366,13 +362,6 @@ internal object StillSettingsIndex {
         ),
         // Sources & Artwork
         SettingsSearchEntry(
-            prefKey = "sources.anikoto",
-            category = SettingsPage.Sources,
-            title = "AniKoto source health",
-            subtitle = "Check provider reachability, catalog count and stream status",
-            keywords = "anikoto provider health stream catalog reachability",
-        ),
-        SettingsSearchEntry(
             prefKey = "sources.tmdb_enhancement",
             category = SettingsPage.Sources,
             title = "TMDB artwork enhancement",
@@ -526,12 +515,6 @@ internal fun calculateDirectoryBytes(directory: File): Long {
     return total
 }
 
-private sealed interface AnikotoHealthUiState {
-    data object Loading : AnikotoHealthUiState
-    data class Ready(val health: AnikotoHealth) : AnikotoHealthUiState
-    data class Error(val message: String) : AnikotoHealthUiState
-}
-
 @Composable
 internal fun AlphaSettings(
     configured: Boolean,
@@ -571,8 +554,6 @@ internal fun AlphaSettings(
     var changingToken by remember { mutableStateOf(false) }
     var tokenInput by remember { mutableStateOf("") }
 
-    var anikotoRefreshNonce by remember { mutableIntStateOf(0) }
-    var anikotoState by remember { mutableStateOf<AnikotoHealthUiState>(AnikotoHealthUiState.Loading) }
 
     var artworkCacheBytes by remember { mutableStateOf<Long?>(null) }
     var metadataCacheBytes by remember { mutableStateOf<Long?>(null) }
@@ -582,28 +563,6 @@ internal fun AlphaSettings(
     var confirmingResetAppearance by remember { mutableStateOf(false) }
     var storageMessage by remember { mutableStateOf<String?>(null) }
     var licensesDialogOpen by remember { mutableStateOf(false) }
-
-    LaunchedEffect(activePage, anikotoRefreshNonce) {
-        if (activePage == SettingsPage.Sources) {
-            anikotoState = AnikotoHealthUiState.Loading
-            anikotoState = try {
-                val health = withContext(Dispatchers.IO) { checkAnikotoHealth() }
-                AnikotoHealthUiState.Ready(health)
-            } catch (error: CancellationException) {
-                throw error
-            } catch (error: CatalogException) {
-                AnikotoHealthUiState.Error(
-                    when (error) {
-                        is CatalogException.RateLimited -> "AniKoto rate limit reached. Try again shortly."
-                        is CatalogException.Offline -> "Network offline while reaching AniKoto."
-                        else -> "AniKoto endpoint is currently unavailable."
-                    },
-                )
-            } catch (_: Throwable) {
-                AnikotoHealthUiState.Error("AniKoto status check failed.")
-            }
-        }
-    }
 
     LaunchedEffect(activePage, progressVersion) {
         if (activePage == SettingsPage.Storage) {
@@ -858,30 +817,15 @@ internal fun AlphaSettings(
                     onRequestResetAppearance = { confirmingResetAppearance = true },
                 )
                 SettingsPage.Sources -> SourcesSheetContent(
-                    anikotoState = anikotoState,
-                    onRefreshAnikoto = { anikotoRefreshNonce++ },
                     configured = configured,
                     connection = connection,
                     saving = saving,
                     enhancement = enhancement,
                     onRetry = onRetry,
                     setEnhancement = setEnhancement,
-                    changingToken = changingToken,
                     onStartChangeToken = {
                         changingToken = true
                         tokenResult = null
-                    },
-                    tokenInput = tokenInput,
-                    onTokenInputChange = { tokenInput = it.take(4096) },
-                    onSubmitToken = {
-                        val value = tokenInput.trim()
-                        if (value.isNotEmpty() && !saving) {
-                            tokenInput = ""
-                            scope.launch {
-                                tokenResult = onToken(value)
-                                changingToken = false
-                            }
-                        }
                     },
                     onRemoveToken = {
                         if (!saving) {
@@ -1000,6 +944,7 @@ internal fun AlphaSettings(
             },
             eyebrow = "Sources & Artwork",
             title = if (configured) "Replace TMDB token" else "Add TMDB token",
+            scrollableContent = true,
         ) {
             SettingsText(
                 "Paste a TMDB v3 API key or v4 read token. Credentials are validated and stored encrypted on this device.",
@@ -1712,19 +1657,13 @@ private fun AppearanceSheetContent(
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun SourcesSheetContent(
-    anikotoState: AnikotoHealthUiState,
-    onRefreshAnikoto: () -> Unit,
     configured: Boolean,
     connection: ArtworkConnection,
     saving: Boolean,
     enhancement: Boolean,
     onRetry: () -> Unit,
     setEnhancement: (Boolean) -> Unit,
-    changingToken: Boolean,
     onStartChangeToken: () -> Unit,
-    tokenInput: String,
-    onTokenInputChange: (String) -> Unit,
-    onSubmitToken: () -> Unit,
     onRemoveToken: () -> Unit,
     tokenResult: String?,
     highlightedKey: String?,
@@ -1732,64 +1671,7 @@ private fun SourcesSheetContent(
     val palette = LocalStillPalette.current
     val scope = rememberCoroutineScope()
 
-    SettingRowBlock("sources.anikoto", highlightedKey, index = 0, count = 3) {
-        Row(
-            Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            SettingsText("AniKoto Catalog Provider", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
-            StillChip(
-                label = "Refresh",
-                selected = false,
-                onClick = onRefreshAnikoto,
-            )
-        }
-        when (anikotoState) {
-            AnikotoHealthUiState.Loading -> {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    LoadingIndicator(Modifier.size(24.dp), color = palette.accent)
-                    SettingsText("Checking AniKoto reachability…", size = 13, color = palette.muted)
-                }
-            }
-            is AnikotoHealthUiState.Ready -> {
-                val health = anikotoState.health
-                val summaryTitle = when {
-                    health.reachable && health.supportsNativeStreams -> "AniKoto connected · Native streams available"
-                    health.reachable -> "AniKoto catalog reachable · Embed-only"
-                    else -> "AniKoto unreachable"
-                }
-                val detail = buildString {
-                    append("Catalog entries: ${health.catalogCount}")
-                    if (!health.supportsNativeStreams) {
-                        append(" · Direct native media streams are not exposed by this endpoint.")
-                    }
-                    if (health.statusMessage.isNotBlank()) {
-                        append(" ${health.statusMessage}")
-                    }
-                }
-                StillStatusCard(
-                    title = summaryTitle,
-                    subtitle = detail,
-                    isError = !health.reachable,
-                )
-            }
-            is AnikotoHealthUiState.Error -> {
-                StillStatusCard(
-                    title = "AniKoto status unavailable",
-                    subtitle = anikotoState.message,
-                    actionLabel = "Retry",
-                    onAction = onRefreshAnikoto,
-                    isError = true,
-                )
-            }
-        }
-    }
-
-    SettingRowBlock("sources.tmdb_enhancement", highlightedKey, index = 1, count = 3) {
+    SettingRowBlock("sources.tmdb_enhancement", highlightedKey, index = 0, count = 2) {
         SettingsText("Artwork", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
         SettingsText(
             "AniList artwork is included by default. Optionally add a TMDB read token for verified posters, backdrops, and title logos.",
@@ -1809,7 +1691,7 @@ private fun SourcesSheetContent(
         }
     }
 
-    SettingRowBlock("sources.tmdb_token", highlightedKey, index = 2, count = 3) {
+    SettingRowBlock("sources.tmdb_token", highlightedKey, index = 1, count = 2) {
         SettingsText("TMDB API read token", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
         SettingsActionButton(
             label = if (configured) "Replace TMDB token" else "Add TMDB token",

@@ -74,7 +74,6 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import kotlin.math.roundToInt
 
-internal data class AniKotoEpisodeRef(val seriesId: UInt, val episodeId: UInt)
 
 internal data class ExternalPlaybackSubtitle(
     val uri: Uri,
@@ -98,7 +97,6 @@ internal data class PlayableEpisode(
     val hasSub: Boolean = true,
     val hasDub: Boolean = false,
     val headers: Map<String, String> = emptyMap(),
-    val providerEpisode: AniKotoEpisodeRef? = null,
     val providerAudio: String? = null,
     val mimeType: String? = null,
     val externalSubtitles: List<ExternalPlaybackSubtitle> = emptyList(),
@@ -111,6 +109,9 @@ internal data class PlayableEpisode(
     val refreshToken: String? = null,
 )
 
+internal val PlayableEpisode.requiresExtensionResolution: Boolean
+    get() = extensionProviderId != null || (animeId != null && uri == Uri.EMPTY)
+
 internal val playbackHttpClient by lazy {
     OkHttpClient.Builder().followSslRedirects(false).build()
 }
@@ -121,7 +122,7 @@ internal fun resolvedMediaDataSource(
     episode: PlayableEpisode,
     diagnostics: PlaybackDiagnosticBuffer? = null,
 ): DefaultDataSource.Factory {
-    if (episode.providerEpisode == null && episode.extensionProviderId == null) {
+    if (episode.extensionProviderId == null) {
         return DefaultDataSource.Factory(context)
     }
     val media = episode.uri.toString().toHttpUrlOrNull()

@@ -252,7 +252,6 @@ internal val LocalStillPlaybackPreferences = staticCompositionLocalOf { StillPla
 internal enum class PlaybackAvailabilityStatus {
     Loading,
     Available,
-    EmbedOnlyBlocked,
     RetryableError,
     NotYetAired,
     Unavailable,
@@ -269,8 +268,6 @@ internal data class ProviderEpisodeItem(
     val releaseLabel: String? = null,
     val hasSub: Boolean = false,
     val hasDub: Boolean = false,
-    val providerSeriesId: Int? = null,
-    val providerEpisodeId: Int? = null,
     val isPlayableNatively: Boolean = false,
     val extensionProviderId: String? = null,
     val extensionProviderName: String? = null,
@@ -282,10 +279,8 @@ internal data class ProviderEpisodeItem(
 internal data class ProviderAnimeAvailability(
     val status: PlaybackAvailabilityStatus,
     val statusMessage: String,
-    val providerSeriesId: Int? = null,
     val episodes: List<ProviderEpisodeItem> = emptyList(),
     val isMovieOrSingle: Boolean = false,
-    val anikotoMatched: Boolean = false,
     val activeProviderId: String? = null,
     val activeProviderName: String? = null,
     val hasEnabledExtensions: Boolean = false,

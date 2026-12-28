@@ -10,6 +10,15 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class EpisodeCatalogCacheTest {
     @Test
+    fun rejectsLegacyRowsWithoutAnExtensionEpisodeIdentity() {
+        val providers = listOf("fixture" to "Fixture")
+        val payload = """{"provider":"fixture","single":false,"episodes":[
+            {"key":"al-37-ep-1","number":1,"title":"Pilot","series":19,"legacyEpisode":45}
+        ]}"""
+        assertNull(ProviderCatalog.decodeEpisodeCatalog(payload, providers))
+    }
+
+    @Test
     fun sqliteRestoresEpisodeListAndRejectsDisabledProviderAndExpiredEntry() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val database = StillDatabase.get(context)

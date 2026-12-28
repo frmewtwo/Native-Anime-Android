@@ -87,7 +87,7 @@ private fun PlaybackSessionRequest.saveRequest(): Bundle? {
             putString("fixtureTransport", episodes.first().key.split('-').getOrNull(1))
         }
     }
-    if (episodes.any { it.animeId == null || (it.providerEpisode == null && it.extensionProviderId == null) }) return null
+    if (episodes.any { it.animeId == null || !it.requiresExtensionResolution }) return null
     return Bundle().apply {
         putLong("animeId", animeId)
         putString("animeTitle", animeTitle)
@@ -110,10 +110,6 @@ private fun PlaybackSessionRequest.saveRequest(): Bundle? {
                 putBoolean("dub", episode.hasDub)
                 putString("extension", episode.extensionProviderId)
                 putString("episodeVariant", episode.requiredExtensionEpisodeId)
-                episode.providerEpisode?.let {
-                    putLong("series", it.seriesId.toLong())
-                    putLong("legacyEpisode", it.episodeId.toLong())
-                }
             }
         }))
     }
@@ -124,12 +120,18 @@ private fun Bundle.readRequest(): PlaybackSessionRequest? {
     if (getBoolean("fixture")) return smokePlaybackRequest(getString("fixtureTransport"))
     val animeId = getLong("animeId").takeIf { it > 0 } ?: return null
     val title = getString("animeTitle") ?: return null
-    val episodes = getParcelableArrayList<Bundle>("episodes")?.map { episode ->
+    val savedEpisodes = getParcelableArrayList<Bundle>("episodes") ?: return null
+    val selectedKey = savedEpisodes.getOrNull(getInt("index"))?.getString("key") ?: return null
+    val episodes = savedEpisodes.mapNotNull { episode ->
+        val key = episode.getString("key") ?: return@mapNotNull null
+        val number = episode.getInt("number")
+        val provider = episode.getString("extension")?.takeIf { it.isNotBlank() }
+        if (provider == null && !canResolveLegacyEpisode(animeId, number, key)) return@mapNotNull null
         PlayableEpisode(
             animeId = animeId,
-            key = episode.getString("key") ?: return null,
-            title = episode.getString("title") ?: return null,
-            number = episode.getInt("number"),
+            key = key,
+            title = episode.getString("title") ?: return@mapNotNull null,
+            number = number,
             uri = Uri.EMPTY,
             jpTitle = episode.getString("jpTitle"),
             thumbnailUrl = episode.getString("thumbnail"),
@@ -137,18 +139,17 @@ private fun Bundle.readRequest(): PlaybackSessionRequest? {
             releaseLabel = episode.getString("release"),
             hasSub = episode.getBoolean("sub"),
             hasDub = episode.getBoolean("dub"),
-            extensionProviderId = episode.getString("extension"),
-            requiredExtensionEpisodeId = episode.getString("episodeVariant"),
-            providerEpisode = episode.takeIf { it.containsKey("series") }?.let {
-                AniKotoEpisodeRef(it.getLong("series").toUInt(), it.getLong("legacyEpisode").toUInt())
-            },
+            extensionProviderId = provider,
+            requiredExtensionEpisodeId = provider?.let { episode.getString("episodeVariant") },
         )
-    }?.takeIf(List<PlayableEpisode>::isNotEmpty) ?: return null
+    }
+    val initialIndex = ProviderCatalog.episodeIndex(episodes.map(PlayableEpisode::key), selectedKey)
+        ?: return null
     return PlaybackSessionRequest(
         animeId = animeId,
         animeTitle = title,
         episodes = episodes,
-        initialIndex = getInt("index"),
+        initialIndex = initialIndex,
         enginePreference = PlayerEnginePreference.entries.find { it.name == getString("preference") }
             ?: PlayerEnginePreference.Auto,
         startAtBeginning = getBoolean("beginning"),
@@ -157,3 +158,7 @@ private fun Bundle.readRequest(): PlaybackSessionRequest? {
         releaseYear = getInt("year").takeIf { it > 0 }?.toUShort(),
     )
 }
+
+// Legacy saved requests have portable AniList episode keys only for unambiguous episodes.
+internal fun canResolveLegacyEpisode(animeId: Long, number: Int, key: String): Boolean =
+    animeId in 1L..UInt.MAX_VALUE.toLong() && number > 0 && key == "al-$animeId-ep-$number"

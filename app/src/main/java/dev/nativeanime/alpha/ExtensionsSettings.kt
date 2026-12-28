@@ -331,6 +331,7 @@ internal fun ExtensionsSheetContent(highlightedKey: String?) {
                 onDismiss = { addingRepo = false },
                 eyebrow = "Extensions",
                 title = "Add repository",
+                scrollableContent = true,
             ) {
                 SettingsField(
                     value = repoUrlInput,
@@ -382,6 +383,7 @@ internal fun ExtensionsSheetContent(highlightedKey: String?) {
                 onDismiss = { editingSettingsFor = null },
                 eyebrow = "Extension config",
                 title = editing.name,
+                scrollableContent = true,
             ) {
                 SettingsField(
                     value = settingsDraft,

@@ -53,7 +53,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import uniffi.native_anime_core.CatalogException
 import uniffi.native_anime_core.ProviderDiscoveryOutcome
 import uniffi.native_anime_core.TaskPriority
 
@@ -194,7 +193,7 @@ internal class PlaybackSession(
         val remaining = ((duration - position).coerceAtLeast(0) / speed.coerceAtLeast(0.25f)).toLong()
         if (remaining > 45_000) return
         val next = request.episodes.getOrNull(index + 1) ?: return
-        if (next.extensionProviderId == null) return
+        if (!next.requiresExtensionResolution) return
         val preferred = next.requiredExtensionEpisodeId?.let { next.extensionProviderId }
             ?: providerPreference ?: next.extensionProviderId
         val key = prefetchKey(next, preferred)
@@ -666,7 +665,7 @@ internal class PlaybackSession(
                 }
 
                 val resolvedEpisode = usableCached ?: when {
-                    episode.extensionProviderId != null -> {
+                    episode.requiresExtensionResolution -> {
                         val preselected = availableSources.firstOrNull {
                             it.id == selectedSourceId && !PlaybackHeaderPolicy.isSourceExpired(it.expiresAtMs)
                         }
@@ -691,32 +690,6 @@ internal class PlaybackSession(
                                 }
                                 return@launch
                             }
-                        }
-                    }
-                    episode.providerEpisode != null -> {
-                        if (activeEngineKind == PlayerEngineKind.LibMpv) mpvTransport.showResolving()
-                        else media3Transport.updateState(PlayerPlaybackState.Buffering, "Finding source")
-                        try {
-                            ProviderCatalog.resolveEpisode(episode, playbackPrefs.preferredAudio)
-                        } catch (error: CatalogException) {
-                            val (message, kind) = when (error) {
-                                is CatalogException.Unavailable -> "No native source is available for this episode and audio preference." to PlayerErrorKind.NoSource
-                                is CatalogException.Unauthorized -> "Playback source rejected access." to PlayerErrorKind.Unauthorized
-                                is CatalogException.Offline -> "Could not reach playback source. Retry playback." to PlayerErrorKind.Network
-                                is CatalogException.RateLimited -> "Playback source rate limited this request. Retry shortly." to PlayerErrorKind.Network
-                                is CatalogException.InvalidResponse -> "Playback source returned invalid stream data." to PlayerErrorKind.UnsupportedFormat
-                            }
-                            val report = diagnosticBuffer.formatReport(
-                                engine = activeEngineKind,
-                                errorKind = kind,
-                                message = message,
-                            )
-                            if (activeEngineKind == PlayerEngineKind.LibMpv) {
-                                mpvTransport.showSourceError(message, kind, report)
-                            } else {
-                                media3Transport.updateError(message, kind, diagnosticReport = report)
-                            }
-                            return@launch
                         }
                     }
                     else -> episode
@@ -744,7 +717,7 @@ internal class PlaybackSession(
                 }
 
                 if (activeEngineKind == PlayerEngineKind.LibMpv) {
-                    if ((resolvedEpisode.providerEpisode != null || resolvedEpisode.extensionProviderId != null) &&
+                    if (resolvedEpisode.extensionProviderId != null &&
                         !isValidStreamUri(resolvedEpisode.uri.toString())
                     ) {
                         val report = diagnosticBuffer.formatReport(
@@ -1080,7 +1053,6 @@ internal class PlaybackSession(
                         val fallbackEligible = mpvAvailable &&
                             !PlaybackHeaderPolicy.requiresOriginScopedClient(resolvedEpisode.headers) &&
                             httpStatus == null &&
-                            resolvedEpisode.providerEpisode == null &&
                             MpvFallbackPolicy.shouldOfferFallback(
                                 currentEngine = PlayerEngineKind.Media3,
                                 alreadyAttempted = fallbackAttemptedForEpisode,

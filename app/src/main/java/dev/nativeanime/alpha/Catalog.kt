@@ -585,7 +585,7 @@ private fun CatalogBody(
         Box(
             Modifier
                 .fillMaxSize()
-                .imePadding()
+                .then(if (modalDepth == 0) Modifier.imePadding() else Modifier)
                 .hazeSource(state = hazeState),
         ) {
             CompositionLocalProvider(
@@ -932,7 +932,9 @@ private fun HomeHeroShowcase(
     val heroHeight = if (isLandscape) {
         (screen.screenHeightDp * 0.72f).dp.coerceIn(260.dp, 360.dp)
     } else {
-        (screen.screenHeightDp * 0.58f).dp.coerceIn(405.dp, 490.dp)
+        val maxPortraitHeight = if (screen.smallestScreenWidthDp >= 600) 520.dp else 550.dp
+        (screen.screenHeightDp * 0.65f).dp.coerceIn(420.dp, maxPortraitHeight)
+            .coerceAtMost(screen.screenHeightDp.dp)
     }
 
     var activeIndex by rememberSaveable(featuredList.size) { mutableIntStateOf(0) }
@@ -2338,7 +2340,7 @@ private fun Details.matchesEpisodeIdentity(seed: Details): Boolean =
     id == seed.id && title == seed.title && format == seed.format &&
         status == seed.status &&
         (seasonYear ?: startDate.year) == (seed.seasonYear ?: seed.startDate.year) &&
-        ProviderCatalog.isMovieOrSingleFormat(this, null) == ProviderCatalog.isMovieOrSingleFormat(seed, null)
+        ProviderCatalog.isMovieOrSingleFormat(this) == ProviderCatalog.isMovieOrSingleFormat(seed)
 
 @Composable
 private fun DetailsScreen(
@@ -2663,7 +2665,6 @@ private fun DetailsScreen(
                     inWatchlist = inWatchlist,
                     trailerUrl = trailerUrl,
                     onWatch = { requestEpisodePlayback(latestResume?.episodeKey) },
-                    onJumpToEpisodes = { selectedSegmentName = DetailsSegment.Episodes.name },
                     onRetryAvailability = { providerRetry++ },
                     onToggleWatchlist = {
                         if (hapticsEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -2836,15 +2837,12 @@ private fun DetailsScreen(
                             }
                         }
                         else -> {
-                            if (availability.status == PlaybackAvailabilityStatus.EmbedOnlyBlocked ||
-                                availability.status == PlaybackAvailabilityStatus.Unavailable
-                            ) {
+                            if (availability.status == PlaybackAvailabilityStatus.Unavailable) {
                                 item("episodes-notice", contentType = "status") {
                                     Box(Modifier.padding(horizontal = 20.dp)) {
                                         StillStatusCard(
                                             title = when {
                                                 !availability.hasEnabledExtensions -> "No extensions enabled"
-                                                availability.status == PlaybackAvailabilityStatus.EmbedOnlyBlocked -> "No playable native source"
                                                 else -> "Episodes unavailable"
                                             },
                                             subtitle = availability.statusMessage,
@@ -2881,7 +2879,6 @@ private fun DetailsScreen(
                                                 }
                                                 if (targetIdxInVisible >= 0) {
                                                     val noticeOffset = if (
-                                                        availability.status == PlaybackAvailabilityStatus.EmbedOnlyBlocked ||
                                                         availability.status == PlaybackAvailabilityStatus.Unavailable
                                                     ) {
                                                         1
@@ -3138,7 +3135,6 @@ private fun DetailsActionDock(
     inWatchlist: Boolean,
     trailerUrl: String?,
     onWatch: () -> Unit,
-    onJumpToEpisodes: () -> Unit,
     onRetryAvailability: () -> Unit,
     onToggleWatchlist: () -> Unit,
     onOpenTrailer: (String) -> Unit,
@@ -3170,11 +3166,6 @@ private fun DetailsActionDock(
                     }
                     Triple(watchLabel, AlphaIcon.Play, onWatch)
                 }
-                PlaybackAvailabilityStatus.EmbedOnlyBlocked -> Triple(
-                    "Episodes (${availability.episodes.size})",
-                    AlphaIcon.List,
-                    onJumpToEpisodes,
-                )
                 PlaybackAvailabilityStatus.RetryableError -> Triple(
                     "Retry episodes",
                     AlphaIcon.Refresh,

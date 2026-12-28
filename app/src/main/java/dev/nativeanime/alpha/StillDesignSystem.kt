@@ -15,6 +15,8 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
@@ -26,17 +28,13 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
@@ -1447,6 +1445,7 @@ internal fun StillSheet(
     scrimAlpha: Float = 0.48f,
     eyebrow: String? = null,
     title: String? = null,
+    scrollableContent: Boolean = false,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val palette = LocalStillPalette.current
@@ -1563,13 +1562,8 @@ internal fun StillSheet(
                 indication = null,
                 onClick = ::animateDismiss,
             )
-            .then(
-                if (!isLandscape) {
-                    Modifier.statusBarsPadding().displayCutoutPadding().padding(top = 12.dp)
-                } else {
-                    Modifier
-                },
-            ),
+            .safeDrawingPadding()
+            .then(if (isLandscape) Modifier else Modifier.padding(top = 12.dp)),
         contentAlignment = if (isLandscape) Alignment.CenterEnd else Alignment.BottomCenter,
     ) {
         val headerBlock: @Composable () -> Unit = {
@@ -1605,7 +1599,7 @@ internal fun StillSheet(
                     StillIconButton(
                         description = "Close",
                         onClick = ::animateDismiss,
-                        size = 40.dp,
+                        size = if (scrollableContent) 48.dp else 40.dp,
                         border = false,
                         containerColor = palette.surfaceHighest,
                     ) {
@@ -1625,9 +1619,6 @@ internal fun StillSheet(
                     .graphicsLayer {
                         translationX = (1f - enterProgress.value) * slideDistancePx
                     }
-                    .safeDrawingPadding()
-                    .displayCutoutPadding()
-                    .imePadding()
                     .clip(panelShape)
                     .background(surfaceColor, panelShape)
                     .clickable(
@@ -1639,7 +1630,15 @@ internal fun StillSheet(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 headerBlock()
-                content()
+                if (scrollableContent) {
+                    Column(
+                        Modifier.weight(1f, fill = false).fillMaxWidth().verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                        content = content,
+                    )
+                } else {
+                    content()
+                }
             }
         } else {
             val sheetShape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
@@ -1652,7 +1651,6 @@ internal fun StillSheet(
                     .graphicsLayer {
                         translationY = (1f - enterProgress.value) * slideDistancePx + dragOffsetY.value.coerceAtLeast(0f)
                     }
-                    .imePadding()
                     .clip(sheetShape)
                     .background(surfaceColor, sheetShape)
                     .onSizeChanged { sheetHeightPx = it.height.toFloat() }
@@ -1683,7 +1681,6 @@ internal fun StillSheet(
                         indication = null,
                         onClick = {},
                     )
-                    .navigationBarsPadding()
                     .padding(horizontal = 20.dp, vertical = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
@@ -1698,7 +1695,15 @@ internal fun StillSheet(
                         .semantics { contentDescription = "Drag down to dismiss" },
                 )
                 headerBlock()
-                content()
+                if (scrollableContent) {
+                    Column(
+                        Modifier.weight(1f, fill = false).fillMaxWidth().verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                        content = content,
+                    )
+                } else {
+                    content()
+                }
             }
         }
     }

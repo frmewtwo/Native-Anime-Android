@@ -42,7 +42,6 @@ pub fn configure_catalog_cache(cache_dir: String) {
 pub fn clear_catalog_cache() -> bool {
     crate::anilist::clear_search_cache();
     crate::artwork::clear_memory_cache();
-    crate::anikoto::clear_memory_cache();
     let Some(root) = directory_root() else {
         return true;
     };

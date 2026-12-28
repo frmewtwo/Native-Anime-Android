@@ -65,7 +65,7 @@ All reference repositories were cloned read-only outside this repository. No GPL
 
 ## 5. Networking & Cache Isolation
 
-- **Reuses `native/src/network.rs`:** Persistent Reqwest client, TLS (`rustls-tls-webpki-roots`), connection reuse, existing AniList/TMDB/AniKoto budgets remain completely separate.
+- **Reuses `native/src/network.rs`:** Persistent Reqwest client, TLS (`rustls-tls-webpki-roots`), connection reuse, existing AniList/TMDB budgets remain completely separate.
 - **Extension Semaphore Isolation:** Extensions share a bounded extension-specific HTTP semaphore (`4` global, `2` per host) so extension traffic cannot starve AniList, TMDB, or active media playback.
 - **Features:** Per-provider sliding-window request budget + Retry-After cooldown, in-flight GET request deduplication/coalescing, conditional HTTP caching (`ETag` / `If-None-Match` / `Last-Modified`), bounded exponential backoff on transient 5xx/connect errors, manual redirect validation, provider health tracker (`Healthy`, `Degraded`, `Cooldown`, `Broken`).
 - **Separate Caches:**
