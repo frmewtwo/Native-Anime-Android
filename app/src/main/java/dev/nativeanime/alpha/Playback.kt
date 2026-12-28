@@ -27,6 +27,8 @@ import androidx.compose.runtime.MutableLongState
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.movableContentOf
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -944,6 +946,7 @@ internal fun PlaybackScreen(session: PlaybackSession, titleLogo: String? = null,
     val autoHideMs = playbackPrefs.autoHideSeconds.coerceIn(1, 15) * 1000L
     LaunchedEffect(
         controlsVisible,
+        isLandscape,
         isPlaying,
         playbackState,
         hasError,
@@ -955,7 +958,7 @@ internal fun PlaybackScreen(session: PlaybackSession, titleLogo: String? = null,
         autoHideMs,
     ) {
         val touchExploration = accessibilityManager?.isTouchExplorationEnabled == true
-        if (!controlsVisible || locked || scrubbing || playerModalOpen || hasError ||
+        if (!isLandscape || !controlsVisible || locked || scrubbing || playerModalOpen || hasError ||
             !isPlaying || playbackState != PlayerPlaybackState.Ready || (!firstFrameRendered && activeEngineKind == PlayerEngineKind.Media3) || touchExploration
         ) {
             return@LaunchedEffect
@@ -1040,55 +1043,60 @@ internal fun PlaybackScreen(session: PlaybackSession, titleLogo: String? = null,
         }
     }
 
-    Box(Modifier.fillMaxSize().background(Color.Black).onSizeChanged { videoHeightPx = it.height }) {
-        if (activeEngineKind == PlayerEngineKind.LibMpv) {
-            androidx.compose.runtime.key(mpvTransport) {
-                MpvVideoSurface(
-                    transport = mpvTransport,
-                    modifier = Modifier.fillMaxSize(),
-                )
-            }
-        } else {
-            AndroidView(
-                factory = { viewContext ->
-                    PlayerView(viewContext).apply {
-                        setBackgroundColor(android.graphics.Color.BLACK)
-                        useController = false
-                        videoView?.player = null
-                        videoView = this
-                        this.player = media3Player
-                        this.resizeMode = resizeMode
-                        subtitleView?.let { stock ->
-                            val parent = stock.parent as? android.view.ViewGroup ?: return@let
-                            stock.visibility = android.view.View.GONE
-                            val insertAt = parent.indexOfChild(stock)
-                            for (layer in 1 downTo 0) {
-                                subtitleViews[layer] = SubtitleView(viewContext).also { view ->
-                                    parent.addView(view, insertAt + 1 + (1 - layer),
-                                        android.widget.FrameLayout.LayoutParams(-1, -1))
+    val currentVideoContent by rememberUpdatedState<@Composable () -> Unit> {
+        Box(Modifier.fillMaxSize().onSizeChanged { videoHeightPx = it.height }) {
+            if (activeEngineKind == PlayerEngineKind.LibMpv) {
+                androidx.compose.runtime.key(mpvTransport) {
+                    MpvVideoSurface(
+                        transport = mpvTransport,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+            } else {
+                AndroidView(
+                    factory = { viewContext ->
+                        PlayerView(viewContext).apply {
+                            setBackgroundColor(android.graphics.Color.BLACK)
+                            useController = false
+                            videoView?.player = null
+                            videoView = this
+                            this.player = media3Player
+                            this.resizeMode = resizeMode
+                            subtitleView?.let { stock ->
+                                val parent = stock.parent as? android.view.ViewGroup ?: return@let
+                                stock.visibility = android.view.View.GONE
+                                val insertAt = parent.indexOfChild(stock)
+                                for (layer in 1 downTo 0) {
+                                    subtitleViews[layer] = SubtitleView(viewContext).also { view ->
+                                        parent.addView(view, insertAt + 1 + (1 - layer),
+                                            android.widget.FrameLayout.LayoutParams(-1, -1))
+                                    }
                                 }
                             }
                         }
-                    }
-                },
-                modifier = Modifier.fillMaxSize(),
-                update = {
-                    if (it.player !== media3Player) it.player = media3Player
-                    if (it.resizeMode != resizeMode) it.resizeMode = resizeMode
-                    renderSubtitleCues = ::renderCues
-                    renderCues(it.player?.currentCues?.cues.orEmpty())
-                },
-                onRelease = {
-                    it.player = null
-                    if (videoView === it) {
-                        videoView = null
-                        renderSubtitleCues = null
-                        subtitleViews.fill(null)
-                    }
-                },
-            )
+                    },
+                    modifier = Modifier.fillMaxSize(),
+                    update = {
+                        if (it.player !== media3Player) it.player = media3Player
+                        if (it.resizeMode != resizeMode) it.resizeMode = resizeMode
+                        renderSubtitleCues = ::renderCues
+                        renderCues(it.player?.currentCues?.cues.orEmpty())
+                    },
+                    onRelease = {
+                        it.player = null
+                        if (videoView === it) {
+                            videoView = null
+                            renderSubtitleCues = null
+                            subtitleViews.fill(null)
+                        }
+                    },
+                )
+            }
         }
+    }
+    val video = remember { movableContentOf { currentVideoContent() } }
 
+    Box(Modifier.fillMaxSize().background(Color.Black)) {
         PlayerControlsOverlay(
             transport = activeTransport,
             titleLogo = titleLogo,
@@ -1167,6 +1175,7 @@ internal fun PlaybackScreen(session: PlaybackSession, titleLogo: String? = null,
                 }
             },
             onToggleFullscreen = {
+                controlsVisible = true
                 bumpInteraction()
                 if (activity != null) {
                     activity.requestedOrientation = if (isLandscape) {
@@ -1200,6 +1209,7 @@ internal fun PlaybackScreen(session: PlaybackSession, titleLogo: String? = null,
                 sourceSheetOpen = true
             },
             onBuildDiagnostics = { buildDiagnosticsReport() },
+            video = video,
         )
 
         if (sourceSheetOpen) {

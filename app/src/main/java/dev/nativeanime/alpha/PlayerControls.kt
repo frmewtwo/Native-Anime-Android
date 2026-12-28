@@ -27,8 +27,10 @@ import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -180,6 +182,7 @@ internal fun PlayerControlsOverlay(
     onSubtitleClearanceChanged: (Int) -> Unit,
     onOpenSources: () -> Unit,
     onBuildDiagnostics: (() -> String)? = null,
+    video: @Composable () -> Unit,
 ) {
     val context = LocalContext.current
     val subtitleStyle = LocalStillPlaybackPreferences.current.subtitleStyle
@@ -250,257 +253,218 @@ internal fun PlayerControlsOverlay(
     val chromeVisible = controlsVisible && !locked && !modalOpen
     val isSmokeBuild = remember(context) { context.packageName.endsWith(".smoke") }
 
-    BoxWithConstraints(
-        modifier = Modifier
-            .fillMaxSize()
-            .pointerInput(locked, modalOpen, doubleTapSeekEnabled, snapshot.seekable, safeSeekSec) {
-                if (modalOpen) return@pointerInput
-                detectTapGestures(
-                    onTap = {
-                        if (locked) onFeedback("Player locked") else onToggleControls()
-                    },
-                    onDoubleTap = { offset ->
-                        if (locked) {
-                            onFeedback("Player locked")
-                            return@detectTapGestures
-                        }
-                        if (!doubleTapSeekEnabled || !snapshot.seekable) {
-                            onToggleControls()
-                            return@detectTapGestures
-                        }
-                        val width = size.width.toFloat()
-                        if (offset.x < edgeInsetPx || offset.x > width - edgeInsetPx) return@detectTapGestures
-                        when {
-                            offset.x < width * 0.4f -> {
-                                onUserInteraction()
-                                if (hapticsEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                transport.seekBy(-seekDeltaMs)
-                                accumulatedSeekSec = if (seekSide == -1) accumulatedSeekSec + safeSeekSec else safeSeekSec
-                                seekSide = -1
-                                seekSideNonce++
-                                onFeedback("-${accumulatedSeekSec}s · ${formatPlayerTime(transport.positionMs.longValue)}")
-                            }
-                            offset.x > width * 0.6f -> {
-                                onUserInteraction()
-                                if (hapticsEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                transport.seekBy(seekDeltaMs)
-                                accumulatedSeekSec = if (seekSide == 1) accumulatedSeekSec + safeSeekSec else safeSeekSec
-                                seekSide = 1
-                                seekSideNonce++
-                                onFeedback("+${accumulatedSeekSec}s · ${formatPlayerTime(transport.positionMs.longValue)}")
-                            }
-                            else -> {
-                                onUserInteraction()
-                                onTogglePlayback()
-                            }
-                        }
-                    },
-                )
-            }
-            .pointerInput(locked, modalOpen, brightnessGestureEnabled, volumeGestureEnabled) {
-                if (locked || modalOpen || (!brightnessGestureEnabled && !volumeGestureEnabled)) return@pointerInput
-                awaitEachGesture {
-                    val down = awaitFirstDown(requireUnconsumed = true)
+    val portrait = !isFullscreen
+    val videoGestures = Modifier
+        .pointerInput(locked, modalOpen, isFullscreen, doubleTapSeekEnabled, snapshot.seekable, safeSeekSec) {
+            if (modalOpen) return@pointerInput
+            detectTapGestures(
+                onTap = {
+                    if (locked) onFeedback("Player locked") else if (isFullscreen) onToggleControls() else onUserInteraction()
+                },
+                onDoubleTap = { offset ->
+                    if (locked) {
+                        onFeedback("Player locked")
+                        return@detectTapGestures
+                    }
+                    if (!doubleTapSeekEnabled || !snapshot.seekable) {
+                        if (isFullscreen) onToggleControls() else onUserInteraction()
+                        return@detectTapGestures
+                    }
                     val width = size.width.toFloat()
-                    val height = size.height.toFloat().coerceAtLeast(1f)
-                    val startX = down.position.x
-                    val onLeft = brightnessGestureEnabled && startX in edgeInsetPx..(width * 0.35f)
-                    val onRight = volumeGestureEnabled && startX in (width * 0.65f)..(width - edgeInsetPx)
-                    if (!onLeft && !onRight) return@awaitEachGesture
-                    var totalDx = 0f
-                    var totalDy = 0f
-                    var active = false
-                    var lastY = down.position.y
-                    var accumulatedVolume = 0f
-                    while (true) {
-                        val event = awaitPointerEvent()
-                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                        if (!change.pressed) break
-                        val dy = lastY - change.position.y
-                        val dx = change.position.x - down.position.x
-                        totalDx = dx
-                        totalDy += dy
-                        lastY = change.position.y
-                        if (!active) {
-                            if (abs(totalDx) > touchSlopPx && abs(totalDx) >= abs(totalDy)) break
-                            if (abs(totalDy) > touchSlopPx && abs(totalDy) > abs(totalDx)) {
-                                active = true
-                            }
+                    if (offset.x < edgeInsetPx || offset.x > width - edgeInsetPx) return@detectTapGestures
+                    when {
+                        offset.x < width * 0.4f -> {
+                            onUserInteraction()
+                            if (hapticsEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            transport.seekBy(-seekDeltaMs)
+                            accumulatedSeekSec = if (seekSide == -1) accumulatedSeekSec + safeSeekSec else safeSeekSec
+                            seekSide = -1
+                            seekSideNonce++
+                            onFeedback("-${accumulatedSeekSec}s · ${formatPlayerTime(transport.positionMs.longValue)}")
                         }
-                        if (active) {
-                            change.consume()
-                            val delta = dy / (height * 0.65f)
-                            if (onLeft) {
-                                hudFraction = onAdjustBrightness(delta).coerceIn(0f, 1f)
-                                hudSide = -1
+                        offset.x > width * 0.6f -> {
+                            onUserInteraction()
+                            if (hapticsEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            transport.seekBy(seekDeltaMs)
+                            accumulatedSeekSec = if (seekSide == 1) accumulatedSeekSec + safeSeekSec else safeSeekSec
+                            seekSide = 1
+                            seekSideNonce++
+                            onFeedback("+${accumulatedSeekSec}s · ${formatPlayerTime(transport.positionMs.longValue)}")
+                        }
+                        else -> {
+                            onUserInteraction()
+                            onTogglePlayback()
+                        }
+                    }
+                },
+            )
+        }
+        .pointerInput(locked, modalOpen, brightnessGestureEnabled, volumeGestureEnabled) {
+            if (locked || modalOpen || (!brightnessGestureEnabled && !volumeGestureEnabled)) return@pointerInput
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = true)
+                val width = size.width.toFloat()
+                val height = size.height.toFloat().coerceAtLeast(1f)
+                val startX = down.position.x
+                val onLeft = brightnessGestureEnabled && startX in edgeInsetPx..(width * 0.35f)
+                val onRight = volumeGestureEnabled && startX in (width * 0.65f)..(width - edgeInsetPx)
+                if (!onLeft && !onRight) return@awaitEachGesture
+                var totalDx = 0f
+                var totalDy = 0f
+                var active = false
+                var lastY = down.position.y
+                var accumulatedVolume = 0f
+                while (true) {
+                    val event = awaitPointerEvent()
+                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                    if (!change.pressed) break
+                    val dy = lastY - change.position.y
+                    val dx = change.position.x - down.position.x
+                    totalDx = dx
+                    totalDy += dy
+                    lastY = change.position.y
+                    if (!active) {
+                        if (abs(totalDx) > touchSlopPx && abs(totalDx) >= abs(totalDy)) break
+                        if (abs(totalDy) > touchSlopPx && abs(totalDy) > abs(totalDx)) {
+                            active = true
+                        }
+                    }
+                    if (active) {
+                        change.consume()
+                        val delta = dy / (height * 0.65f)
+                        if (onLeft) {
+                            hudFraction = onAdjustBrightness(delta).coerceIn(0f, 1f)
+                            hudSide = -1
+                            hudNonce++
+                        } else {
+                            accumulatedVolume += delta
+                            if (abs(accumulatedVolume) >= 0.05f) {
+                                hudFraction = onAdjustVolume(accumulatedVolume).coerceIn(0f, 1f)
+                                hudSide = 1
                                 hudNonce++
-                            } else {
-                                accumulatedVolume += delta
-                                if (abs(accumulatedVolume) >= 0.05f) {
-                                    hudFraction = onAdjustVolume(accumulatedVolume).coerceIn(0f, 1f)
-                                    hudSide = 1
-                                    hudNonce++
-                                    accumulatedVolume = 0f
-                                }
+                                accumulatedVolume = 0f
                             }
                         }
                     }
                 }
-            },
-    ) {
-        val compact = !isFullscreen || maxWidth < 560.dp
-        val narrow = maxWidth < 360.dp
-        val inlineFooter = isFullscreen && maxWidth >= 640.dp
-        val chromeVerticalPadding = if (compact) 10.dp else 8.dp
-        val chromeDensity = LocalDensity.current
-        val footerBottomPx = WindowInsets.safeDrawing.getBottom(chromeDensity) +
-            with(chromeDensity) { (chromeVerticalPadding + 8.dp).roundToPx() }
-        var footerHeightPx by remember { mutableIntStateOf(0) }
-        SideEffect {
-            onSubtitleClearanceChanged(if (chromeVisible && footerHeightPx > 0) footerHeightPx + footerBottomPx else 0)
-        }
-        val edgePadding: Dp = when {
-            narrow -> 10.dp
-            compact -> 14.dp
-            else -> 22.dp
-        }
-
-        // Keep fixture diagnostics visible when normal controls auto-hide.
-        if (isSmokeBuild && episode.isFixture) {
-            val engine = snapshot.engine.label
-            FlowRow(
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .statusBarsPadding()
-                    .padding(top = 92.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                if (snapshot.videoOutputReady) PlayerStatusBadge("$engine video output ready")
-                if (snapshot.firstFrameRendered) PlayerStatusBadge("$engine video ready")
-                if (snapshot.captionReceived) PlayerStatusBadge("$engine caption received")
             }
         }
 
-        AnimatedVisibility(
-            visible = chromeVisible,
-            enter = if (effectiveMotion) fadeIn(tween(220)) else EnterTransition.None,
-            exit = if (effectiveMotion) fadeOut(tween(180)) else ExitTransition.None,
-        ) {
-            Box(
-                Modifier
-                    .fillMaxSize()
-                    .background(
-                        Brush.verticalGradient(
-                            0f to Color(0xB8000000),
-                            0.28f to Color.Transparent,
-                            0.62f to Color.Transparent,
-                            1f to Color(0xD4000000),
-                        ),
-                    ),
+    BoxWithConstraints(Modifier.fillMaxSize().background(if (portrait) palette.background else Color.Black)) {
+        val compact = portrait || maxWidth < 560.dp
+        val transportTop = (maxHeight * 0.25f).coerceAtLeast(64.dp)
+        val edgePadding = if (compact) 12.dp else 18.dp
+        val footerInset = if (portrait) 0.dp else 8.dp
+        val density = LocalDensity.current
+        val footerBottomPx = WindowInsets.safeDrawing.getBottom(density) +
+            with(density) { (footerInset + 8.dp).roundToPx() }
+        var footerHeightPx by remember { mutableIntStateOf(0) }
+        SideEffect {
+            onSubtitleClearanceChanged(
+                if (isFullscreen && chromeVisible && footerHeightPx > 0) footerHeightPx + footerBottomPx else 0,
             )
         }
 
-        Box(
-            Modifier
-                .fillMaxSize()
-                .safeDrawingPadding()
-                .padding(horizontal = edgePadding, vertical = chromeVerticalPadding),
-        ) {
-            // Keep title and source controls within the display cutout insets.
-            AnimatedVisibility(
-                visible = chromeVisible,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .align(Alignment.TopCenter),
-                enter = if (effectiveMotion) {
-                    fadeIn(tween(200)) + slideInVertically(
-                        animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow),
-                    ) { -it / 3 }
-                } else {
-                    EnterTransition.None
-                },
-                exit = if (effectiveMotion) {
-                    fadeOut(tween(150)) + slideOutVertically(animationSpec = tween(150)) { -it / 3 }
-                } else {
-                    ExitTransition.None
-                },
+        fun open(route: PlayerSheetRoute) {
+            onUserInteraction()
+            activeSheet = route
+        }
+
+        val header: @Composable () -> Unit = {
+            Column(
+                Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Column(
+                Row(
                     Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    RoundIconButton(
+                        description = "Back",
+                        onClick = onBack,
                     ) {
-                        RoundIconButton(
-                            description = "Back",
-                            onClick = onBack,
-                        ) {
-                            StillIcon(AlphaIcon.Back, PlayerInk, Modifier.size(22.dp))
-                        }
+                        StillIcon(AlphaIcon.Back, PlayerInk, Modifier.size(22.dp))
+                    }
 
-                        val displayEpNum = episode.number.takeIf { it > 0 } ?: (currentIndex + 1)
-                        val primaryHeading = animeTitle.ifBlank { episode.title }
-                        val secondarySub = if (animeTitle.isNotBlank() && !animeTitle.equals(episode.title, ignoreCase = true)) {
-                            "Episode $displayEpNum · ${episode.title}"
-                        } else {
-                            "Episode $displayEpNum of ${episodes.size}"
-                        }
+                    val displayEpNum = episode.number.takeIf { it > 0 } ?: (currentIndex + 1)
+                    val primaryHeading = animeTitle.ifBlank { episode.title }
+                    val secondarySub = if (animeTitle.isNotBlank() && !animeTitle.equals(episode.title, ignoreCase = true)) {
+                        "Episode $displayEpNum · ${episode.title}"
+                    } else {
+                        "Episode $displayEpNum of ${episodes.size}"
+                    }
 
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            HeroTitle(
-                                title = primaryHeading,
-                                logo = titleLogo,
-                                logoModifier = Modifier.widthIn(max = 180.dp).height(28.dp),
-                                surface = TitleArtworkSurface.Featured,
-                            ) { title ->
-                                BasicText(
-                                    text = title,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    style = TextStyle(
-                                        color = PlayerInk,
-                                        fontSize = 15.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                    ),
-                                )
-                            }
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        HeroTitle(
+                            title = primaryHeading,
+                            logo = titleLogo,
+                            logoModifier = Modifier.widthIn(max = 180.dp).height(28.dp),
+                            surface = TitleArtworkSurface.Featured,
+                        ) { title ->
                             BasicText(
-                                text = if (compact && currentSource != null) {
-                                    "Episode $displayEpNum · ${currentSource.providerName}"
-                                } else secondarySub,
+                                text = title,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
-                                style = TextStyle(color = PlayerMuted, fontSize = 12.sp),
+                                style = TextStyle(
+                                    fontFamily = StillTitleFont,
+                                    color = if (isFullscreen) PlayerInk else palette.ink,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                ),
                             )
                         }
+                        BasicText(
+                            text = if (compact && currentSource != null) {
+                                "Episode $displayEpNum · ${currentSource.providerName}"
+                            } else secondarySub,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            style = TextStyle(color = if (isFullscreen) PlayerMuted else palette.muted, fontSize = 12.sp),
+                        )
+                    }
 
-                        if (hasSources && !compact && currentSource != null) {
-                            TopPillButton(
-                                icon = AlphaIcon.Layers,
-                                label = currentSource.providerName,
-                                description = "Sources",
-                                onClick = onOpenSources,
-                            )
-                        } else if (hasSources) {
-                            RoundIconButton(description = "Sources", onClick = onOpenSources) {
-                                StillIcon(AlphaIcon.Layers, PlayerInk, Modifier.size(20.dp))
-                            }
-                        }
-
-                        RoundIconButton(
-                            description = "Options",
-                            onClick = {
-                                onUserInteraction()
-                                activeSheet = PlayerSheetRoute.Options
-                            },
-                        ) {
-                            StillIcon(AlphaIcon.Tune, PlayerInk, Modifier.size(21.dp))
+                    if (hasSources && !compact && currentSource != null) {
+                        TopPillButton(
+                            icon = AlphaIcon.Layers,
+                            label = currentSource.providerName,
+                            description = "Sources",
+                            onClick = onOpenSources,
+                        )
+                    } else if (hasSources) {
+                        RoundIconButton(description = "Sources", onClick = onOpenSources) {
+                            StillIcon(AlphaIcon.Layers, PlayerInk, Modifier.size(20.dp))
                         }
                     }
+
+                    if (isFullscreen) RoundIconButton(
+                        description = "Options",
+                        onClick = {
+                            onUserInteraction()
+                            activeSheet = PlayerSheetRoute.Options
+                        },
+                    ) {
+                        StillIcon(AlphaIcon.Tune, PlayerInk, Modifier.size(21.dp))
+                    }
+                }
+            }
+        }
+
+        val frameOverlays: @Composable BoxScope.() -> Unit = {
+            // Keep fixture diagnostics visible when normal controls auto-hide.
+            if (isSmokeBuild && episode.isFixture) {
+                val engine = snapshot.engine.label
+                FlowRow(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .statusBarsPadding()
+                        .padding(top = 92.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    if (snapshot.videoOutputReady) PlayerStatusBadge("$engine video output ready")
+                    if (snapshot.firstFrameRendered) PlayerStatusBadge("$engine video ready")
+                    if (snapshot.captionReceived) PlayerStatusBadge("$engine caption received")
                 }
             }
 
@@ -572,19 +536,10 @@ internal fun PlayerControlsOverlay(
                 )
             }
 
-            // Center state (error / loading / Play-Pause + seek buttons).
-            val isBuffering = snapshot.state == PlayerPlaybackState.Buffering
-            val showStandaloneStatus = !chromeVisible &&
-                !locked && !modalOpen &&
-                snapshot.errorMessage == null &&
-                (!videoReady || isBuffering)
 
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    .align(Alignment.Center),
-                contentAlignment = Alignment.Center,
-            ) {
+            val showStandaloneStatus = (portrait || !chromeVisible) && !locked && !modalOpen &&
+                snapshot.errorMessage == null && (!videoReady || snapshot.state == PlayerPlaybackState.Buffering)
+            Box(Modifier.align(Alignment.Center), contentAlignment = Alignment.Center) {
                 AnimatedVisibility(
                     visible = snapshot.errorMessage != null && !modalOpen && !locked,
                     enter = if (effectiveMotion) fadeIn(tween(180)) + scaleIn(initialScale = 0.94f) else EnterTransition.None,
@@ -639,142 +594,6 @@ internal fun PlayerControlsOverlay(
                         }
                     }
                 }
-
-                AnimatedVisibility(
-                    visible = chromeVisible && snapshot.errorMessage == null,
-                    enter = if (effectiveMotion) {
-                        fadeIn(tween(200)) + scaleIn(
-                            initialScale = 0.92f,
-                            animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow),
-                        )
-                    } else {
-                        EnterTransition.None
-                    },
-                    exit = if (effectiveMotion) {
-                        fadeOut(tween(150)) + scaleOut(targetScale = 0.94f, animationSpec = tween(150))
-                    } else {
-                        ExitTransition.None
-                    },
-                ) {
-                    val playInteraction = remember { MutableInteractionSource() }
-                    val playSpring = if (effectiveMotion) StillMotion.dpSpatial else tween<Dp>(0)
-                    val playWidth by animateDpAsState(
-                        if (playRequested) 76.dp else 66.dp, playSpring, label = "Play pause width",
-                    )
-                    val playHeight by animateDpAsState(
-                        if (playRequested) 62.dp else 66.dp, playSpring, label = "Play pause height",
-                    )
-                    val playCorner by animateDpAsState(
-                        if (playRequested) 22.dp else 33.dp, playSpring, label = "Play pause corner",
-                    )
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        AnimatedVisibility(
-                            visible = !videoReady || isBuffering || snapshot.state == PlayerPlaybackState.Ended,
-                            enter = if (effectiveMotion) fadeIn(tween(160)) else EnterTransition.None,
-                            exit = if (effectiveMotion) fadeOut(tween(160)) else ExitTransition.None,
-                        ) {
-                            val message = when {
-                                snapshot.state == PlayerPlaybackState.Ended -> "Episode ended"
-                                !snapshot.loadingStage.isNullOrBlank() -> snapshot.loadingStage
-                                isBuffering && videoReady -> "Buffering"
-                                else -> "Preparing video"
-                            }
-                            PlayerStatusBadge(
-                                text = message,
-                                showSpinner = snapshot.state != PlayerPlaybackState.Ended,
-                            )
-                        }
-
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(if (compact) 20.dp else 36.dp),
-                        ) {
-                            Box(
-                                modifier = Modifier.alpha(if (snapshot.seekable) 1f else 0.35f),
-                            ) {
-                                SeekStepButton(
-                                    label = "-${safeSeekSec}s",
-                                    description = "Rewind $safeSeekSec seconds",
-                                    icon = AlphaIcon.Rewind,
-                                    onClick = {
-                                        if (!snapshot.seekable) return@SeekStepButton
-                                        onUserInteraction()
-                                        if (hapticsEnabled) {
-                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        }
-                                        transport.seekBy(-seekDeltaMs)
-                                        onFeedback("-${safeSeekSec}s · ${formatPlayerTime(transport.positionMs.longValue)}")
-                                    },
-                                )
-                            }
-
-                            Box(
-                                modifier = Modifier
-                                    .size(playWidth, playHeight)
-                                    .stillSpringPress(playInteraction, pressedScale = 0.90f)
-                                    .clip(RoundedCornerShape(playCorner))
-                                    .background(palette.accent)
-                                    .clickable(
-                                        interactionSource = playInteraction,
-                                        indication = null,
-                                        role = Role.Button,
-                                    ) {
-                                        onUserInteraction()
-                                        if (hapticsEnabled) {
-                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        }
-                                        onTogglePlayback()
-                                    }
-                                    .semantics {
-                                        contentDescription = if (playRequested) "Pause" else "Play"
-                                    },
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                AnimatedContent(
-                                    targetState = playRequested,
-                                    transitionSpec = {
-                                        if (effectiveMotion) {
-                                            (fadeIn(tween(120)) + scaleIn(initialScale = 0.84f)) togetherWith
-                                                (fadeOut(tween(90)) + scaleOut(targetScale = 0.84f))
-                                        } else {
-                                            EnterTransition.None togetherWith ExitTransition.None
-                                        }
-                                    },
-                                    label = "Play pause",
-                                ) { playing ->
-                                    StillIcon(
-                                        icon = if (playing) AlphaIcon.Pause else AlphaIcon.Play,
-                                        tint = palette.onAccent,
-                                        modifier = Modifier.size(26.dp),
-                                    )
-                                }
-                            }
-
-                            Box(
-                                modifier = Modifier.alpha(if (snapshot.seekable) 1f else 0.35f),
-                            ) {
-                                SeekStepButton(
-                                    label = "+${safeSeekSec}s",
-                                    description = "Forward $safeSeekSec seconds",
-                                    icon = AlphaIcon.Forward,
-                                    onClick = {
-                                        if (!snapshot.seekable) return@SeekStepButton
-                                        onUserInteraction()
-                                        if (hapticsEnabled) {
-                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        }
-                                        transport.seekBy(seekDeltaMs)
-                                        onFeedback("+${safeSeekSec}s · ${formatPlayerTime(transport.positionMs.longValue)}")
-                                    },
-                                )
-                            }
-                        }
-                    }
-                }
-
                 AnimatedVisibility(
                     visible = showStandaloneStatus,
                     enter = if (effectiveMotion) fadeIn(tween(180)) else EnterTransition.None,
@@ -792,13 +611,12 @@ internal fun PlayerControlsOverlay(
                     )
                 }
             }
-
             // Ephemeral feedback pill positioned cleanly between center and bottom controls.
             AnimatedVisibility(
                 visible = visibleFeedback != null && hudSide == 0,
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
-                    .padding(bottom = if (locked) 68.dp else 132.dp),
+                    .padding(bottom = if (portrait) 12.dp else if (locked) 68.dp else 132.dp),
                 enter = if (effectiveMotion) {
                     fadeIn(tween(150)) + scaleIn(initialScale = 0.92f, animationSpec = StillMotion.spatialFast)
                 } else {
@@ -820,145 +638,272 @@ internal fun PlayerControlsOverlay(
                 }
             }
 
-            // Bottom lock-only button when locked.
-            AnimatedVisibility(
-                visible = locked,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .align(Alignment.BottomStart),
-                enter = if (effectiveMotion) {
-                    fadeIn(tween(180)) + slideInVertically { it / 3 }
-                } else {
-                    EnterTransition.None
-                },
-                exit = if (effectiveMotion) {
-                    fadeOut(tween(140)) + slideOutVertically { it / 3 }
-                } else {
-                    ExitTransition.None
-                },
+
+        }
+
+        val transportCluster: @Composable () -> Unit = {
+            val playInteraction = remember { MutableInteractionSource() }
+            val playSpring = if (effectiveMotion) StillMotion.dpSpatial else tween<Dp>(0)
+            val playWidth by animateDpAsState(
+                if (playRequested) 76.dp else 66.dp, playSpring, label = "Play pause width",
+            )
+            val playHeight by animateDpAsState(
+                if (playRequested) 62.dp else 66.dp, playSpring, label = "Play pause height",
+            )
+            val playCorner by animateDpAsState(
+                if (playRequested) 22.dp else 33.dp, playSpring, label = "Play pause corner",
+            )
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Row(
-                    Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
-                    ToolButton(
-                        label = "Unlock",
-                        description = "Unlock player",
-                        compact = !compact,
-                        onClick = {
-                            onToggleLock()
-                            onFeedback("Unlocked")
-                        },
-                        icon = { StillIcon(AlphaIcon.Unlock, palette.accent, Modifier.size(20.dp)) },
-                    )
-                }
-            }
-
-            // Bottom timeline + tools row when unlocked and controls visible.
-            AnimatedVisibility(
-                visible = chromeVisible,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .align(Alignment.BottomCenter),
-                enter = if (effectiveMotion) {
-                    fadeIn(tween(200)) + slideInVertically(
-                        animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow),
-                    ) { it / 3 }
-                } else {
-                    EnterTransition.None
-                },
-                exit = if (effectiveMotion) {
-                    fadeOut(tween(150)) + slideOutVertically(animationSpec = tween(150)) { it / 3 }
-                } else {
-                    ExitTransition.None
-                },
-            ) {
-                val timeline: @Composable () -> Unit = {
-                    key(timelineKey) {
-                        PlayerTimeline(
-                            positionMs = transport.positionMs,
-                            bufferedPositionMs = transport.bufferedPositionMs,
-                            durationMs = snapshot.durationMs,
-                            seekable = snapshot.seekable,
-                            isPlaying = snapshot.isPlaying && snapshot.state == PlayerPlaybackState.Ready,
-                            controlsVisible = chromeVisible,
-                            onScrubbingChanged = onScrubbingChanged,
-                            onSeek = { target ->
+                    Box(
+                        modifier = Modifier.alpha(if (snapshot.seekable) 1f else 0.35f),
+                    ) {
+                        SeekStepButton(
+                            label = "-${safeSeekSec}s",
+                            description = "Rewind $safeSeekSec seconds",
+                            icon = AlphaIcon.Rewind,
+                            tonal = portrait,
+                            onClick = {
+                                if (!snapshot.seekable) return@SeekStepButton
                                 onUserInteraction()
-                                transport.seekTo(target)
-                                onFeedback("Seek to ${formatPlayerTime(target)}")
+                                if (hapticsEnabled) {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                }
+                                transport.seekBy(-seekDeltaMs)
+                                onFeedback("-${safeSeekSec}s · ${formatPlayerTime(transport.positionMs.longValue)}")
+                            },
+                        )
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .size(playWidth, playHeight)
+                            .stillSpringPress(playInteraction, pressedScale = 0.90f)
+                            .clip(RoundedCornerShape(playCorner))
+                            .background(palette.accent)
+                            .clickable(
+                                interactionSource = playInteraction,
+                                indication = null,
+                                role = Role.Button,
+                            ) {
+                                onUserInteraction()
+                                if (hapticsEnabled) {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                }
+                                onTogglePlayback()
+                            }
+                            .semantics {
+                                contentDescription = if (playRequested) "Pause" else "Play"
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        AnimatedContent(
+                            targetState = playRequested,
+                            transitionSpec = {
+                                if (effectiveMotion) {
+                                    (fadeIn(tween(120)) + scaleIn(initialScale = 0.84f)) togetherWith
+                                        (fadeOut(tween(90)) + scaleOut(targetScale = 0.84f))
+                                } else {
+                                    EnterTransition.None togetherWith ExitTransition.None
+                                }
+                            },
+                            label = "Play pause",
+                        ) { playing ->
+                            StillIcon(
+                                icon = if (playing) AlphaIcon.Pause else AlphaIcon.Play,
+                                tint = palette.onAccent,
+                                modifier = Modifier.size(26.dp),
+                            )
+                        }
+                    }
+
+                    Box(
+                        modifier = Modifier.alpha(if (snapshot.seekable) 1f else 0.35f),
+                    ) {
+                        SeekStepButton(
+                            label = "+${safeSeekSec}s",
+                            description = "Forward $safeSeekSec seconds",
+                            icon = AlphaIcon.Forward,
+                            tonal = portrait,
+                            onClick = {
+                                if (!snapshot.seekable) return@SeekStepButton
+                                onUserInteraction()
+                                if (hapticsEnabled) {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                }
+                                transport.seekBy(seekDeltaMs)
+                                onFeedback("+${safeSeekSec}s · ${formatPlayerTime(transport.positionMs.longValue)}")
                             },
                         )
                     }
                 }
-                val openTracks: () -> Unit = {
-                    onUserInteraction()
-                    tracksKind = PlayerTrackKind.Audio
-                    activeSheet = PlayerSheetRoute.Tracks
-                }
-                val openEpisodes: () -> Unit = {
-                    onUserInteraction()
-                    activeSheet = PlayerSheetRoute.Episodes
-                }
-                fun open(route: PlayerSheetRoute) {
-                    onUserInteraction()
-                    activeSheet = route
-                }
-                val fullscreenLabel = if (isFullscreen) "Exit fullscreen" else "Fullscreen"
-                val fullscreenIcon = if (isFullscreen) AlphaIcon.FullscreenExit else AlphaIcon.Fullscreen
-                val leftTools: @Composable RowScope.() -> Unit = {
-                    CompactToolButton("Episodes", AlphaIcon.List, Modifier.weight(1f), onClick = openEpisodes)
-                    CompactToolButton("Audio and subtitles", AlphaIcon.Captions, Modifier.weight(1f), onClick = openTracks)
-                    CompactToolButton("Subtitle appearance", AlphaIcon.Palette, Modifier.weight(1f)) {
-                        styleReturnRoute = null
-                        open(PlayerSheetRoute.SubtitleStyle)
-                    }
-                    if (inlineFooter) {
-                        CompactToolButton("Engine and quality", AlphaIcon.HighQuality, Modifier.weight(1f)) {
-                            open(PlayerSheetRoute.Options)
-                        }
-                    }
-                }
-                val rightTools: @Composable RowScope.() -> Unit = {
-                    if (inlineFooter) {
-                        CompactToolButton("Speed", AlphaIcon.Speed, Modifier.weight(1f)) { open(PlayerSheetRoute.Speed) }
-                        CompactToolButton("Screen fit", AlphaIcon.FitScreen, Modifier.weight(1f)) { open(PlayerSheetRoute.Fit) }
-                    } else {
-                        CompactToolButton("Playback options", AlphaIcon.HighQuality, Modifier.weight(1f)) {
-                            open(PlayerSheetRoute.Options)
-                        }
-                    }
-                    if (hasNext) {
-                        CompactToolButton("Next", AlphaIcon.Next, Modifier.weight(1f)) { onSelectEpisode(currentIndex + 1) }
-                    }
-                    CompactToolButton(fullscreenLabel, fullscreenIcon, Modifier.weight(1f), onClick = onToggleFullscreen)
-                }
+            }
+        }
 
-                if (inlineFooter) {
-                    // Share the dock height with the timeline to leave more room for subtitles.
-                    Row(
-                        Modifier.fillMaxWidth().onSizeChanged { footerHeightPx = it.height },
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        PlayerToolDock(Modifier.width(200.dp), leftTools)
-                        Box(Modifier.weight(1f)) { timeline() }
-                        PlayerToolDock(Modifier.width(200.dp), rightTools)
+        val timeline: @Composable () -> Unit = {
+            key(timelineKey) {
+                PlayerTimeline(
+                    positionMs = transport.positionMs,
+                    bufferedPositionMs = transport.bufferedPositionMs,
+                    durationMs = snapshot.durationMs,
+                    seekable = snapshot.seekable,
+                    isPlaying = snapshot.isPlaying && snapshot.state == PlayerPlaybackState.Ready,
+                    controlsVisible = !locked && !modalOpen && (portrait || chromeVisible),
+                    tonal = portrait,
+                    onScrubbingChanged = onScrubbingChanged,
+                    onSeek = { target ->
+                        onUserInteraction()
+                        transport.seekTo(target)
+                        onFeedback("Seek to ${formatPlayerTime(target)}")
+                    },
+                )
+            }
+        }
+
+        val dock: @Composable () -> Unit = {
+            PlayerToolDock(Modifier.fillMaxWidth(), tonal = portrait) {
+                CompactToolButton("Audio and subtitles", AlphaIcon.Captions, Modifier.weight(1f), tonal = portrait) {
+                    tracksKind = PlayerTrackKind.Audio
+                    open(PlayerSheetRoute.Tracks)
+                }
+                CompactToolButton("Subtitle appearance", AlphaIcon.Palette, Modifier.weight(1f), tonal = portrait) {
+                    styleReturnRoute = null
+                    open(PlayerSheetRoute.SubtitleStyle)
+                }
+                if (snapshot.qualityOptions.isNotEmpty() || snapshot.activeQualityLabel != null) {
+                    CompactToolButton("Quality", AlphaIcon.HighQuality, Modifier.weight(1f), tonal = portrait) {
+                        open(PlayerSheetRoute.Quality)
+                    }
+                }
+                if (portrait) {
+                    CompactToolButton("Options", AlphaIcon.Tune, Modifier.weight(1f), tonal = true) {
+                        open(PlayerSheetRoute.Options)
                     }
                 } else {
-                    Column(
-                        Modifier.fillMaxWidth().onSizeChanged { footerHeightPx = it.height },
-                        verticalArrangement = Arrangement.spacedBy(2.dp),
-                    ) {
-                        timeline()
-                        Row(
-                            Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+                    CompactToolButton("Speed", AlphaIcon.Speed, Modifier.weight(1f)) { open(PlayerSheetRoute.Speed) }
+                    CompactToolButton("Screen fit", AlphaIcon.FitScreen, Modifier.weight(1f)) { open(PlayerSheetRoute.Fit) }
+                }
+                if (hasNext) {
+                    CompactToolButton("Next", AlphaIcon.Next, Modifier.weight(1f), accent = true) {
+                        onSelectEpisode(currentIndex + 1)
+                    }
+                }
+            }
+        }
+
+        val unlock: @Composable () -> Unit = {
+            StillIconButton(description = "Unlock player", onClick = {
+                onToggleLock()
+                onFeedback("Unlocked")
+            }, border = false) {
+                StillIcon(AlphaIcon.Unlock, palette.accent, Modifier.size(21.dp))
+            }
+        }
+
+        if (portrait) {
+            Column(
+                Modifier.fillMaxSize().safeDrawingPadding().verticalScroll(rememberScrollState())
+                    .padding(horizontal = 10.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Column(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(palette.surface),
+                ) {
+                    if (locked) {
+                        Box(Modifier.fillMaxWidth().heightIn(min = 60.dp).padding(horizontal = 9.dp)) { unlock() }
+                    } else {
+                        Box(Modifier.fillMaxWidth().heightIn(min = 60.dp).padding(horizontal = 9.dp),
+                            contentAlignment = Alignment.Center) { header() }
+                    }
+                    Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f).background(Color.Black)) {
+                        video()
+                        Box(Modifier.matchParentSize().then(videoGestures))
+                        frameOverlays()
+                    }
+                    if (!locked) {
+                        Column(
+                            Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
                         ) {
-                            PlayerToolDock(Modifier.weight(1f), leftTools)
-                            PlayerToolDock(Modifier.weight(1f), rightTools)
+                            StillTonalActionRow("Landscape cinema", null, AlphaIcon.Fullscreen,
+                                onClick = onToggleFullscreen)
+                            timeline()
+                            Box(Modifier.fillMaxWidth().height(70.dp), contentAlignment = Alignment.Center) {
+                                if (snapshot.errorMessage == null) transportCluster()
+                            }
+                            dock()
                         }
+                    }
+                }
+                if (!locked) {
+                    StillTonalActionRow(
+                        title = "Episodes",
+                        description = "Episode ${episode.number.takeIf { it > 0 } ?: (currentIndex + 1)} of ${episodes.size}",
+                        icon = AlphaIcon.List,
+                        onClick = { open(PlayerSheetRoute.Episodes) },
+                    )
+                }
+            }
+        } else {
+            video()
+            Box(Modifier.matchParentSize().then(videoGestures))
+            AnimatedVisibility(
+                visible = chromeVisible,
+                enter = if (effectiveMotion) fadeIn(tween(200)) else EnterTransition.None,
+                exit = if (effectiveMotion) fadeOut(tween(140)) else ExitTransition.None,
+            ) {
+                Box(
+                    Modifier.fillMaxSize().background(
+                        Brush.verticalGradient(
+                            0f to Color(0xB8000000), 0.25f to Color.Transparent,
+                            0.58f to Color.Transparent, 1f to Color(0xD0000000),
+                        ),
+                    ),
+                )
+            }
+            Box(Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal = edgePadding)) {
+                frameOverlays()
+                if (locked) Box(Modifier.align(Alignment.BottomStart).padding(bottom = 8.dp)) { unlock() }
+                AnimatedVisibility(
+                    visible = chromeVisible,
+                    modifier = Modifier.fillMaxWidth().align(Alignment.TopCenter).padding(top = 7.dp),
+                    enter = if (effectiveMotion) fadeIn(tween(180)) else EnterTransition.None,
+                    exit = if (effectiveMotion) fadeOut(tween(140)) else ExitTransition.None,
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.weight(1f)) { header() }
+                        RoundIconButton(description = "Episodes", onClick = { open(PlayerSheetRoute.Episodes) }) {
+                            StillIcon(AlphaIcon.List, PlayerInk, Modifier.size(20.dp))
+                        }
+                        RoundIconButton(description = "Exit fullscreen", onClick = onToggleFullscreen) {
+                            StillIcon(AlphaIcon.FullscreenExit, PlayerInk, Modifier.size(20.dp))
+                        }
+                    }
+                }
+                AnimatedVisibility(
+                    visible = chromeVisible && snapshot.errorMessage == null,
+                    modifier = Modifier.align(Alignment.TopCenter).offset(y = transportTop),
+                    enter = if (effectiveMotion) fadeIn(tween(180)) else EnterTransition.None,
+                    exit = if (effectiveMotion) fadeOut(tween(140)) else ExitTransition.None,
+                ) { transportCluster() }
+                AnimatedVisibility(
+                    visible = chromeVisible,
+                    modifier = Modifier.align(Alignment.BottomCenter).widthIn(max = 720.dp)
+                        .fillMaxWidth().padding(bottom = footerInset),
+                    enter = if (effectiveMotion) fadeIn(tween(180)) else EnterTransition.None,
+                    exit = if (effectiveMotion) fadeOut(tween(140)) else ExitTransition.None,
+                ) {
+                    Column(Modifier.fillMaxWidth().onSizeChanged { footerHeightPx = it.height },
+                        verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                        timeline()
+                        dock()
                     }
                 }
             }
@@ -1134,10 +1079,12 @@ private fun PlayerTimeline(
     seekable: Boolean,
     isPlaying: Boolean,
     controlsVisible: Boolean,
+    tonal: Boolean,
     onScrubbingChanged: (Boolean) -> Unit,
     onSeek: (Long) -> Unit,
 ) {
     val palette = LocalStillPalette.current
+    val timelineInk = if (tonal) palette.ink else PlayerInk
     val motion = LocalStillMotionEnabled.current
     var scrubbingFraction by remember { mutableStateOf<Float?>(null) }
     var showRemaining by remember { mutableStateOf(false) }
@@ -1205,7 +1152,7 @@ private fun PlayerTimeline(
                 BasicText(
                     text = formatPlayerTime(displayedMs.toLong()),
                     style = TextStyle(
-                        color = PlayerInk,
+                        color = timelineInk,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
                         fontFeatureSettings = "tnum",
@@ -1225,7 +1172,7 @@ private fun PlayerTimeline(
                     contentDescription = "Playback position " + formatPlayerTime(displayedMs.toLong())
                 },
                 style = TextStyle(
-                    color = PlayerInk,
+                    color = timelineInk,
                     fontSize = 12.sp,
                     fontWeight = if (scrubbingFraction != null) FontWeight.SemiBold else FontWeight.Medium,
                     fontFeatureSettings = "tnum",
@@ -1285,7 +1232,8 @@ private fun PlayerTimeline(
                     val gap = if (enabled) 5.dp.toPx() else 0f
 
                     // Unplayed remaining track
-                    val inactiveColor = if (enabled) Color(0x4DE8EFEF) else Color(0x2EAEB8BB)
+                    val inactiveColor = if (tonal) palette.muted.copy(alpha = if (enabled) 0.38f else 0.20f)
+                    else if (enabled) Color(0x4DE8EFEF) else Color(0x2EAEB8BB)
                     val inactiveStart = (thumbX + gap).coerceAtMost(w)
                     if (w - inactiveStart > 0f) {
                         drawRoundRect(
@@ -1486,33 +1434,35 @@ private fun SeekStepButton(
     label: String,
     description: String,
     icon: AlphaIcon,
+    tonal: Boolean = false,
     onClick: () -> Unit,
 ) {
+    val palette = LocalStillPalette.current
     val interaction = remember { MutableInteractionSource() }
     Column(
         modifier = Modifier
             .size(52.dp)
             .stillSpringPress(interaction, pressedScale = 0.90f)
             .clip(RoundedCornerShape(18.dp))
-            .background(PlayerCenterFill)
+            .background(if (tonal) palette.surfaceHigh else PlayerCenterFill)
             .clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = onClick)
             .semantics { contentDescription = description },
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(1.dp, Alignment.CenterVertically),
     ) {
-        StillIcon(icon, PlayerInk, Modifier.size(23.dp))
+        StillIcon(icon, if (tonal) palette.ink else PlayerInk, Modifier.size(23.dp))
         BasicText(
             text = label,
             maxLines = 1,
-            style = TextStyle(color = PlayerInk, fontSize = 10.sp, fontFeatureSettings = "tnum"),
+            style = TextStyle(color = if (tonal) palette.ink else PlayerInk, fontSize = 10.sp, fontFeatureSettings = "tnum"),
         )
     }
 }
 
 @Composable
-private fun PlayerToolDock(modifier: Modifier, content: @Composable RowScope.() -> Unit) {
+private fun PlayerToolDock(modifier: Modifier, tonal: Boolean = false, content: @Composable RowScope.() -> Unit) {
     Row(
-        modifier.clip(CircleShape).background(PlayerCenterFill).padding(4.dp),
+        modifier.clip(CircleShape).background(if (tonal) LocalStillPalette.current.surfaceHigh else PlayerCenterFill).padding(3.dp),
         verticalAlignment = Alignment.CenterVertically,
         content = content,
     )
@@ -1523,14 +1473,19 @@ private fun CompactToolButton(
     label: String,
     icon: AlphaIcon,
     modifier: Modifier = Modifier,
+    tonal: Boolean = false,
+    accent: Boolean = false,
     onClick: () -> Unit,
 ) {
+    val palette = LocalStillPalette.current
+    val tint = when { accent -> palette.onAccent; tonal -> palette.ink; else -> PlayerInk }
     val interaction = remember { MutableInteractionSource() }
     Box(
         modifier = modifier
             .height(48.dp)
             .stillSpringPress(interaction, pressedScale = 0.92f)
             .clip(CircleShape)
+            .background(if (accent) palette.accent else Color.Transparent)
             .clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = onClick)
             .semantics {
                 contentDescription = label
@@ -1538,7 +1493,17 @@ private fun CompactToolButton(
             },
         contentAlignment = Alignment.Center,
     ) {
-        StillIcon(icon, PlayerInk, Modifier.size(19.dp))
+        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            StillIcon(icon, tint, Modifier.size(19.dp))
+            val shortLabel = when (label) {
+                "Audio and subtitles" -> "Tracks"
+                "Subtitle appearance" -> "Style"
+                "Screen fit" -> "Fit"
+                else -> label
+            }
+            BasicText(shortLabel, style = TextStyle(fontFamily = StillTitleFont, color = tint, fontSize = 10.sp),
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
     }
 }
 
