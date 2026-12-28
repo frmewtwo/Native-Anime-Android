@@ -2756,7 +2756,6 @@ private fun DockStatusPill(
             .heightIn(min = 44.dp)
             .clip(shape)
             .background(palette.surfaceHigh)
-            .border(1.dp, palette.border, shape)
             .padding(horizontal = 16.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
@@ -2801,9 +2800,9 @@ private fun AiringCountdownBanner(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
+            .clip(RoundedCornerShape(18.dp))
             .background(palette.accentDim)
-            .border(1.dp, palette.accent.copy(alpha = 0.25f), RoundedCornerShape(14.dp))
+            .border(1.dp, palette.accent.copy(alpha = 0.25f), RoundedCornerShape(18.dp))
             .padding(horizontal = 14.dp, vertical = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -2851,7 +2850,6 @@ private fun DetailsInfoSummaryCard(
             .fillMaxWidth()
             .clip(RoundedCornerShape(StillSpacing.cardRadius))
             .background(palette.surfaceHigh)
-            .border(1.dp, palette.border, RoundedCornerShape(StillSpacing.cardRadius))
             .padding(horizontal = 16.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
@@ -2891,9 +2889,8 @@ private fun RelatedAnimeCard(
         modifier = modifier
             .fillMaxWidth()
             .stillSpringPress(interaction, pressedScale = 0.98f)
-            .clip(RoundedCornerShape(14.dp))
+            .clip(RoundedCornerShape(18.dp))
             .background(palette.surfaceHigh)
-            .border(1.dp, palette.border, RoundedCornerShape(14.dp))
             .clickable(
                 interactionSource = interaction,
                 indication = null,
@@ -3175,6 +3172,7 @@ private fun Label(
         style = TextStyle(
             color = if (muted) palette.muted else palette.ink,
             fontSize = size.sp,
+            fontFamily = if (weight >= FontWeight.SemiBold) StillTitleFont else null,
             fontWeight = weight,
         ),
         maxLines = maxLines,

@@ -70,6 +70,7 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
@@ -732,7 +733,7 @@ internal fun StillSectionHeader(
     ) {
         BasicText(
             title,
-            style = TextStyle(color = palette.ink, fontSize = 19.sp, fontWeight = FontWeight.SemiBold),
+            style = TextStyle(color = palette.ink, fontFamily = StillTitleFont, fontSize = 21.sp, fontWeight = FontWeight.Bold),
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
@@ -893,6 +894,7 @@ internal fun StillTonalActionRow(
     index: Int = 0,
     count: Int = 1,
     selected: Boolean = false,
+    descriptionTint: Color? = null,
     minHeight: Dp = 60.dp,
     onClick: () -> Unit,
 ) {
@@ -905,6 +907,7 @@ internal fun StillTonalActionRow(
             .clip(stillGroupedItemShape(index, count, pressed))
             .background(if (selected) palette.accentDim else palette.surface)
             .clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = onClick)
+            .semantics { this.selected = selected }
             .padding(horizontal = 14.dp, vertical = 9.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -921,7 +924,7 @@ internal fun StillTonalActionRow(
                 style = TextStyle(fontFamily = StillTitleFont, color = palette.ink, fontSize = 15.sp, fontWeight = FontWeight.Bold),
             )
             if (!description.isNullOrBlank()) {
-                BasicText(description, style = TextStyle(color = palette.muted, fontSize = 12.sp, lineHeight = 16.sp))
+                BasicText(description, style = TextStyle(color = descriptionTint ?: palette.muted, fontSize = 12.sp, lineHeight = 16.sp))
             }
         }
         StillIcon(if (selected) AlphaIcon.Check else AlphaIcon.Right, palette.muted, Modifier.size(17.dp))

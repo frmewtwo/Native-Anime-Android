@@ -180,7 +180,7 @@ private fun FoundationStatus() {
     ) {
         BasicText(
             text = stringResource(R.string.app_name),
-            style = TextStyle(color = palette.ink, fontSize = 28.sp),
+            style = TextStyle(color = palette.ink, fontFamily = StillTitleFont, fontSize = 28.sp),
         )
         BasicText(
             text = status,

@@ -3,7 +3,6 @@ package dev.nativeanime.alpha
 import android.content.res.Configuration
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -64,7 +63,7 @@ internal fun PlayerSheet(
         contentAlignment = if (isLandscape) Alignment.CenterEnd else Alignment.BottomCenter,
     ) {
         if (isLandscape) {
-            val panelShape = RoundedCornerShape(topStart = 20.dp, bottomStart = 20.dp)
+            val panelShape = RoundedCornerShape(topStart = 26.dp, bottomStart = 26.dp)
             val maxPanelWidth = (config.screenWidthDp * 0.48f).dp.coerceIn(300.dp, 380.dp)
             Column(
                 modifier = Modifier
@@ -74,7 +73,6 @@ internal fun PlayerSheet(
                     .displayCutoutPadding()
                     .clip(panelShape)
                     .background(surfaceColor, panelShape)
-                    .border(1.dp, palette.borderStrong, panelShape)
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
@@ -93,7 +91,6 @@ internal fun PlayerSheet(
                     .heightIn(max = maxSheetHeight)
                     .clip(sheetShape)
                     .background(surfaceColor, sheetShape)
-                    .border(1.dp, palette.borderStrong, sheetShape)
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,

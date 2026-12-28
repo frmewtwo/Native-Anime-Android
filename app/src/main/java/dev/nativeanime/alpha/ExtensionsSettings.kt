@@ -2,7 +2,6 @@ package dev.nativeanime.alpha
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -177,9 +176,8 @@ internal fun ExtensionsSheetContent(highlightedKey: String?) {
                     Row(
                         Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
+                            .clip(RoundedCornerShape(18.dp))
                             .background(palette.surfaceHigh)
-                            .border(1.dp, palette.border, RoundedCornerShape(12.dp))
                             .padding(horizontal = 12.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -235,9 +233,8 @@ internal fun ExtensionsSheetContent(highlightedKey: String?) {
             Column(
                 Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
+                    .clip(RoundedCornerShape(18.dp))
                     .background(palette.surfaceHigh)
-                    .border(1.dp, palette.border, RoundedCornerShape(12.dp))
                     .padding(12.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
@@ -250,7 +247,6 @@ internal fun ExtensionsSheetContent(highlightedKey: String?) {
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(10.dp))
                         .background(palette.surface)
-                        .border(1.dp, palette.border, RoundedCornerShape(10.dp))
                         .padding(horizontal = 12.dp, vertical = 10.dp),
                 )
                 StillSwitchRow(
@@ -287,9 +283,8 @@ internal fun ExtensionsSheetContent(highlightedKey: String?) {
                     Column(
                         Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
+                            .clip(RoundedCornerShape(18.dp))
                             .background(palette.surfaceHigh)
-                            .border(1.dp, palette.border, RoundedCornerShape(12.dp))
                             .padding(12.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
@@ -365,9 +360,8 @@ internal fun ExtensionsSheetContent(highlightedKey: String?) {
         Column(
             Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(12.dp))
+                .clip(RoundedCornerShape(18.dp))
                 .background(palette.surfaceHigh)
-                .border(1.dp, palette.accent, RoundedCornerShape(12.dp))
                 .padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -384,7 +378,6 @@ internal fun ExtensionsSheetContent(highlightedKey: String?) {
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(10.dp))
                     .background(palette.surface)
-                    .border(1.dp, palette.border, RoundedCornerShape(10.dp))
                     .padding(horizontal = 12.dp, vertical = 10.dp),
             )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -423,15 +416,14 @@ private fun InstalledExtensionRow(
     val palette = LocalStillPalette.current
     val healthColor = when (item.healthStatus) {
         ProviderHealthStatus.HEALTHY -> palette.accent
-        ProviderHealthStatus.DEGRADED -> Color(0xFFF2CA85)
+        ProviderHealthStatus.DEGRADED -> StillForcedSubtitleAccent
         ProviderHealthStatus.COOLDOWN, ProviderHealthStatus.BROKEN -> palette.error
     }
     Column(
         Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
+            .clip(RoundedCornerShape(18.dp))
             .background(palette.surfaceHigh)
-            .border(1.dp, palette.border, RoundedCornerShape(12.dp))
             .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {

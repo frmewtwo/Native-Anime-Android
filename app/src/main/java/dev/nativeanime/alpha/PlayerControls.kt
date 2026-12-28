@@ -1910,36 +1910,7 @@ private fun SheetActionSummaryRow(
     value: String,
     onClick: () -> Unit,
 ) {
-    val palette = LocalStillPalette.current
-    val interaction = remember { MutableInteractionSource() }
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .stillSpringPress(interaction, pressedScale = 0.98f)
-            .clip(RoundedCornerShape(14.dp))
-            .background(palette.surfaceHigh)
-            .clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        StillIcon(icon, palette.accent, Modifier.size(20.dp))
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            BasicText(
-                text = title,
-                style = TextStyle(color = palette.ink, fontSize = 14.5.sp, fontWeight = FontWeight.Medium),
-            )
-            if (value.isNotBlank()) {
-                BasicText(
-                    text = value,
-                    style = TextStyle(color = palette.muted, fontSize = 12.sp),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
-        StillIcon(AlphaIcon.Right, palette.muted, Modifier.size(18.dp))
-    }
+    StillTonalActionRow(title, value, icon, minHeight = 54.dp, onClick = onClick)
 }
 
 @Composable
@@ -2058,6 +2029,7 @@ internal fun PlayerTracksSheet(
                 .fillMaxWidth()
                 .weight(1f, fill = false)
                 .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
         ) {
             when (activeKind) {
                 PlayerTrackKind.Text -> {
@@ -2066,6 +2038,7 @@ internal fun PlayerTracksSheet(
                         detail = "Hide subtitles",
                         selected = snapshot.textDisabled,
                         leadingIcon = AlphaIcon.SubtitlesOff,
+                        count = snapshot.textTracks.size + 1,
                         onClick = onDisableText,
                     )
                     if (snapshot.textTracks.isEmpty()) {
@@ -2075,7 +2048,7 @@ internal fun PlayerTracksSheet(
                             style = TextStyle(color = palette.muted, fontSize = 14.sp),
                         )
                     } else {
-                        snapshot.textTracks.forEach { option ->
+                        snapshot.textTracks.forEachIndexed { index, option ->
                             TrackOptionRow(
                                 label = option.label,
                                 detail = listOfNotNull(
@@ -2083,6 +2056,10 @@ internal fun PlayerTracksSheet(
                                     option.subtitleRole.badge.takeIf(String::isNotBlank),
                                 ).joinToString(" · ").takeIf(String::isNotBlank),
                                 selected = option.selected,
+                                index = index + 1,
+                                count = snapshot.textTracks.size + 1,
+                                forced = option.subtitleRole == SubtitleTrackRole.Forced ||
+                                    option.subtitleRole == SubtitleTrackRole.SignsAndSongs,
                                 onClick = { onSelectTrack(option) },
                             )
                         }
@@ -2097,11 +2074,14 @@ internal fun PlayerTracksSheet(
                             style = TextStyle(color = palette.muted, fontSize = 14.sp),
                         )
                     } else {
-                        snapshot.audioTracks.forEach { option ->
+                        snapshot.audioTracks.forEachIndexed { index, option ->
                             TrackOptionRow(
                                 label = option.label,
                                 detail = option.language?.takeIf { !it.equals(option.label, ignoreCase = true) },
                                 selected = option.selected,
+                                index = index,
+                                count = snapshot.audioTracks.size,
+                                leadingIcon = AlphaIcon.VolumeUp,
                                 onClick = { onSelectTrack(option) },
                             )
                         }
@@ -2117,55 +2097,23 @@ private fun TrackOptionRow(
     label: String,
     detail: String?,
     selected: Boolean,
-    leadingIcon: AlphaIcon? = null,
+    leadingIcon: AlphaIcon = AlphaIcon.Captions,
+    index: Int = 0,
+    count: Int = 1,
+    forced: Boolean = false,
     onClick: () -> Unit,
 ) {
-    val palette = LocalStillPalette.current
-    Column(Modifier.fillMaxWidth()) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 52.dp)
-                .clickable(role = Role.Button, onClick = onClick)
-                .semantics { this.selected = selected }
-                .padding(vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            if (leadingIcon != null) {
-                StillIcon(
-                    icon = leadingIcon,
-                    tint = if (selected) palette.accent else palette.muted,
-                    modifier = Modifier.size(20.dp),
-                )
-            }
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                BasicText(
-                    text = label,
-                    style = TextStyle(
-                        color = if (selected) palette.accent else palette.ink,
-                        fontSize = 15.sp,
-                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                    ),
-                )
-                if (detail != null) {
-                    BasicText(
-                        text = detail,
-                        style = TextStyle(color = palette.muted, fontSize = 12.sp),
-                    )
-                }
-            }
-            if (selected) {
-                StillIcon(AlphaIcon.CheckCircle, palette.accent, filled = true, modifier = Modifier.size(20.dp))
-            }
-        }
-        Box(
-            Modifier
-                .fillMaxWidth()
-                .height(1.dp)
-                .background(palette.border),
-        )
-    }
+    StillTonalActionRow(
+        title = label,
+        description = detail,
+        icon = leadingIcon,
+        index = index,
+        count = count,
+        selected = selected,
+        descriptionTint = StillForcedSubtitleAccent.takeIf { forced && LocalStillPalette.current.isDark },
+        minHeight = 54.dp,
+        onClick = onClick,
+    )
 }
 
 @Composable

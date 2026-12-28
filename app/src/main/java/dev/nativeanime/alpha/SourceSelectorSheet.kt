@@ -1,23 +1,18 @@
 package dev.nativeanime.alpha
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -50,7 +45,7 @@ internal fun SourceSelectorSheet(
             Column(Modifier.weight(1f)) {
                 BasicText(
                     "Sources",
-                    style = TextStyle(color = palette.ink, fontSize = 22.sp, fontWeight = FontWeight.SemiBold),
+                    style = TextStyle(color = palette.ink, fontFamily = StillTitleFont, fontSize = 24.sp, fontWeight = FontWeight.Bold),
                 )
                 if (loading) {
                     BasicText("Finding sources…", style = TextStyle(color = palette.muted, fontSize = 13.sp))
@@ -70,9 +65,9 @@ internal fun SourceSelectorSheet(
 
         LazyColumn(
             Modifier.fillMaxWidth().weight(1f, fill = false),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
         ) {
-            items(sources, key = { "source:${it.id}" }) { source ->
+            itemsIndexed(sources, key = { _, source -> "source:${source.id}" }) { index, source ->
                 val selected = source.id == selectedId
                 val meta = listOfNotNull(
                     source.serverLabel,
@@ -80,21 +75,15 @@ internal fun SourceSelectorSheet(
                     source.qualityLabel,
                     source.transportLabel.takeIf { source.qualityLabel == null },
                 ).joinToString(" · ")
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 56.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(if (selected) palette.accentDim else palette.surfaceHigh.copy(alpha = 0.48f))
-                        .selectable(selected = selected, role = Role.RadioButton) { onSelect(source) }
-                        .padding(horizontal = 14.dp, vertical = 9.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    StillIcon(AlphaIcon.Layers, if (selected) palette.accent else palette.muted, Modifier.size(19.dp))
-                    SourceRowLabel(source.providerName, meta, Modifier.weight(1f))
-                    if (selected) StillIcon(AlphaIcon.Check, palette.accent, Modifier.size(19.dp))
-                }
+                StillTonalActionRow(
+                    title = source.providerName,
+                    description = meta,
+                    icon = AlphaIcon.Layers,
+                    index = index,
+                    count = sources.size,
+                    selected = selected,
+                    onClick = { onSelect(source) },
+                )
             }
             items(unresolved, key = { "provider:${it.first}" }) { (id, name) ->
                 val outcome = outcomes[id]
