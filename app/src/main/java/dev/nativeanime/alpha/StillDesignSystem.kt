@@ -71,6 +71,9 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.Font
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontVariation
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
@@ -156,12 +159,25 @@ internal object StillColors {
         @Composable @ReadOnlyComposable get() = LocalStillPalette.current.isDark
 }
 
+internal val StillTitleFont = FontFamily(
+    listOf(FontWeight.Normal, FontWeight.Medium, FontWeight.SemiBold, FontWeight.Bold, FontWeight.ExtraBold)
+        .map { weight ->
+            Font(
+                R.font.plus_jakarta_sans,
+                weight = weight,
+                variationSettings = FontVariation.Settings(FontVariation.weight(weight.weight)),
+            )
+        },
+)
+
+internal val StillForcedSubtitleAccent = Color(0xFFF2CA85)
+
 internal object StillSpacing {
     val screenHorizontal = 20.dp
     val sectionGap = 20.dp
     val itemGap = 12.dp
     val tightGap = 6.dp
-    val cardRadius = 18.dp
+    val cardRadius = 22.dp
     val posterRadius = 12.dp
     val pillRadius = 999.dp
 }
@@ -203,7 +219,7 @@ internal fun contrastRatio(foreground: Color, background: Color): Float {
 }
 
 internal fun resolveAccessibleOnAccent(accent: Color): Color {
-    val brandDark = Color(0xFF133430)
+    val brandDark = StillPalette.DefaultDark.onAccent
     val neutralDark = Color(0xFF0E1416)
     val light = Color(0xFFFFFFFF)
 
@@ -255,7 +271,7 @@ internal fun generateStillPalette(
         StillThemeMode.System -> systemDark
     }
 
-    val mintDefault = if (isDark) Color(0xFFC4E7DE) else Color(0xFF1C6B5D)
+    val mintDefault = if (isDark) StillPalette.DefaultDark.accent else Color(0xFF1C6B5D)
 
     val (background, surface, surfaceHigh, surfaceHighest, ink, muted, subtle, secondaryButton, error, errorContainer, scrim, navCapsuleBg, navCapsuleFallbackBg, navInactiveInk, sheetBg, sheetFallbackBg, sheetHandle) =
         when {
@@ -310,25 +326,25 @@ internal fun generateStillPalette(
                     sheetHandle = Color(0xFF4A565B),
                 )
             }
-            isDark -> {
+            isDark -> with(StillPalette.DefaultDark) {
                 StillSurfaceSet(
-                    background = Color(0xFF12181B),
-                    surface = Color(0xFF1A2226),
-                    surfaceHigh = Color(0xFF20292D),
-                    surfaceHighest = Color(0xFF293539),
-                    ink = Color(0xFFF2F4F1),
-                    muted = Color(0xFFA7B6B9),
-                    subtle = Color(0xFF7F9195),
-                    secondaryButton = Color(0xFF283438),
-                    error = Color(0xFFF2B8B5),
-                    errorContainer = Color(0xFF3E2627),
-                    scrim = Color(0x990B1012),
-                    navCapsuleBg = Color(0xB2121A1D),
-                    navCapsuleFallbackBg = Color(0xEC121A1D),
-                    navInactiveInk = Color(0xFFC8D5D8),
-                    sheetBg = Color(0xD61C2428),
-                    sheetFallbackBg = Color(0xFF1F272B),
-                    sheetHandle = Color(0xFF5A686D),
+                    background = background,
+                    surface = surface,
+                    surfaceHigh = surfaceHigh,
+                    surfaceHighest = surfaceHighest,
+                    ink = ink,
+                    muted = muted,
+                    subtle = subtle,
+                    secondaryButton = secondaryButton,
+                    error = error,
+                    errorContainer = errorContainer,
+                    scrim = scrim,
+                    navCapsuleBg = navCapsuleBg,
+                    navCapsuleFallbackBg = navCapsuleFallbackBg,
+                    navInactiveInk = navInactiveInk,
+                    sheetBg = sheetBg,
+                    sheetFallbackBg = sheetFallbackBg,
+                    sheetHandle = sheetHandle,
                 )
             }
             else -> {
@@ -634,6 +650,7 @@ internal fun StillSplitButton(
     primary: Boolean,
     solo: Boolean = false,
     trailingIcon: Boolean = false,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
     val palette = LocalStillPalette.current
@@ -666,7 +683,7 @@ internal fun StillSplitButton(
         label = "Split button bg",
     )
     Box(
-        Modifier
+        modifier
             .heightIn(min = 48.dp)
             .clickable(
                 interactionSource = interaction,
@@ -684,8 +701,7 @@ internal fun StillSplitButton(
                 .stillSpringPress(interaction, pressedScale = 0.96f)
                 .clip(shape)
                 .background(bg)
-                .then(if (!primary) Modifier.border(1.dp, palette.border, shape) else Modifier)
-                .heightIn(min = 42.dp)
+                .heightIn(min = 48.dp)
                 .padding(horizontal = 16.dp),
             horizontalArrangement = Arrangement.spacedBy(7.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -693,7 +709,7 @@ internal fun StillSplitButton(
             if (!trailingIcon) StillIcon(glyph, tint, Modifier.size(17.dp))
             BasicText(
                 text,
-                style = TextStyle(color = tint, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold),
+                style = TextStyle(color = tint, fontSize = 13.5.sp, fontFamily = StillTitleFont, fontWeight = FontWeight.Bold),
                 maxLines = 1,
             )
             if (trailingIcon) StillIcon(glyph, tint, Modifier.size(15.dp))
@@ -781,7 +797,6 @@ internal fun StillStatusCard(
             .fillMaxWidth()
             .clip(RoundedCornerShape(StillSpacing.cardRadius))
             .background(if (isError) palette.errorContainer.copy(alpha = 0.55f) else palette.surfaceHigh)
-            .border(1.dp, if (isError) palette.error.copy(alpha = 0.28f) else palette.border, RoundedCornerShape(StillSpacing.cardRadius))
             .padding(horizontal = 18.dp, vertical = 16.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
@@ -790,6 +805,7 @@ internal fun StillStatusCard(
             style = TextStyle(
                 color = if (isError) palette.error else palette.ink,
                 fontSize = 15.sp,
+                fontFamily = StillTitleFont,
                 fontWeight = FontWeight.SemiBold,
             ),
         )
@@ -865,6 +881,50 @@ internal fun StillChip(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
+    }
+}
+
+/** A tonal group row with a shared touch target, icon tile, and press shape. */
+@Composable
+internal fun StillTonalActionRow(
+    title: String,
+    description: String?,
+    icon: AlphaIcon,
+    index: Int = 0,
+    count: Int = 1,
+    selected: Boolean = false,
+    minHeight: Dp = 60.dp,
+    onClick: () -> Unit,
+) {
+    val palette = LocalStillPalette.current
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    Row(
+        Modifier.fillMaxWidth()
+            .heightIn(min = minHeight)
+            .clip(stillGroupedItemShape(index, count, pressed))
+            .background(if (selected) palette.accentDim else palette.surface)
+            .clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 9.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            Modifier.size(42.dp).background(palette.accent.copy(alpha = 0.12f), RoundedCornerShape(15.dp)),
+            contentAlignment = Alignment.Center,
+        ) {
+            StillIcon(icon, palette.accent, Modifier.size(20.dp))
+        }
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            BasicText(
+                title,
+                style = TextStyle(fontFamily = StillTitleFont, color = palette.ink, fontSize = 15.sp, fontWeight = FontWeight.Bold),
+            )
+            if (!description.isNullOrBlank()) {
+                BasicText(description, style = TextStyle(color = palette.muted, fontSize = 12.sp, lineHeight = 16.sp))
+            }
+        }
+        StillIcon(if (selected) AlphaIcon.Check else AlphaIcon.Right, palette.muted, Modifier.size(17.dp))
     }
 }
 
