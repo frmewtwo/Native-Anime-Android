@@ -9,6 +9,7 @@ import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -69,12 +70,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableLongState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -194,11 +197,14 @@ internal fun PlayerControlsOverlay(
     val haptics = LocalHapticFeedback.current
     val effectiveMotion = LocalStillMotionEnabled.current
 
+    val hudEnter = if (effectiveMotion) fadeIn(StillMotion.effectsFast) else EnterTransition.None
+    val hudExit = if (effectiveMotion) fadeOut(StillMotion.effectsFast) else ExitTransition.None
+
     val snapshot = transport.snapshot
     val centerState = snapshot.centerState()
     val transportFade = animateFloatAsState(
         targetValue = if (centerState.showsTransport) 1f else 0f,
-        animationSpec = if (effectiveMotion && centerState.showsTransport) tween(150) else tween(0),
+        animationSpec = if (effectiveMotion && centerState.showsTransport) StillMotion.effectsFast else snap(),
         label = "Playback transport readiness",
     )
     val episode = episodes[currentIndex]
@@ -393,7 +399,7 @@ internal fun PlayerControlsOverlay(
                         description = "Back",
                         onClick = onBack,
                     ) {
-                        StillIcon(AlphaIcon.Back, PlayerInk, Modifier.size(22.dp))
+                        StillIcon(AlphaIcon.Back, PlayerInk, Modifier.size(20.dp))
                     }
 
                     val displayEpNum = episode.number.takeIf { it > 0 } ?: (currentIndex + 1)
@@ -418,8 +424,8 @@ internal fun PlayerControlsOverlay(
                                 style = TextStyle(
                                     fontFamily = StillTitleFont,
                                     color = if (isFullscreen) PlayerInk else palette.ink,
-                                    fontSize = 15.sp,
-                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 16.sp,
+                                    fontWeight = FontWeight.Bold,
                                 ),
                             )
                         }
@@ -429,7 +435,12 @@ internal fun PlayerControlsOverlay(
                             } else secondarySub,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
-                            style = TextStyle(color = if (isFullscreen) PlayerMuted else palette.muted, fontSize = 12.sp),
+                            style = TextStyle(
+                                fontFamily = StillTitleFont,
+                                color = if (isFullscreen) PlayerMuted else palette.muted,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            ),
                         )
                     }
 
@@ -453,7 +464,7 @@ internal fun PlayerControlsOverlay(
                             activeSheet = PlayerSheetRoute.Options
                         },
                     ) {
-                        StillIcon(AlphaIcon.Tune, PlayerInk, Modifier.size(21.dp))
+                        StillIcon(AlphaIcon.Tune, PlayerInk, Modifier.size(20.dp))
                     }
                 }
             }
@@ -706,8 +717,8 @@ internal fun PlayerControlsOverlay(
                             targetState = playRequested,
                             transitionSpec = {
                                 if (effectiveMotion) {
-                                    (fadeIn(tween(120)) + scaleIn(initialScale = 0.84f)) togetherWith
-                                        (fadeOut(tween(90)) + scaleOut(targetScale = 0.84f))
+                                    (hudEnter + scaleIn(initialScale = 0.84f, animationSpec = StillMotion.spatialFast)) togetherWith
+                                        (hudExit + scaleOut(targetScale = 0.84f, animationSpec = StillMotion.spatialFast))
                                 } else {
                                     EnterTransition.None togetherWith ExitTransition.None
                                 }
@@ -890,8 +901,8 @@ internal fun PlayerControlsOverlay(
                     androidx.compose.animation.AnimatedVisibility(
                         visible = chromeVisible,
                         modifier = Modifier.matchParentSize(),
-                        enter = if (effectiveMotion) fadeIn(tween(180)) else EnterTransition.None,
-                        exit = if (effectiveMotion) fadeOut(tween(140)) else ExitTransition.None,
+                        enter = hudEnter,
+                        exit = hudExit,
                     ) {
                         Box(
                             Modifier
@@ -1005,7 +1016,7 @@ internal fun PlayerControlsOverlay(
                                 horizontalAlignment = Alignment.CenterHorizontally,
                                 verticalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterVertically),
                             ) {
-                                StillIcon(icon, palette.ink, Modifier.size(18.dp))
+                                StillIcon(icon, palette.ink, Modifier.size(20.dp))
                                 BasicText(
                                     text = label,
                                     style = TextStyle(
@@ -1061,8 +1072,8 @@ internal fun PlayerControlsOverlay(
             Box(Modifier.matchParentSize().then(videoGestures))
             AnimatedVisibility(
                 visible = chromeVisible,
-                enter = if (effectiveMotion) fadeIn(tween(200)) else EnterTransition.None,
-                exit = if (effectiveMotion) fadeOut(tween(140)) else ExitTransition.None,
+                enter = hudEnter,
+                exit = hudExit,
             ) {
                 Box(
                     Modifier.fillMaxSize().background(
@@ -1080,13 +1091,13 @@ internal fun PlayerControlsOverlay(
                 AnimatedVisibility(
                     visible = headerVisible,
                     modifier = Modifier.fillMaxWidth().align(Alignment.TopCenter).padding(top = 7.dp),
-                    enter = if (effectiveMotion) fadeIn(tween(180)) else EnterTransition.None,
-                    exit = if (effectiveMotion) fadeOut(tween(140)) else ExitTransition.None,
+                    enter = hudEnter,
+                    exit = hudExit,
                 ) {
                     Row(
                         Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Box(Modifier.weight(1f)) { header() }
                         TopPillButton(
@@ -1101,15 +1112,15 @@ internal fun PlayerControlsOverlay(
                 if (centerState.showsTransport) AnimatedVisibility(
                     visible = chromeVisible,
                     modifier = Modifier.align(Alignment.Center).graphicsLayer { alpha = transportFade.value },
-                    enter = if (effectiveMotion) fadeIn(tween(180)) else EnterTransition.None,
-                    exit = if (effectiveMotion) fadeOut(tween(140)) else ExitTransition.None,
+                    enter = hudEnter,
+                    exit = hudExit,
                 ) { transportCluster() }
                 // Bottom: full-width wavy timeline + two independent split floating docks.
                 AnimatedVisibility(
                     visible = chromeVisible,
                     modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(bottom = footerInset),
-                    enter = if (effectiveMotion) fadeIn(tween(180)) else EnterTransition.None,
-                    exit = if (effectiveMotion) fadeOut(tween(140)) else ExitTransition.None,
+                    enter = hudEnter,
+                    exit = hudExit,
                 ) {
                     Column(
                         Modifier.fillMaxWidth().onSizeChanged { footerHeightPx = it.height },
@@ -1335,10 +1346,17 @@ private fun PlayerTimeline(
     var trackWidthPx by remember { mutableIntStateOf(1) }
     var leftTimeWidthPx by remember { mutableIntStateOf(0) }
     val enabled = seekable && durationMs > 0L
-    val range = maxOf(1L, durationMs).toFloat()
-    val displayedMs = ((scrubbingFraction?.let { it * range }) ?: positionMs.longValue.toFloat())
-        .coerceIn(0f, range)
-    val playedFraction = if (durationMs > 0L) (displayedMs / range).coerceIn(0f, 1f) else 0f
+    val duration = durationMs.coerceAtLeast(0L)
+    val latestSeek by rememberUpdatedState(onSeek)
+    val latestScrubbingChanged by rememberUpdatedState(onScrubbingChanged)
+    val displayedSecond by remember(duration, positionMs) {
+        derivedStateOf {
+            val position = scrubbingFraction?.let { (it.toDouble() * duration).toLong() }
+                ?: positionMs.longValue
+            position.coerceIn(0L, duration) / 1_000L
+        }
+    }
+    val displayedMs = displayedSecond * 1_000L
     var inViewport by remember { mutableStateOf(false) }
     val animateWave = isPlaying && motion && controlsVisible && inViewport && scrubbingFraction == null && enabled
 
@@ -1362,8 +1380,15 @@ private fun PlayerTimeline(
     )
     val density = LocalDensity.current
     val gapPx = remember(density) { with(density) { 11.dp.roundToPx() } }
+    val remainingSecond by remember(duration, positionMs) {
+        derivedStateOf {
+            val position = scrubbingFraction?.let { (it.toDouble() * duration).toLong() }
+                ?: positionMs.longValue
+            (duration - position.coerceIn(0L, duration)) / 1_000L
+        }
+    }
     val remainingText = if (showRemaining && durationMs > 0L) {
-        "-" + formatPlayerTime((durationMs - displayedMs.toLong()).coerceAtLeast(0L))
+        "-" + formatPlayerTime(remainingSecond * 1_000L)
     } else if (durationMs > 0L) {
         formatPlayerTime(durationMs)
     } else {
@@ -1386,7 +1411,7 @@ private fun PlayerTimeline(
                     .padding(horizontal = 10.dp, vertical = 4.dp),
             ) {
                 BasicText(
-                    text = formatPlayerTime(displayedMs.toLong()),
+                    text = formatPlayerTime(displayedMs),
                     style = TextStyle(
                         fontFamily = StillTitleFont,
                         color = timelineInk,
@@ -1404,11 +1429,11 @@ private fun PlayerTimeline(
             horizontalArrangement = Arrangement.spacedBy(11.dp),
         ) {
             BasicText(
-                text = formatPlayerTime(displayedMs.toLong()),
+                text = formatPlayerTime(displayedMs),
                 modifier = Modifier
                     .onSizeChanged { leftTimeWidthPx = it.width }
                     .clearAndSetSemantics {
-                        contentDescription = "Playback position " + formatPlayerTime(displayedMs.toLong())
+                        contentDescription = "Playback position " + formatPlayerTime(displayedMs)
                     },
                 style = TextStyle(
                     fontFamily = StillTitleFont,
@@ -1421,13 +1446,18 @@ private fun PlayerTimeline(
             Box(
                 modifier = Modifier
                     .weight(1f)
-                    .height(40.dp)
+                    .height(48.dp)
                     .onSizeChanged { trackWidthPx = it.width.coerceAtLeast(1) }
                     .semantics {
-                        progressBarRangeInfo = ProgressBarRangeInfo(playedFraction, 0f..1f)
+                        val fraction = scrubbingFraction ?: if (duration > 0L) {
+                            (positionMs.longValue.toDouble() / duration).toFloat().coerceIn(0f, 1f)
+                        } else {
+                            0f
+                        }
+                        progressBarRangeInfo = ProgressBarRangeInfo(fraction, 0f..1f)
                         if (enabled) {
                             setProgress { target ->
-                                onSeek((target.coerceIn(0f, 1f) * durationMs).toLong())
+                                latestSeek((target.coerceIn(0f, 1f).toDouble() * duration).toLong())
                                 true
                             }
                         }
@@ -1436,24 +1466,24 @@ private fun PlayerTimeline(
                         if (!enabled) return@pointerInput
                         detectTapGestures { offset ->
                             val fraction = (offset.x / trackWidthPx.toFloat()).coerceIn(0f, 1f)
-                            onSeek((fraction * durationMs).toLong())
+                            latestSeek((fraction.toDouble() * duration).toLong())
                         }
                     }
                     .pointerInput(enabled, durationMs, trackWidthPx) {
                         if (!enabled) return@pointerInput
                         detectHorizontalDragGestures(
                             onDragStart = { offset ->
-                                onScrubbingChanged(true)
+                                latestScrubbingChanged(true)
                                 scrubbingFraction = (offset.x / trackWidthPx.toFloat()).coerceIn(0f, 1f)
                             },
                             onDragCancel = {
                                 scrubbingFraction = null
-                                onScrubbingChanged(false)
+                                latestScrubbingChanged(false)
                             },
                             onDragEnd = {
-                                scrubbingFraction?.let { onSeek((it * durationMs).toLong()) }
+                                scrubbingFraction?.let { latestSeek((it.toDouble() * duration).toLong()) }
                                 scrubbingFraction = null
-                                onScrubbingChanged(false)
+                                latestScrubbingChanged(false)
                             },
                             onHorizontalDrag = { change, _ ->
                                 change.consume()
@@ -1664,7 +1694,7 @@ private fun TopPillButton(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(5.dp),
         ) {
-            StillIcon(icon, PlayerInk, Modifier.size(16.dp))
+            StillIcon(icon, PlayerInk, Modifier.size(20.dp))
             BasicText(
                 text = label,
                 modifier = Modifier.widthIn(max = 104.dp),
@@ -1780,7 +1810,7 @@ private fun CompactToolButton(
         contentAlignment = Alignment.Center,
     ) {
         Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            StillIcon(icon, tint, Modifier.size(18.dp))
+            StillIcon(icon, tint, Modifier.size(20.dp))
             val shortLabel = when (label) {
                 "Audio and subtitles" -> "Tracks"
                 "Subtitle appearance" -> "Style"
