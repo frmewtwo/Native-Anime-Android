@@ -1,5 +1,6 @@
 package dev.nativeanime.alpha
 
+import androidx.activity.compose.BackHandler
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
@@ -21,6 +22,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.displayCutoutPadding
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -44,6 +46,7 @@ import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -61,6 +64,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -592,245 +596,120 @@ internal fun AlphaSettings(
         }
     }
 
+    val focusManager = LocalFocusManager.current
     val searchMatches = remember(query) { StillSettingsIndex.search(query) }
-    val groups = remember {
-        listOf(
-            "Watching" to listOf(SettingsPage.Watching, SettingsPage.Controls, SettingsPage.Tracks),
-            "Customization & Data" to listOf(SettingsPage.Appearance, SettingsPage.Sources, SettingsPage.Extensions, SettingsPage.Storage, SettingsPage.About),
-        )
+    val folders = SettingsPage.entries
+
+    fun openSettingsPage(page: SettingsPage, key: String? = null) {
+        focusManager.clearFocus()
+        tokenResult = null
+        storageMessage = null
+        confirmingHistoryClear = false
+        changingToken = false
+        tokenInput = ""
+        highlightedPrefKey = key
+        activePage = page
     }
 
-    Box(
-        Modifier
-            .fillMaxWidth()
-            .verticalScroll(rememberScrollState())
-            .statusBarsPadding()
-            .displayCutoutPadding(),
-        contentAlignment = Alignment.TopCenter,
-    ) {
-        Column(
-            Modifier
-                .widthIn(max = 680.dp)
-                .fillMaxWidth()
-                .padding(start = 20.dp, end = 20.dp, top = 14.dp, bottom = LocalCatalogBottomPadding.current),
-            verticalArrangement = Arrangement.spacedBy(18.dp),
+    val rootScroll = rememberScrollState()
+    val selection = activePage
+    if (selection == null) {
+        Box(
+            Modifier.fillMaxSize().statusBarsPadding().displayCutoutPadding().imePadding(),
+            contentAlignment = Alignment.TopCenter,
         ) {
-            SettingsText("Settings", size = 44, weight = FontWeight.Bold, color = palette.ink)
-            if (query.isBlank()) {
-                SettingsQuickTiles(
-                    engine = playbackPrefs.enginePreference,
-                    config = themeConfig,
-                    onOpenWatching = {
-                        highlightedPrefKey = null
-                        activePage = SettingsPage.Watching
-                    },
-                    onSelectAccent = { store.setAccentPreset(it) },
-                )
-            }
-
-            // Search bar
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 50.dp)
-                    .clip(RoundedCornerShape(25.dp))
-                    .background(palette.surfaceHigh)
-                    .padding(horizontal = 16.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            Column(
+                Modifier.widthIn(max = 640.dp).fillMaxWidth()
+                    .verticalScroll(rootScroll)
+                    .padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = LocalCatalogBottomPadding.current),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                StillIcon(AlphaIcon.Search, palette.muted, Modifier.size(20.dp))
-                SettingsField(
-                    value = query,
-                    onChange = { query = it.take(100) },
-                    hint = "Search preferences, subtitles, themes…",
-                    modifier = Modifier.weight(1f),
-                )
-                if (query.isNotEmpty()) {
-                    Box(
-                        Modifier
-                            .size(32.dp)
-                            .clip(CircleShape)
-                            .clickable(role = Role.Button) { query = "" },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        StillIcon(AlphaIcon.Close, palette.muted, Modifier.size(16.dp))
-                    }
-                }
-            }
-
-            if (query.isNotBlank()) {
-                if (searchMatches.isEmpty()) {
-                    StillStatusCard(
-                        title = "No matching preferences",
-                        subtitle = "Try terms like \"AMOLED\", \"subtitles\", \"seek\", \"TMDB\", or \"cache\".",
+                SettingsText("Settings", size = 44, weight = FontWeight.ExtraBold)
+                Row(
+                    Modifier.fillMaxWidth().heightIn(min = 49.dp).clip(CircleShape)
+                        .background(palette.surfaceHigh).padding(horizontal = 15.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    StillIcon(AlphaIcon.Search, palette.muted, Modifier.size(20.dp))
+                    SettingsField(
+                        value = query,
+                        onChange = { query = it.take(100) },
+                        hint = "Find a setting",
+                        modifier = Modifier.weight(1f),
+                        onImeAction = { focusManager.clearFocus() },
                     )
-                } else {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        SettingsText(
-                            "${searchMatches.size} matching ${if (searchMatches.size == 1) "setting" else "settings"}",
-                            size = 13,
-                            weight = FontWeight.SemiBold,
-                            color = palette.accent,
-                        )
-                        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                            searchMatches.forEachIndexed { index, entry ->
-                                val interaction = remember(entry.prefKey) { MutableInteractionSource() }
-                                val pressed by interaction.collectIsPressedAsState()
-                                val shape = stillGroupedItemShape(index, searchMatches.size, pressed)
-                                Row(
-                                    Modifier
-                                        .fillMaxWidth()
-                                        .heightIn(min = 58.dp)
-                                        .clip(shape)
-                                        .background(palette.surface)
-                                        .clickable(interactionSource = interaction, indication = null, role = Role.Button) {
-                                            tokenResult = null
-                                            storageMessage = null
-                                            confirmingHistoryClear = false
-                                            changingToken = false
-                                            highlightedPrefKey = entry.prefKey
-                                            activePage = entry.category
-                                        }
-                                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                ) {
-                                    Box(
-                                        Modifier
-                                            .size(42.dp)
-                                            .background(palette.surfaceHigh, RoundedCornerShape(15.dp)),
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        StillIcon(entry.category.icon, palette.accent, Modifier.size(19.dp))
-                                    }
-                                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                        ) {
-                                            BasicText(
-                                                text = entry.title,
-                                                style = TextStyle(color = palette.ink, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold),
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                            BasicText(
-                                                text = "· ${entry.category.title}",
-                                                style = TextStyle(color = palette.accent, fontSize = 11.5.sp, fontWeight = FontWeight.Medium),
-                                                maxLines = 1,
-                                            )
-                                        }
-                                        BasicText(
-                                            text = entry.subtitle,
-                                            style = TextStyle(color = palette.muted, fontSize = 12.sp),
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
-                                    StillIcon(AlphaIcon.Right, palette.muted, Modifier.size(16.dp))
-                                }
-                            }
+                    if (query.isNotEmpty()) {
+                        StillIconButton(description = "Clear settings search", onClick = { query = "" },
+                            size = 36.dp, border = false, containerColor = Color.Transparent) {
+                            StillIcon(AlphaIcon.Close, palette.muted, Modifier.size(17.dp))
                         }
                     }
                 }
-            } else {
-                for ((heading, entries) in groups) {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        SettingsText(heading, size = 13, weight = FontWeight.SemiBold, color = palette.accent)
-                        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                            entries.forEachIndexed { index, item ->
-                                val interaction = remember(item) { MutableInteractionSource() }
-                                val pressed by interaction.collectIsPressedAsState()
-                                val shape = stillGroupedItemShape(index, entries.size, pressed)
-                                Row(
-                                    Modifier
-                                        .fillMaxWidth()
-                                        .heightIn(min = 60.dp)
-                                        .clip(shape)
-                                        .background(palette.surface)
-                                        .clickable(interactionSource = interaction, indication = null, role = Role.Button) {
-                                            tokenResult = null
-                                            storageMessage = null
-                                            confirmingHistoryClear = false
-                                            changingToken = false
-                                            tokenInput = ""
-                                            highlightedPrefKey = null
-                                            activePage = item
-                                        }
-                                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                ) {
-                                    Box(
-                                        Modifier
-                                            .size(42.dp)
-                                            .background(palette.surfaceHigh, RoundedCornerShape(15.dp)),
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        StillIcon(item.icon, palette.accent, Modifier.size(20.dp))
-                                    }
-                                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                        SettingsText(item.title, size = 15, weight = FontWeight.SemiBold, color = palette.ink)
-                                        SettingsText(item.subtitle, size = 12, color = palette.muted)
-                                    }
-                                    StillIcon(AlphaIcon.Right, palette.muted, Modifier.size(17.dp))
-                                }
-                            }
+
+                if (query.isBlank()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        folders.forEachIndexed { index, folder ->
+                            StillTonalActionRow(folder.title, folder.subtitle, folder.icon, index, folders.size,
+                                minHeight = 73.dp, onClick = { openSettingsPage(folder) })
+                        }
+                    }
+                } else if (searchMatches.isEmpty()) {
+                    StillStatusCard("No matching settings", "Try a setting name or keyword.")
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        searchMatches.forEachIndexed { index, entry ->
+                            StillTonalActionRow(
+                                title = entry.title,
+                                description = "${entry.category.title} · ${entry.subtitle}",
+                                icon = entry.category.icon,
+                                index = index,
+                                count = searchMatches.size,
+                                onClick = { openSettingsPage(entry.category, entry.prefKey) },
+                            )
                         }
                     }
                 }
             }
         }
+        return
     }
 
-    val selection = activePage ?: return
-    AlphaSheet(
-        onDismiss = {
-            activePage = null
-            highlightedPrefKey = null
-            tokenInput = ""
-            confirmingHistoryClear = false
-            licensesDialogOpen = false
-        },
-        blur = themeConfig.blurEnabled,
+    val back: () -> Unit = {
+        focusManager.clearFocus()
+        activePage = null
+        highlightedPrefKey = null
+        tokenInput = ""
+        confirmingHistoryClear = false
+        licensesDialogOpen = false
+    }
+    BackHandler(onBack = back)
+    Box(
+        Modifier.fillMaxSize().statusBarsPadding().displayCutoutPadding().imePadding(),
+        contentAlignment = Alignment.TopCenter,
     ) {
-        val dismissSheet = LocalAlphaSheetDismiss.current
-        val sheetScroll = rememberScrollState()
+        val pageScroll = key(selection) { rememberScrollState() }
         Column(
-            Modifier
-                .fillMaxWidth()
-                .imePadding()
-                .verticalScroll(sheetScroll),
+            Modifier.widthIn(max = 640.dp).fillMaxWidth()
+                .verticalScroll(pageScroll)
+                .padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = LocalCatalogBottomPadding.current),
             verticalArrangement = Arrangement.spacedBy(3.dp),
         ) {
             Row(
-                Modifier.fillMaxWidth().padding(bottom = 11.dp),
+                Modifier.fillMaxWidth().padding(bottom = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(9.dp),
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Box(
-                        Modifier
-                            .size(34.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(palette.accentDim),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        StillIcon(selection.icon, palette.accent, Modifier.size(18.dp))
-                    }
-                    SettingsText(selection.title, size = 22, weight = FontWeight.SemiBold, color = palette.ink)
+                StillIconButton(description = "Back to settings", onClick = back, size = 44.dp, border = false) {
+                    StillIcon(AlphaIcon.Back, palette.ink, Modifier.size(20.dp))
                 }
-                StillIconButton(
-                    description = "Close ${selection.title}",
-                    onClick = { dismissSheet?.invoke() },
-                    size = 36.dp,
-                ) {
-                    StillIcon(AlphaIcon.Close, palette.ink, Modifier.size(17.dp))
+                Column(Modifier.weight(1f)) {
+                    SettingsText("Settings", size = 12, weight = FontWeight.SemiBold, color = palette.muted)
+                    SettingsText(selection.title, size = 28, weight = FontWeight.ExtraBold)
                 }
+            }
+            Box(Modifier.padding(bottom = 10.dp)) {
+                SettingsText(selection.subtitle, size = 13, color = palette.muted)
             }
 
             when (selection) {
@@ -947,65 +826,6 @@ internal fun AlphaSettings(
                 )
             }
             Spacer(Modifier.height(4.dp))
-        }
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun SettingsQuickTiles(
-    engine: PlayerEnginePreference,
-    config: StillThemeConfig,
-    onOpenWatching: () -> Unit,
-    onSelectAccent: (StillAccentPreset) -> Unit,
-) {
-    val palette = LocalStillPalette.current
-    val mpvAvailable = remember { MpvEngineBridge.isAvailable }
-    val engineLabel = when {
-        !mpvAvailable || engine == PlayerEnginePreference.Media3 -> "Media3"
-        engine == PlayerEnginePreference.LibMpv -> "Spyou-MPV"
-        else -> "Media3 first"
-    }
-    val tile = Modifier
-        .heightIn(min = 120.dp)
-        .clip(RoundedCornerShape(26.dp))
-        .background(palette.surface)
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Column(
-            Modifier.weight(1f).then(tile).clickable(role = Role.Button, onClick = onOpenWatching).padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            StillIcon(AlphaIcon.Play, palette.accent, Modifier.size(20.dp))
-            SettingsText("Playback Core", size = 13, color = palette.muted)
-            SettingsText(engineLabel, size = 17, weight = FontWeight.Bold)
-            if (mpvAvailable && engine == PlayerEnginePreference.Auto) {
-                SettingsText("Spyou-MPV fallback", size = 12, color = palette.muted)
-            }
-        }
-        Column(
-            Modifier.weight(1f).then(tile).padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            SettingsText("STILL Accent", size = 13, weight = FontWeight.SemiBold)
-            FlowRow(
-                modifier = Modifier.selectableGroup(),
-                maxItemsInEachRow = 3,
-            ) {
-                StillAccentPreset.entries.forEach { preset ->
-                    val selected = config.accentSource == StillAccentSource.Preset && config.accentPreset == preset
-                    val swatch = Color(preset.colorArgb)
-                    Box(
-                        Modifier.size(36.dp).clip(CircleShape)
-                            .selectable(selected = selected, role = Role.RadioButton) { onSelectAccent(preset) }
-                            .semantics { contentDescription = preset.label },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Box(Modifier.size(22.dp).background(swatch, CircleShape), contentAlignment = Alignment.Center) {
-                            if (selected) StillIcon(AlphaIcon.Check, resolveAccessibleOnAccent(swatch), Modifier.size(14.dp))
-                        }
-                    }
-                }
-            }
         }
     }
 }
@@ -2015,5 +1835,5 @@ private fun SettingsText(
     weight: FontWeight = FontWeight.Normal,
     color: Color = LocalStillPalette.current.ink,
 ) {
-    BasicText(text, style = TextStyle(color = color, fontSize = size.sp, fontWeight = weight))
+    BasicText(text, style = TextStyle(color = color, fontSize = size.sp, fontFamily = StillTitleFont, fontWeight = weight))
 }
