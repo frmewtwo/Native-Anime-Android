@@ -46,7 +46,8 @@ for node in root.iter("node"):
 run_case() {
     apk=$1
     name=$2
-    adb install -r "$apk"
+    adb uninstall "$package" >/dev/null 2>&1 || true
+    adb install "$apk"
     adb shell pm clear "$package" >/dev/null
     adb shell am start -W -n "$activity"
     tap_label Settings
