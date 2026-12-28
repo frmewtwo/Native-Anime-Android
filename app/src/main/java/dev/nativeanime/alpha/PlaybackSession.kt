@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Build
 import android.os.Bundle
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import androidx.annotation.OptIn
 import androidx.compose.runtime.getValue
@@ -38,16 +39,23 @@ import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.native_anime_core.CatalogException
 import uniffi.native_anime_core.ProviderDiscoveryOutcome
+import uniffi.native_anime_core.TaskPriority
 
 @OptIn(UnstableApi::class)
 internal class PlaybackSession(
@@ -62,8 +70,19 @@ internal class PlaybackSession(
     private val diagnosticBuffer = PlaybackDiagnosticBuffer()
     private var openJob: Job? = null
     private var discoveryJob: Job? = null
-    private var prefetchJob: Job? = null
-    private var prefetchAttemptKey: String? = null
+    private data class PrefetchKey(
+        val episodeKey: String,
+        val provider: String?,
+        val audio: String,
+        val quality: String,
+        val providerGeneration: Long,
+    )
+    private class Prefetch(val key: PrefetchKey, val started: Long, val traceId: ULong) {
+        val updates = MutableStateFlow<Map<String, Pair<ProviderDiscoveryOutcome, List<ExtensionSourceOption>>>>(emptyMap())
+        lateinit var result: Deferred<PlayableEpisode>
+    }
+    private var prefetch: Prefetch? = null
+    private var startupTrace: StartupLatency.Trace? = null
     var prefetchedEpisodeKey by mutableStateOf<String?>(null)
         private set
     @Volatile private var subtitleDelayUs = 0L
@@ -158,36 +177,73 @@ internal class PlaybackSession(
         }
     }
 
+    private fun prefetchKey(episode: PlayableEpisode, provider: String?) = PrefetchKey(
+        episode.key,
+        provider,
+        ExtensionSourcePolicy.audioVariantForPreference(playbackPrefs.preferredAudio).name,
+        playbackPrefs.qualityPreference,
+        ProviderCatalog.currentAvailabilityGeneration(),
+    )
+
     private fun maybePrefetchNextEpisode() {
         if (!playbackPrefs.autoNext) return
         val active = activeTransport
         val duration = active.snapshot.durationMs
-        if (duration <= 0 || active.positionMs.longValue < duration * 0.85) return
+        val position = active.positionMs.longValue
+        if (duration <= 0 || position < duration * 0.85) return
+        val remaining = ((duration - position).coerceAtLeast(0) / speed.coerceAtLeast(0.25f)).toLong()
+        if (remaining > 45_000) return
         val next = request.episodes.getOrNull(index + 1) ?: return
-        if (next.extensionProviderId == null || prefetchAttemptKey == next.key) return
-        prefetchAttemptKey = next.key
-        val prefs = playbackPrefs
-        prefetchJob = scope.launch {
-            try {
-                ProviderCatalog.resolveExtensionEpisode(
-                    context = context,
-                    request = request,
-                    episode = next,
-                    audioPreference = prefs.preferredAudio,
-                    preferredQuality = prefs.qualityPreference,
-                    preferredProviderId = providerPreference,
-                    // Generic LOW tasks are paused while video is playing. NORMAL is
-                    // the lowest lane eligible during playback, below a user's play request.
-                    priority = uniffi.native_anime_core.TaskPriority.NORMAL,
+        if (next.extensionProviderId == null) return
+        val preferred = next.requiredExtensionEpisodeId?.let { next.extensionProviderId }
+            ?: providerPreference ?: next.extensionProviderId
+        val key = prefetchKey(next, preferred)
+        val now = SystemClock.elapsedRealtime()
+        val existing = prefetch
+        if (existing?.key == key && (
+                existing.result.isActive || now - existing.started < 30_000 ||
+                    (now - existing.started < 120_000 && existing.updates.value.values.any { (_, sources) ->
+                        sources.any { source ->
+                            if (next.requiredExtensionEpisodeId != null && source.providerId != next.extensionProviderId) {
+                                false
+                            } else {
+                                !PlaybackHeaderPolicy.isSourceExpired(source.expiresAtMs, skewMs = remaining + 5_000)
+                            }
+                        }
+                    })
                 )
-                prefetchedEpisodeKey = next.key
-            } catch (cancelled: CancellationException) {
-                StillExtensionController.cancelDiscovery("prefetch:${next.key}")
-                throw cancelled
-            } catch (_: Exception) {
-                // The foreground request retries normally when the next episode is opened.
-            }
+        ) return
+        clearPrefetch()
+        val pending = Prefetch(key, now, StartupLatency.begin().id.toULong())
+        val prefs = playbackPrefs
+        pending.result = scope.async(start = CoroutineStart.LAZY) {
+            val result = ProviderCatalog.resolveExtensionEpisode(
+                context = context,
+                request = request,
+                episode = next,
+                audioPreference = prefs.preferredAudio,
+                preferredQuality = prefs.qualityPreference,
+                preferredProviderId = preferred,
+                priority = TaskPriority.NORMAL,
+                traceId = pending.traceId,
+                onSources = { outcome, sources ->
+                    pending.updates.update { it + (outcome.providerId to (outcome to sources)) }
+                },
+            )
+            if (prefetch === pending && result.availableSources.any {
+                    !PlaybackHeaderPolicy.isSourceExpired(it.expiresAtMs, skewMs = remaining + 5_000)
+                }
+            ) prefetchedEpisodeKey = next.key
+            result
         }
+        prefetch = pending
+        pending.result.start()
+    }
+
+    private fun clearPrefetch() {
+        prefetch?.result?.cancel()
+        prefetch = null
+        prefetchedEpisodeKey = null
     }
 
     fun configure(prefs: StillPlaybackPreferences) {
@@ -198,11 +254,7 @@ internal class PlaybackSession(
             // Reset text renderer lookahead when the timing changes during playback.
             media3Player?.let { it.seekTo(it.currentPosition) }
         }
-        if (!prefs.autoNext) {
-            prefetchJob?.cancel()
-            prefetchAttemptKey = null
-            prefetchedEpisodeKey = null
-        }
+        if (!prefs.autoNext) clearPrefetch()
         if (configured) return
         configured = true
         fitMode = restored?.getString("fit")?.let { name -> PlayerFitMode.entries.find { it.name == name } }
@@ -260,7 +312,11 @@ internal class PlaybackSession(
     fun selectEpisode(nextIndex: Int) {
         if (nextIndex !in request.episodes.indices || nextIndex == index) return
         saveProgress()
-        retire()
+        val next = request.episodes[nextIndex]
+        val preferred = next.requiredExtensionEpisodeId?.let { next.extensionProviderId }
+            ?: providerPreference ?: next.extensionProviderId
+        val adoptPrefetch = prefetch?.key == prefetchKey(next, preferred)
+        retire(keepPrefetch = adoptPrefetch)
         index = nextIndex
         requestedPosition = null
         cachedEpisode = null
@@ -387,15 +443,13 @@ internal class PlaybackSession(
         StillExtensionController.setActivePlaybackIfInitialized(false)
     }
 
-    private fun retire() {
+    private fun retire(keepPrefetch: Boolean = false) {
         loadGeneration++
         openJob?.cancel()
         openJob = null
         discoveryJob?.cancel()
         discoveryJob = null
-        prefetchJob?.cancel()
-        prefetchJob = null
-        prefetchAttemptKey = null
+        if (!keepPrefetch) clearPrefetch()
         prefetchedEpisodeKey = null
         findingSources = false
         val engine = media3Player
@@ -445,13 +499,16 @@ internal class PlaybackSession(
         findingSources = true
 
         fun accept(sources: List<ExtensionSourceOption>) {
-            if (loadGeneration != generation || sources.isEmpty()) return
-            availableSources = (availableSources + sources).distinctBy(ExtensionSourceOption::id)
+            if (loadGeneration != generation) return
+            val usable = sources.filterNot { PlaybackHeaderPolicy.isSourceExpired(it.expiresAtMs, skewMs = 2_000) }
+            if (usable.isEmpty()) return
+            availableSources = (availableSources.filterNot { PlaybackHeaderPolicy.isSourceExpired(it.expiresAtMs) } +
+                usable).associateBy(ExtensionSourceOption::id).values.toList()
             if (first.isCompleted) return
             val chosen = if (requiredProvider != null) {
-                sources.firstOrNull { it.providerId == requiredProvider } ?: return
+                usable.firstOrNull { it.providerId == requiredProvider } ?: return
             } else {
-                sources.firstOrNull { it.providerId == preferred } ?: sources.first()
+                usable.firstOrNull { it.providerId == preferred } ?: usable.first()
             }
             selectedSourceId = chosen.id
             providerPreference = chosen.providerId
@@ -462,7 +519,42 @@ internal class PlaybackSession(
                 val providers = StillExtensionController.getEnabledExtensionSummaries(context)
                 if (loadGeneration == generation) sourceProviders = providers
             }
+            fun deliver(outcome: ProviderDiscoveryOutcome, batch: List<ExtensionSourceOption>) {
+                if (loadGeneration != generation) return
+                sourceOutcomes = sourceOutcomes + (outcome.providerId to outcome)
+                accept(batch)
+            }
             try {
+                val pending = prefetch?.takeIf {
+                    !refresh && explicitProviderId == null &&
+                        SystemClock.elapsedRealtime() - it.started < 120_000 &&
+                        it.key == prefetchKey(episode, requiredProvider ?: preferred)
+                }
+                if (pending == null && prefetch?.key?.episodeKey == episode.key) clearPrefetch()
+                if (pending != null) {
+                    prefetch = null
+                    StillExtensionController.promoteDiscovery(
+                        ProviderCatalog.resolutionRequestKey(episode.key, TaskPriority.NORMAL, pending.traceId),
+                    )
+                    startupTrace?.adoptPrefetch(pending.traceId)
+                    val updates = launch(start = CoroutineStart.UNDISPATCHED) {
+                        pending.updates.collect { batches ->
+                            batches.values.forEach { (outcome, sources) -> deliver(outcome, sources) }
+                        }
+                    }
+                    try {
+                        accept(pending.result.await().availableSources)
+                    } catch (error: CancellationException) {
+                        if (!isActive) throw error
+                    } catch (_: Exception) {
+                        // A speculative failure gets a normal foreground attempt.
+                    } finally {
+                        updates.cancel()
+                        pending.result.cancel()
+                    }
+                    pending.updates.value.values.forEach { (outcome, sources) -> deliver(outcome, sources) }
+                    if (first.isCompleted) return@launch
+                }
                 val resolved = ProviderCatalog.resolveExtensionEpisode(
                     context = context,
                     request = request,
@@ -471,12 +563,10 @@ internal class PlaybackSession(
                     preferredQuality = playbackPrefs.qualityPreference,
                     preferredProviderId = requiredProvider ?: preferred,
                     forceRefresh = refresh,
+                    traceId = startupTrace?.id?.toULong() ?: 0uL,
                     onSources = { outcome, batch ->
                         scope.launch(Dispatchers.Main) {
-                            if (loadGeneration == generation) {
-                                sourceOutcomes = sourceOutcomes + (outcome.providerId to outcome)
-                                accept(batch)
-                            }
+                            deliver(outcome, batch)
                         }
                     },
                 )
@@ -509,6 +599,8 @@ internal class PlaybackSession(
     private fun open() {
         val episode = currentEpisode
         val generation = ++loadGeneration
+        val trace = StartupLatency.begin()
+        startupTrace = trace
         var activeEngineKind = this.activeEngineKind
         val mpvTransport = this.mpvTransport
         val requestedPosition = this.requestedPosition
@@ -522,15 +614,17 @@ internal class PlaybackSession(
         openJob = scope.launch {
             try {
                 tracePlayback("ResolveStart")
-                val resumePositionMs = requestedPosition ?: try {
-                    if (playbackPrefs.resumeMode == "start_over" ||
-                        (request.startAtBeginning && index == request.initialIndex)
-                    ) 0L
-                    else withContext(Dispatchers.IO) { database.getPositionMs(episode.key) }
-                } catch (error: CancellationException) {
-                    throw error
-                } catch (_: Exception) {
-                    0L
+                val resume = async {
+                    requestedPosition ?: try {
+                        if (playbackPrefs.resumeMode == "start_over" ||
+                            (request.startAtBeginning && index == request.initialIndex)
+                        ) 0L
+                        else withContext(Dispatchers.IO) { database.getPositionMs(episode.key) }
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (_: Exception) {
+                        0L
+                    }
                 }
 
                 // Never reuse an expired cached episode; refresh if supported, otherwise resolve fresh sources.
@@ -541,7 +635,17 @@ internal class PlaybackSession(
                     cachedEpisode = null
                     availableSources = availableSources.filterNot { PlaybackHeaderPolicy.isSourceExpired(it.expiresAtMs) }
                     selectedSourceId = null
-                    if (usableCached.canRefresh &&
+                    val required = episode.requiredExtensionEpisodeId?.let { episode.extensionProviderId } ?: explicitProviderId
+                    val alternatives = availableSources.filter {
+                        it.id !in failedSourceIds && (required == null || it.providerId == required)
+                    }
+                    val alternative = alternatives.firstOrNull { it.providerId == providerPreference }
+                        ?: alternatives.firstOrNull()
+                    if (alternative != null) {
+                        selectedSourceId = alternative.id
+                        providerPreference = alternative.providerId
+                        usableCached = ProviderCatalog.applySourceOption(episode, alternative, availableSources)
+                    } else if (usableCached.canRefresh &&
                         expiredOption != null &&
                         expiredOption.id !in refreshAttemptedForSourceIds
                     ) {
@@ -620,6 +724,8 @@ internal class PlaybackSession(
                 if (generation != loadGeneration) return@launch
                 cachedEpisode = resolvedEpisode
                 tracePlayback("SourceReady")
+                trace.mark("TTFS")
+                val resumePositionMs = resume.await()
 
                 // Select a compatible engine before initializing playback rather than failing with UnsupportedFormat.
                 val compatibleEngine = PlaybackEngineSelector.resolveCompatibleEngine(
@@ -655,6 +761,7 @@ internal class PlaybackSession(
                         return@launch
                     }
                     val resolvedUri = withContext(Dispatchers.IO) { resolveMpvReadableUri(context, resolvedEpisode.uri) }
+                    val subtitleStarted = SystemClock.elapsedRealtime()
                     val subtitles = withContext(Dispatchers.IO) {
                         resolvedEpisode.externalSubtitles.map {
                             it.copy(uri = resolveMpvReadableUri(context, it.uri))
@@ -662,11 +769,13 @@ internal class PlaybackSession(
                             ExternalPlaybackSubtitle(resolveMpvReadableUri(context, it), "en", "English", true)
                         })
                     }
+                    trace.span("mpv-subtitle-prepare", subtitleStarted)
                     val (caBundlePath, mpvConfigDir) = withContext(Dispatchers.IO) {
                         MpvCaBundleExporter.export(context.cacheDir)?.absolutePath to
                             MpvSubtitleFontExporter.export(context)
                     }
                     if (generation != loadGeneration) return@launch
+                    trace.mark("mpv-engine-prepare")
                     mpvTransport.loadMedia(
                         uri = resolvedUri,
                         headers = resolvedEpisode.headers,
@@ -682,6 +791,10 @@ internal class PlaybackSession(
                         caBundlePath = caBundlePath,
                         configDir = mpvConfigDir,
                     )
+                    launch {
+                        snapshotFlow { mpvTransport.snapshot.videoOutputReady }.first { it }
+                        if (generation == loadGeneration) trace.mark("mpv-video-output-ready")
+                    }
                     return@launch
                 }
 
@@ -894,6 +1007,7 @@ internal class PlaybackSession(
                         if (media3Player === engine && !media3Transport.snapshot.firstFrameRendered) {
                             media3Transport.updateFirstFrame()
                             tracePlayback("FirstMedia3Frame")
+                            trace.mark("TTFF")
                         }
                     }
 
@@ -1006,35 +1120,28 @@ internal class PlaybackSession(
                 val subtitles = resolvedEpisode.externalSubtitles + listOfNotNull(resolvedEpisode.subtitle?.let {
                     ExternalPlaybackSubtitle(it, "en", "English", true)
                 })
-                val resolvedSubs = ArrayList<Pair<ExternalPlaybackSubtitle, SubtitleResolution>>(subtitles.size)
-                val recognizedFormats = LinkedHashSet<String>()
-                subtitles.forEach { track ->
-                    var resolution = SubtitlePolicy.resolveMimeType(
-                        declaredFormat = track.format,
-                        uriPath = track.uri.lastPathSegment ?: track.uri.path,
-                    )
-                    if (resolution.mimeType == null && track.uri.scheme.equals("https", ignoreCase = true)) {
-                        resolution = withContext(Dispatchers.IO) {
-                            probeSubtitleFormat(track.uri.toString(), resolvedEpisode)
-                        }
-                    }
-                    val mime = resolution.mimeType
-                    if (mime == null) {
-                        diagnosticBuffer.record(
-                            PlaybackDiagnosticEvent(
-                                timestampMs = System.currentTimeMillis(),
-                                stage = "subtitle-format-unknown",
-                                resourceType = "subtitle",
-                                redactedUrl = PlaybackDiagnosticBuffer.redactUrl(track.uri.toString()),
-                                detail = "lang=${track.language} declared=${track.format ?: "none"} source=${resolution.source}",
-                            ),
-                        )
-                        Log.w("StillPlayback", "Unknown subtitle format for lang=${track.language} declared=${track.format ?: "none"}")
-                        return@forEach
-                    }
-                    recognizedFormats += "${SubtitlePolicy.formatLabel(mime)}(${resolution.source})"
-                    resolvedSubs += track to resolution
+                val subtitleStarted = android.os.SystemClock.elapsedRealtime()
+                val batch = SubtitleProbes.resolve(
+                    subtitles, resolvedEpisode, preferText, textDisabled,
+                )
+                trace.span("media3-subtitle-prepare", subtitleStarted)
+                trace.increment("subtitle-probe-requests", batch.requests)
+                trace.increment("subtitle-probe-cache-hits", batch.cacheHits)
+                val resolvedSubs = subtitles.zip(batch.formats).filter { (_, resolution) ->
+                    resolution.mimeType != null
                 }
+                val recognizedFormats = resolvedSubs.mapNotNull { (_, resolution) ->
+                    resolution.mimeType?.let { "${SubtitlePolicy.formatLabel(it)}(${resolution.source})" }
+                }.toSet()
+                diagnosticBuffer.record(
+                    PlaybackDiagnosticEvent(
+                        timestampMs = System.currentTimeMillis(),
+                        stage = "subtitle-prepare",
+                        resourceType = "subtitle",
+                        detail = "durationMs=${android.os.SystemClock.elapsedRealtime() - subtitleStarted} " +
+                            "probeRequests=${batch.requests} cacheHits=${batch.cacheHits}",
+                    ),
+                )
                 val supportedTracks = resolvedSubs.map { it.first }
                 val preferredSubIdx = SubtitlePolicy.selectPreferredIndex(
                     tracks = supportedTracks,
@@ -1073,6 +1180,7 @@ internal class PlaybackSession(
                 engine.setMediaItem(item.build(), resumePositionMs)
                 engine.playWhenReady = isInForeground && userPlayIntent
                 tracePlayback("PrepareMedia3")
+                trace.mark("media3-engine-prepare")
                 engine.prepare()
             } catch (error: CancellationException) {
                 throw error
@@ -1086,14 +1194,6 @@ internal class PlaybackSession(
         }
     }
 
-    private val subtitleProbeClient by lazy {
-        okhttp3.OkHttpClient.Builder()
-            .connectTimeout(4, java.util.concurrent.TimeUnit.SECONDS)
-            .readTimeout(4, java.util.concurrent.TimeUnit.SECONDS)
-            .followSslRedirects(false)
-            .build()
-    }
-
     fun buildDiagnosticsReport(): String {
         val snap = activeTransport.snapshot
         val subView = videoView?.subtitleView
@@ -1105,6 +1205,11 @@ internal class PlaybackSession(
         val textTracks = snap.textTracks
         val selectedSub = textTracks.firstOrNull { it.selected }
         return buildString {
+            startupTrace?.let { appendLine(it.format()) }
+            appendLine(StartupLatency.summary())
+            appendLine(StartupLatency.recentTraces())
+            val nativeTrace = StillExtensionController.startupDiagnostics()
+            if (nativeTrace.isNotBlank()) appendLine(nativeTrace)
             appendLine(
                 diagnosticBuffer.formatReport(
                     engine = activeEngineKind,
@@ -1127,66 +1232,5 @@ internal class PlaybackSession(
                 appendLine(snap.diagnosticReport)
             }
         }.trimEnd()
-    }
-
-    private fun probeSubtitleFormat(urlString: String, episode: PlayableEpisode): SubtitleResolution {
-        val targetUrl = urlString.toHttpUrlOrNull() ?: return SubtitleResolution(null, "invalid-url")
-        if (!targetUrl.isHttps) return SubtitleResolution(null, "non-https")
-        val mediaUrl = episode.uri.toString().toHttpUrlOrNull()
-        val requestBuilder = okhttp3.Request.Builder()
-            .url(targetUrl)
-            .header("Range", "bytes=0-511")
-        if (mediaUrl != null) {
-            PlaybackHeaderPolicy.sanitizeHeaders(episode.headers).forEach { (name, value) ->
-                if (PlaybackHeaderPolicy.shouldAttachHeader(
-                        headerName = name,
-                        headerValue = value,
-                        requestScheme = targetUrl.scheme,
-                        requestHost = targetUrl.host,
-                        requestPort = targetUrl.port,
-                        mediaScheme = mediaUrl.scheme,
-                        mediaHost = mediaUrl.host,
-                        mediaPort = mediaUrl.port,
-                        isExternalSubtitle = true,
-                    )
-                ) {
-                    requestBuilder.header(name, value)
-                }
-            }
-        }
-        return runCatching {
-            subtitleProbeClient.newCall(requestBuilder.build()).execute().use { response ->
-                val contentType = response.header("Content-Type")
-                diagnosticBuffer.record(
-                    PlaybackDiagnosticEvent(
-                        timestampMs = System.currentTimeMillis(),
-                        stage = "subtitle-probe",
-                        resourceType = "subtitle",
-                        httpStatus = response.code,
-                        redactedUrl = PlaybackDiagnosticBuffer.redactUrl(urlString),
-                        detail = "contentType=${contentType ?: "none"}",
-                    ),
-                )
-                if (!response.isSuccessful) {
-                    return@use SubtitleResolution(null, "http-${response.code}")
-                }
-                val buf = ByteArray(512)
-                var total = 0
-                response.body?.byteStream()?.let { stream ->
-                    while (total < buf.size) {
-                        val read = stream.read(buf, total, buf.size - total)
-                        if (read <= 0) break
-                        total += read
-                    }
-                }
-                val prefix = if (total > 0) buf.copyOf(total).toString(Charsets.UTF_8) else ""
-                SubtitlePolicy.resolveMimeType(
-                    declaredFormat = null,
-                    uriPath = targetUrl.encodedPath,
-                    contentType = contentType,
-                    contentPrefix = prefix,
-                )
-            }
-        }.getOrElse { SubtitleResolution(null, "probe-error") }
     }
 }

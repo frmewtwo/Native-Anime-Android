@@ -1,4 +1,4 @@
-use crate::extensions::cache::unix_ms;
+use crate::extensions::latency::{self, Metric};
 use crate::extensions::security::{sanitize_headers, validate_extension_fetch_url};
 use crate::extensions::types::{
     ExtensionError, ExtensionHeader, ExtensionHealthSnapshot, NetworkPermissions,
@@ -110,6 +110,7 @@ impl ExtensionNetworkBridge {
         let client = if allow_loopback_tests {
             reqwest::Client::builder()
                 .user_agent("STILL-ExtensionRuntime/1.0")
+                .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .pool_max_idle_per_host(4)
                 .pool_idle_timeout(Duration::from_secs(60))
@@ -174,7 +175,6 @@ impl ExtensionNetworkBridge {
         if ok {
             state.consecutive_failures = 0;
             state.last_error = None;
-            state.cooldown_until = None;
         } else {
             state.consecutive_failures = state.consecutive_failures.saturating_add(1);
             state.last_error = err;
@@ -224,7 +224,7 @@ impl ExtensionNetworkBridge {
     }
 
     fn cool_down(&self, provider_id: &str, seconds: u64) {
-        let until = Instant::now() + Duration::from_secs(seconds.clamp(1, MAX_COOLDOWN_SECS));
+        let until = Instant::now() + Duration::from_secs(seconds.clamp(1, u32::MAX as u64));
         let mut guard = self.budgets.lock().unwrap_or_else(|e| e.into_inner());
         let state = guard
             .entry(provider_id.to_owned())
@@ -265,10 +265,21 @@ impl ExtensionNetworkBridge {
     fn conditional_put(&self, key: String, resp: &HttpResponse) {
         let etag = resp.headers.get("etag").cloned();
         let last_modified = resp.headers.get("last-modified").cloned();
-        if etag.is_none() && last_modified.is_none() {
+        let mut guard = self.conditional.lock().unwrap_or_else(|e| e.into_inner());
+        let no_store = resp.headers.get("cache-control").is_some_and(|value| {
+            value
+                .split(',')
+                .any(|directive| directive.trim().eq_ignore_ascii_case("no-store"))
+        });
+        if resp.status != 200
+            || no_store
+            || resp.headers.contains_key("vary")
+            || (etag.is_none() && last_modified.is_none())
+        {
+            guard.0.remove(&key);
+            guard.1.retain(|entry| entry != &key);
             return;
         }
-        let mut guard = self.conditional.lock().unwrap_or_else(|e| e.into_inner());
         if !guard.0.contains_key(&key) {
             guard.1.push_back(key.clone());
         }
@@ -324,32 +335,47 @@ impl ExtensionNetworkBridge {
                 crate::extensions::security::sha256_hex(&context)
             )
         };
-        let dedup_key = (method == Method::GET).then(key);
+        // A GET with a body or caller-provided validators is not interchangeable
+        // with the unconditional GET handled by the bridge's validator cache.
+        let dedup_key = (method == Method::GET
+            && request.body.is_none()
+            && !safe_headers.iter().any(|header| {
+                let name = header.name.to_ascii_lowercase();
+                name == "range"
+                    || name.starts_with("if-")
+                    || (name == "cache-control"
+                        && header
+                            .value
+                            .split(',')
+                            .any(|value| value.trim().eq_ignore_ascii_case("no-store")))
+            }))
+        .then(key);
         let coalesced_slot = dedup_key.as_ref().map(|key| {
             let mut map = INFLIGHT_GETS
                 .get_or_init(|| Mutex::new(HashMap::new()))
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if let Some(slot) = map.get(key).and_then(Weak::upgrade) {
-                (slot, false)
+                slot
             } else {
                 map.retain(|_, v| v.strong_count() > 0);
                 let slot = Arc::new(AsyncMutex::new(None));
                 map.insert(key.clone(), Arc::downgrade(&slot));
-                (slot, true)
+                slot
             }
         });
 
         let _leader_guard = match coalesced_slot {
-            Some((ref slot, is_leader)) => {
+            Some(ref slot) => {
                 let guard = tokio::time::timeout_at(deadline, slot.lock())
                     .await
                     .map_err(|_| ExtensionError::NetworkTimeout {
                         detail: "Timed out waiting for an identical request".to_owned(),
                     })?;
-                if !is_leader && let Some(cached) = guard.as_ref() {
+                if let Some(cached) = guard.as_ref() {
                     let mut clone = cached.clone();
                     clone.from_cache = true;
+                    latency::add(Metric::HttpReuse, 1);
                     return Ok(clone);
                 }
                 Some(guard)
@@ -357,7 +383,7 @@ impl ExtensionNetworkBridge {
             None => None,
         };
 
-        let started = unix_ms();
+        let started = Instant::now();
         let res = tokio::time::timeout_at(
             deadline,
             self.fetch_with_redirects(
@@ -375,12 +401,17 @@ impl ExtensionNetworkBridge {
             detail: format!("Network request timed out after {} ms", timeout.as_millis()),
         })?;
 
-        let elapsed = unix_ms().saturating_sub(started);
+        let elapsed = started.elapsed().as_millis() as u64;
         match &res {
             Ok(resp) => {
                 self.record_outcome(provider_id, resp.status < 500, elapsed, None);
                 if let Some(mut guard) = _leader_guard
                     && resp.status < 500
+                    && !resp.headers.get("cache-control").is_some_and(|value| {
+                        value
+                            .split(',')
+                            .any(|directive| directive.trim().eq_ignore_ascii_case("no-store"))
+                    })
                 {
                     *guard = Some(resp.clone());
                 }
@@ -405,6 +436,8 @@ impl ExtensionNetworkBridge {
         body: Option<String>,
         conditional_key: Option<&str>,
     ) -> Result<HttpResponse, ExtensionError> {
+        let initial_origin = current_url.origin();
+        let mut forward_headers = true;
         let mut current_method = method;
         let mut current_body = body;
         let mut redirects = 0usize;
@@ -414,11 +447,6 @@ impl ExtensionNetworkBridge {
                 .host_str()
                 .unwrap_or_default()
                 .to_ascii_lowercase();
-            let _global = EXT_GLOBAL_SLOTS.acquire().await.map_err(|_| {
-                ExtensionError::ProviderUnavailable {
-                    detail: "Extension network pool unavailable".to_owned(),
-                }
-            })?;
             let host_sem = Self::host_semaphore(&host);
             let _host_permit =
                 host_sem
@@ -428,7 +456,13 @@ impl ExtensionNetworkBridge {
                         detail: "Host slot unavailable".to_owned(),
                     })?;
 
-            self.admit(provider_id)?;
+            // Take the host slot first. A queue for one origin must not exhaust
+            // the global slots and stall requests to other origins.
+            let _global = EXT_GLOBAL_SLOTS.acquire().await.map_err(|_| {
+                ExtensionError::ProviderUnavailable {
+                    detail: "Extension network pool unavailable".to_owned(),
+                }
+            })?;
 
             let cond = conditional_key
                 .filter(|_| current_method == Method::GET && redirects == 0)
@@ -440,7 +474,14 @@ impl ExtensionNetworkBridge {
                     .client
                     .request(current_method.clone(), current_url.clone());
                 for h in &headers {
-                    req = req.header(h.name.as_str(), h.value.as_str());
+                    if forward_headers
+                        || matches!(
+                            h.name.to_ascii_lowercase().as_str(),
+                            "accept" | "accept-language" | "user-agent" | "range"
+                        )
+                    {
+                        req = req.header(h.name.as_str(), h.value.as_str());
+                    }
                 }
                 if let Some((ref etag, ref last_mod, _)) = cond {
                     if let Some(tag) = etag {
@@ -460,6 +501,8 @@ impl ExtensionNetworkBridge {
                     }
                     req = req.body(b.clone());
                 }
+                self.admit(provider_id)?;
+                latency::add(Metric::HttpRequest, 1);
                 match req.send().await {
                     Ok(resp) => {
                         let status = resp.status();
@@ -468,7 +511,8 @@ impl ExtensionNetworkBridge {
                             StatusCode::BAD_GATEWAY
                                 | StatusCode::SERVICE_UNAVAILABLE
                                 | StatusCode::GATEWAY_TIMEOUT
-                        ) && attempt == 0
+                        ) && !resp.headers().contains_key("retry-after")
+                            && attempt == 0
                             && current_method == Method::GET
                         {
                             attempt += 1;
@@ -492,7 +536,7 @@ impl ExtensionNetworkBridge {
                             }
                         } else {
                             ExtensionError::ProviderUnavailable {
-                                detail: format!("HTTP request failed: {err}"),
+                                detail: "HTTP request failed".to_owned(),
                             }
                         });
                     }
@@ -500,26 +544,42 @@ impl ExtensionNetworkBridge {
             };
 
             let status = response.status();
-            if status == StatusCode::TOO_MANY_REQUESTS {
-                let secs = response
-                    .headers()
-                    .get("retry-after")
-                    .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
-                    .unwrap_or(60);
+            let retry_after = response
+                .headers()
+                .get("retry-after")
+                .and_then(|value| value.to_str().ok())
+                .and_then(retry_after_seconds);
+            if status == StatusCode::TOO_MANY_REQUESTS
+                || (status == StatusCode::SERVICE_UNAVAILABLE && retry_after.is_some())
+            {
+                let secs = retry_after.unwrap_or(60);
                 self.cool_down(provider_id, secs);
                 return Err(ExtensionError::RateLimited {
-                    detail: format!("HTTP 429 received; retry after {secs}s"),
+                    detail: format!("HTTP {} received; retry after {secs}s", status.as_u16()),
                 });
             }
 
             if status == StatusCode::NOT_MODIFIED
                 && let Some((_, _, mut cached)) = cond
             {
+                for name in ["cache-control", "etag", "last-modified", "vary"] {
+                    if let Some(value) = response
+                        .headers()
+                        .get(name)
+                        .and_then(|value| value.to_str().ok())
+                    {
+                        cached.headers.insert(name.to_owned(), value.to_owned());
+                    }
+                }
+                if let Some(key) = conditional_key {
+                    self.conditional_put(key.to_owned(), &cached);
+                }
                 cached.from_cache = true;
+                latency::add(Metric::HttpReuse, 1);
                 return Ok(cached);
             }
 
-            if status.is_redirection() {
+            if status.is_redirection() && status != StatusCode::NOT_MODIFIED {
                 if redirects >= MAX_REDIRECTS {
                     return Err(ExtensionError::PermissionViolation {
                         detail: "Too many redirects".to_owned(),
@@ -552,6 +612,20 @@ impl ExtensionNetworkBridge {
                     current_method = Method::GET;
                     current_body = None;
                 }
+                if current_url.origin() != initial_origin {
+                    if current_body.is_some() && current_method == Method::POST {
+                        return Err(ExtensionError::PermissionViolation {
+                            detail: "Cross-origin redirect cannot forward a request body"
+                                .to_owned(),
+                        });
+                    }
+                    forward_headers = false;
+                }
+                if let Some(key) = conditional_key {
+                    let mut guard = self.conditional.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.0.remove(key);
+                    guard.1.retain(|entry| entry != key);
+                }
                 redirects += 1;
                 continue;
             }
@@ -570,7 +644,12 @@ impl ExtensionNetworkBridge {
                 let lower = name.as_str().to_ascii_lowercase();
                 if matches!(
                     lower.as_str(),
-                    "content-type" | "etag" | "last-modified" | "retry-after" | "cache-control"
+                    "content-type"
+                        | "etag"
+                        | "last-modified"
+                        | "retry-after"
+                        | "cache-control"
+                        | "vary"
                 ) && let Ok(v) = val.to_str()
                 {
                     resp_headers.insert(lower, v.to_owned());
@@ -582,8 +661,8 @@ impl ExtensionNetworkBridge {
             while let Some(chunk) =
                 resp.chunk()
                     .await
-                    .map_err(|e| ExtensionError::ProviderUnavailable {
-                        detail: format!("Failed reading response body: {e}"),
+                    .map_err(|_| ExtensionError::ProviderUnavailable {
+                        detail: "Failed reading response body".to_owned(),
                     })?
             {
                 if chunk.len() > MAX_EXTENSION_BODY_BYTES - buf.len() {
@@ -601,7 +680,7 @@ impl ExtensionNetworkBridge {
                 body: String::from_utf8_lossy(&buf).into_owned(),
                 from_cache: false,
             };
-            if status.is_success()
+            if redirects == 0
                 && let Some(key) = conditional_key
             {
                 self.conditional_put(key.to_owned(), &out);
@@ -609,6 +688,17 @@ impl ExtensionNetworkBridge {
             return Ok(out);
         }
     }
+}
+
+fn retry_after_seconds(value: &str) -> Option<u64> {
+    let value = value.trim();
+    value.parse().ok().or_else(|| {
+        let then = httpdate::parse_http_date(value).ok()?;
+        let remaining = then
+            .duration_since(std::time::SystemTime::now())
+            .unwrap_or_default();
+        Some(remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0))
+    })
 }
 
 #[cfg(test)]
@@ -717,5 +807,138 @@ mod tests {
             .unwrap();
         assert!(r2.from_cache);
         assert_eq!(r2.body, "{\"a\":1}");
+    }
+    fn local_request(url: String) -> HttpRequest {
+        HttpRequest {
+            url,
+            method: "GET".to_owned(),
+            headers: Vec::new(),
+            body: None,
+            timeout_ms: Some(3_000),
+        }
+    }
+
+    #[test]
+    fn saturated_host_does_not_consume_global_slots() {
+        let idle_host = TcpListener::bind("127.0.0.2:0").unwrap();
+        let idle_addr = idle_host.local_addr().unwrap();
+        let healthy_host = TcpListener::bind("127.0.0.1:0").unwrap();
+        let healthy_addr = healthy_host.local_addr().unwrap();
+        let healthy = std::thread::spawn(move || {
+            let (mut stream, _) = healthy_host.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut req = [0u8; 512];
+            assert!(stream.read(&mut req).unwrap() > 0);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .unwrap();
+        });
+        let bridge = Arc::new(ExtensionNetworkBridge::new(true).unwrap());
+        let perms = NetworkPermissions {
+            domains: vec!["127.0.0.1".to_owned(), "127.0.0.2".to_owned()],
+            allow_http_loopback_for_tests: true,
+        };
+        test_rt().block_on(async {
+            let host = ExtensionNetworkBridge::host_semaphore("127.0.0.2");
+            let saturated = host
+                .acquire_many(host.available_permits() as u32)
+                .await
+                .unwrap();
+            let mut blocked = Vec::new();
+            for index in 0..4 {
+                let bridge = Arc::clone(&bridge);
+                let perms = perms.clone();
+                blocked.push(tokio::spawn(async move {
+                    bridge
+                        .fetch(
+                            "saturated.fixture",
+                            &perms,
+                            local_request(format!("http://{idle_addr}/{index}")),
+                        )
+                        .await
+                }));
+            }
+            tokio::task::yield_now().await;
+            let started = Instant::now();
+            let result = tokio::time::timeout(
+                Duration::from_millis(500),
+                bridge.fetch(
+                    "healthy.fixture",
+                    &perms,
+                    local_request(format!("http://{healthy_addr}/")),
+                ),
+            )
+            .await;
+            eprintln!("healthy-origin elapsed={}ms", started.elapsed().as_millis());
+            for task in blocked {
+                task.abort();
+                assert!(task.await.unwrap_err().is_cancelled());
+            }
+            drop(saturated);
+            assert_eq!(result.unwrap().unwrap().body, "ok");
+        });
+        healthy.join().unwrap();
+    }
+
+    #[test]
+    fn retry_after_applies_to_followup_requests_without_another_http_call() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req = [0u8; 512];
+            assert!(stream.read(&mut req).unwrap() > 0);
+            stream.write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        });
+        let bridge = ExtensionNetworkBridge::new(true).unwrap();
+        let perms = NetworkPermissions {
+            domains: vec!["127.0.0.1".to_owned()],
+            allow_http_loopback_for_tests: true,
+        };
+        let rt = test_rt();
+        for _ in 0..2 {
+            let result = rt.block_on(bridge.fetch(
+                "budget.fixture",
+                &perms,
+                local_request(format!("http://{addr}/")),
+            ));
+            assert!(matches!(result, Err(ExtensionError::RateLimited { .. })));
+        }
+        server.join().unwrap();
+        let future = std::time::SystemTime::now() + Duration::from_secs(60);
+        assert!(retry_after_seconds(&httpdate::fmt_http_date(future)).unwrap() >= 58);
+    }
+    #[test]
+    fn identical_inflight_gets_share_one_http_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req = [0u8; 512];
+            assert!(stream.read(&mut req).unwrap() > 0);
+            std::thread::sleep(Duration::from_millis(80));
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .unwrap();
+            listener.set_nonblocking(true).unwrap();
+            assert!(
+                matches!(listener.accept(), Err(err) if err.kind() == std::io::ErrorKind::WouldBlock)
+            );
+        });
+        let bridge = ExtensionNetworkBridge::new(true).unwrap();
+        let perms = NetworkPermissions {
+            domains: vec!["127.0.0.1".to_owned()],
+            allow_http_loopback_for_tests: true,
+        };
+        let request = || local_request(format!("http://{addr}/"));
+        let (one, two) = test_rt().block_on(futures_util::future::join(
+            bridge.fetch("coalescing.fixture", &perms, request()),
+            bridge.fetch("coalescing.fixture", &perms, request()),
+        ));
+        assert!(!one.unwrap().from_cache);
+        assert!(two.unwrap().from_cache);
+        server.join().unwrap();
     }
 }

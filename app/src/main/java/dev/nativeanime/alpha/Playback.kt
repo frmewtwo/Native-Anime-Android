@@ -104,13 +104,14 @@ internal data class PlayableEpisode(
     val externalSubtitles: List<ExternalPlaybackSubtitle> = emptyList(),
     val extensionProviderId: String? = null,
     val requiredExtensionEpisodeId: String? = null,
+    val episodeLookupHint: uniffi.native_anime_core.EpisodeLookupHint? = null,
     val availableSources: List<ExtensionSourceOption> = emptyList(),
     val expiresAtMs: ULong? = null,
     val canRefresh: Boolean = false,
     val refreshToken: String? = null,
 )
 
-private val playbackHttpClient by lazy {
+internal val playbackHttpClient by lazy {
     OkHttpClient.Builder().followSslRedirects(false).build()
 }
 

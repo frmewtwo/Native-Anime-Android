@@ -293,22 +293,39 @@ internal class StillDatabase private constructor(context: Context) :
             null, null, null,
         ).use { if (it.moveToFirst()) it.getString(0) else null }
 
-    fun writeEpisodeCatalog(key: String, savedAtMs: Long, payload: String) {
+    fun writeEpisodeCatalog(
+        key: String,
+        savedAtMs: Long,
+        payload: String?,
+        isCurrent: () -> Boolean = { true },
+    ) {
         synchronized(dbWriteLock) {
+            if (!isCurrent()) return
             val db = writableDatabase
+            if (payload == null) {
+                db.delete("episode_catalog_cache", "cache_key = ?", arrayOf(key))
+                return
+            }
             db.beginTransactionNonExclusive()
             try {
-                db.insertWithOnConflict(
-                    "episode_catalog_cache", null, ContentValues().apply {
-                        put("cache_key", key)
-                        put("saved_at_ms", savedAtMs)
-                        put("payload", payload)
-                    }, SQLiteDatabase.CONFLICT_REPLACE,
+                // Refresh the age of unchanged rows without rewriting their episode payload.
+                val renewed = db.update(
+                    "episode_catalog_cache", ContentValues().apply { put("saved_at_ms", savedAtMs) },
+                    "cache_key = ? AND payload = ?", arrayOf(key, payload),
                 )
-                db.execSQL(
-                    "DELETE FROM episode_catalog_cache WHERE cache_key IN " +
-                        "(SELECT cache_key FROM episode_catalog_cache ORDER BY saved_at_ms DESC, cache_key LIMIT -1 OFFSET 128)",
-                )
+                if (renewed == 0) {
+                    db.insertWithOnConflict(
+                        "episode_catalog_cache", null, ContentValues().apply {
+                            put("cache_key", key)
+                            put("saved_at_ms", savedAtMs)
+                            put("payload", payload)
+                        }, SQLiteDatabase.CONFLICT_REPLACE,
+                    )
+                    db.execSQL(
+                        "DELETE FROM episode_catalog_cache WHERE cache_key IN " +
+                            "(SELECT cache_key FROM episode_catalog_cache ORDER BY saved_at_ms DESC, cache_key LIMIT -1 OFFSET 128)",
+                    )
+                }
                 db.setTransactionSuccessful()
             } finally {
                 db.endTransaction()

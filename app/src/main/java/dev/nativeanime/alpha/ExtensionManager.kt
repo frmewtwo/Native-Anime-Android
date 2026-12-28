@@ -5,6 +5,7 @@ import android.content.Context
 import android.net.Uri
 import androidx.compose.runtime.Immutable
 import androidx.media3.common.MimeTypes
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -32,7 +33,6 @@ import uniffi.native_anime_core.StreamPreferences
 import uniffi.native_anime_core.StreamTransport
 import uniffi.native_anime_core.TaskPriority
 import uniffi.native_anime_core.addExtensionRepository
-import uniffi.native_anime_core.cancelExtensionRequest
 import uniffi.native_anime_core.clearExtensionCache
 import uniffi.native_anime_core.configureExtensionDevice
 import uniffi.native_anime_core.configureExtensions
@@ -332,7 +332,9 @@ internal object StillExtensionController {
             val previous = _installed.value
             val current = listInstalledExtensions().map(ExtensionSourcePolicy::mapInstalled)
             _installed.value = current
-            if (previous != current) ProviderCatalog.invalidateAvailability()
+            fun version(item: ExtensionInstalledUiItem) =
+                listOf(item.id, item.version, item.settingsJson, item.priority, item.enabled, item.trustState)
+            if (previous.map(::version) != current.map(::version)) ProviderCatalog.invalidateAvailability()
             _available.value = listAvailableExtensions()
             _poolStats.value = ExtensionSourcePolicy.mapPoolStats(getExtensionPoolStats())
         }
@@ -465,9 +467,9 @@ internal object StillExtensionController {
 
     suspend fun clearCache(context: Context) = withContext(Dispatchers.IO) {
         ensureInitialized(context)
+        ProviderCatalog.invalidateAvailability()
         runCatching { clearExtensionCache() }
         runCatching { StillDatabase.get(context).clearEpisodeCatalog() }
-        ProviderCatalog.invalidateAvailability()
         _statusMessage.value = "Extension cache cleared"
         refreshState(context)
     }
@@ -493,6 +495,7 @@ internal object StillExtensionController {
         priority: TaskPriority = TaskPriority.CRITICAL,
         requiredEpisodeId: String? = null,
         forceRefresh: Boolean = false,
+        episodeHint: uniffi.native_anime_core.EpisodeLookupHint? = null,
         onUpdate: ((DiscoveryUpdate) -> Unit)? = null,
     ): DiscoveryResult? = withContext(Dispatchers.IO) {
         ensureInitialized(context)
@@ -510,11 +513,11 @@ internal object StillExtensionController {
             preferredQuality = preferredQuality,
             serverId = null,
         )
-        if (onUpdate != null || requiredEpisodeId != null || forceRefresh) {
+        if (onUpdate != null || requiredEpisodeId != null || forceRefresh || episodeHint != null) {
             discoverExtensionSourcesProgressively(
                 ProgressiveDiscoveryRequest(
                     requestKey, preferredProviderId, query, episodeNumber, preferences, priority,
-                    requiredEpisodeId, forceRefresh,
+                    requiredEpisodeId, forceRefresh, episodeHint,
                 ),
                 object : ExtensionDiscoveryListener {
                     override fun onProviderResult(update: DiscoveryUpdate) { onUpdate?.invoke(update) }
@@ -525,10 +528,13 @@ internal object StillExtensionController {
         }
     }
 
-    fun cancelDiscovery(requestKey: String) {
-        if (!initialized) return
-        runCatching { cancelExtensionRequest(requestKey) }
+    fun promoteDiscovery(requestKey: String) {
+        if (initialized) runCatching { uniffi.native_anime_core.promoteExtensionRequest(requestKey) }
     }
+
+    fun startupDiagnostics(): String =
+        if (initialized) runCatching { uniffi.native_anime_core.extensionStartupDiagnostics() }.getOrDefault("")
+        else ""
 
     suspend fun refreshSource(
         context: Context,
@@ -581,21 +587,36 @@ internal object StillExtensionController {
                     ExtensionException.UnsupportedMedia("Refreshed stream URL is invalid"),
                 )
             Result.success(mapped)
-        } catch (error: Throwable) {
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
             Result.failure(error)
         }
     }
 
+    internal data class EpisodeProviderSnapshot(
+        val providers: List<Pair<String, String>>,
+        val cacheKey: String,
+    )
+
     suspend fun getEnabledExtensionSummaries(context: Context): List<Pair<String, String>> =
+        getEpisodeProviderSnapshot(context).providers
+
+    suspend fun getEpisodeProviderSnapshot(context: Context): EpisodeProviderSnapshot =
         withContext(Dispatchers.IO) {
             ensureInitialized(context)
-            if (!initialized) return@withContext emptyList()
-            runCatching {
-                listInstalledExtensions()
-                    .filter { it.enabled && it.trustState == ExtensionTrustState.TRUSTED }
-                    .sortedWith(compareBy({ it.priority }, { it.manifest.id }))
-                    .map { it.manifest.id to it.manifest.name }
-            }.getOrDefault(emptyList())
+            val installed = if (initialized) runCatching { listInstalledExtensions() }.getOrDefault(emptyList())
+                else emptyList()
+            val providers = installed.filter { it.enabled && it.trustState == ExtensionTrustState.TRUSTED }
+                .sortedWith(compareBy({ it.priority }, { it.manifest.id }))
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+            val fingerprint = org.json.JSONArray(providers.map {
+                org.json.JSONArray(listOf(it.manifest.id, it.manifest.version, it.settingsJson))
+            }).toString()
+            EpisodeProviderSnapshot(
+                providers.map { it.manifest.id to it.manifest.name },
+                digest.digest(fingerprint.toByteArray()).joinToString("") { "%02x".format(it) },
+            )
         }
 
     suspend fun loadEpisodesForProvider(
@@ -608,7 +629,9 @@ internal object StillExtensionController {
         format: String?,
         releaseYear: UShort?,
         priority: TaskPriority = TaskPriority.HIGH,
-    ): Result<List<uniffi.native_anime_core.ExtensionEpisode>> = withContext(Dispatchers.IO) {
+        forceRefresh: Boolean = false,
+        traceId: ULong = 0uL,
+    ): Result<uniffi.native_anime_core.ExtensionEpisodeCatalog> = withContext(Dispatchers.IO) {
         ensureInitialized(context)
         if (!initialized) {
             return@withContext Result.failure(
@@ -627,9 +650,13 @@ internal object StillExtensionController {
                     releaseYear = releaseYear,
                 ),
                 priority = priority,
+                forceRefresh = forceRefresh,
+                traceId = traceId,
             )
             Result.success(episodes)
-        } catch (error: Throwable) {
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
             Result.failure(error)
         }
     }

@@ -322,6 +322,18 @@ pub struct ExtensionEpisode {
     pub release_info: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct ExtensionEpisodeCatalog {
+    pub episodes: Vec<ExtensionEpisode>,
+    pub reference: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+pub struct EpisodeLookupHint {
+    pub catalog_reference: u64,
+    pub episode_id: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
 pub struct ServerOption {
     pub id: String,
@@ -376,6 +388,7 @@ pub struct ProgressiveDiscoveryRequest {
     pub priority: TaskPriority,
     pub required_episode_id: Option<String>,
     pub force_refresh: bool,
+    pub episode_hint: Option<EpisodeLookupHint>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]

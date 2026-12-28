@@ -1,5 +1,6 @@
 pub mod cache;
 pub mod discovery;
+mod latency;
 pub mod manager;
 pub mod manifest;
 pub mod network_bridge;
@@ -201,11 +202,18 @@ pub async fn get_extension_episodes(
     provider_id: String,
     query: AnimeQuery,
     priority: TaskPriority,
-) -> Result<Vec<ExtensionEpisode>, ExtensionError> {
-    manager()?
-        .get_episodes_for_provider(&provider_id, query, priority)
+    force_refresh: bool,
+    trace_id: u64,
+) -> Result<ExtensionEpisodeCatalog, ExtensionError> {
+    let work = manager()?.get_episode_catalog(&provider_id, query, priority, force_refresh);
+    latency::measure(trace_id, "episodes", work)
         .await
-        .map(|(_, eps)| eps)
+        .map(|(_, catalog)| catalog)
+}
+
+#[uniffi::export]
+pub fn extension_startup_diagnostics() -> String {
+    latency::report()
 }
 
 #[uniffi::export(async_runtime = "tokio")]
@@ -250,9 +258,17 @@ pub async fn discover_extension_sources_progressively(
             request.priority,
             request.required_episode_id,
             request.force_refresh,
+            request.episode_hint,
             Some(&report),
         )
         .await
+}
+
+#[uniffi::export]
+pub fn promote_extension_request(request_key: String) {
+    if let Ok(m) = manager() {
+        m.promote_request(&request_key);
+    }
 }
 
 #[uniffi::export]

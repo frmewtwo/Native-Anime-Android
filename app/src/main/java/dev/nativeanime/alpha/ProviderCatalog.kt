@@ -7,7 +7,9 @@ import androidx.media3.common.MimeTypes
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
@@ -24,6 +26,7 @@ import uniffi.native_anime_core.AnikotoSeriesMatch
 import uniffi.native_anime_core.AnikotoStreamKind
 import uniffi.native_anime_core.CatalogException
 import uniffi.native_anime_core.Details
+import uniffi.native_anime_core.EpisodeLookupHint
 import uniffi.native_anime_core.ExtensionEpisode
 import uniffi.native_anime_core.ExtensionException
 import uniffi.native_anime_core.ProviderDiscoveryOutcome
@@ -58,6 +61,7 @@ internal object ProviderCatalog {
     internal interface ExtensionGateway {
         suspend fun listEnabledProviders(): List<Pair<String, String>>
         suspend fun loadEpisodes(providerId: String, anime: Details): Result<List<ExtensionEpisode>>
+        fun catalogReference(providerId: String): ULong? = null
     }
 
     /**
@@ -75,7 +79,14 @@ internal object ProviderCatalog {
         suspend fun loadEpisodes(seriesId: UInt): AnikotoSeriesEpisodes
     }
 
-    private class UniFfiExtensionGateway(private val context: Context) : ExtensionGateway {
+    private class UniFfiExtensionGateway(
+        private val context: Context,
+        private val refresh: Boolean,
+        private val traceId: ULong,
+    ) : ExtensionGateway {
+        private val catalogReferences = java.util.concurrent.ConcurrentHashMap<String, ULong>()
+        override fun catalogReference(providerId: String) = catalogReferences[providerId]
+
         override suspend fun listEnabledProviders(): List<Pair<String, String>> =
             StillExtensionController.getEnabledExtensionSummaries(context)
 
@@ -95,7 +106,12 @@ internal object ProviderCatalog {
             format = anime.format,
             releaseYear = anime.seasonYear ?: anime.startDate.year,
             priority = TaskPriority.HIGH,
-        )
+            forceRefresh = refresh,
+            traceId = traceId,
+        ).map { catalog ->
+            catalog.reference?.let { catalogReferences[providerId] = it }
+            catalog.episodes
+        }
     }
 
     private object UniFfiGateway : Gateway {
@@ -125,15 +141,38 @@ internal object ProviderCatalog {
 
     private data class AvailabilityKey(val id: UInt, val preferredProvider: String?)
 
-    private class AvailabilityRequest(val result: Deferred<ProviderAnimeAvailability>) {
+    private class AvailabilityRequest(val refresh: Boolean) {
+        val result = CompletableDeferred<ProviderAnimeAvailability>()
+        lateinit var job: Job
         var observers = 0
     }
+
+    private data class EpisodeWrite(
+        val context: Context,
+        val key: String,
+        val result: ProviderAnimeAvailability?,
+        val generation: Long,
+    )
 
     private val availabilityLock = Any()
     private val availabilityScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val availabilityCache = LinkedHashMap<AvailabilityKey, AvailabilityEntry>(48, 0.75f, true)
     private val availabilityRequests = mutableMapOf<AvailabilityKey, AvailabilityRequest>()
     private var availabilityGeneration = 0L
+    private val episodeWrites = Channel<EpisodeWrite>(48, BufferOverflow.DROP_OLDEST)
+    private val episodeWriter by lazy {
+        availabilityScope.launch {
+            for (write in episodeWrites) {
+                runCatching {
+                    StillDatabase.get(write.context).writeEpisodeCatalog(
+                        write.key, System.currentTimeMillis(), write.result?.let(::encodeEpisodeCatalog),
+                    ) {
+                        synchronized(availabilityLock) { write.generation == availabilityGeneration }
+                    }
+                }
+            }
+        }
+    }
 
     fun cachedAvailability(animeId: UInt): ProviderAnimeAvailability? = synchronized(availabilityLock) {
         availabilityCache[AvailabilityKey(animeId, null)]?.takeIf {
@@ -141,9 +180,15 @@ internal object ProviderCatalog {
         }?.result
     }
 
+    fun currentAvailabilityGeneration(): Long = synchronized(availabilityLock) { availabilityGeneration }
+
     fun invalidateAvailability() = synchronized(availabilityLock) {
         availabilityGeneration++
         availabilityCache.clear()
+        availabilityRequests.values.forEach {
+            it.job.cancel()
+            it.result.cancel()
+        }
         availabilityRequests.clear()
     }
 
@@ -157,19 +202,20 @@ internal object ProviderCatalog {
     private fun persistentAvailabilityKey(
         animeId: UInt,
         preferredProviderId: String?,
-        providers: List<Pair<String, String>>,
+        providerSnapshotKey: String,
     ): String = JSONArray().put(animeId.toLong()).put(preferredProviderId.orEmpty())
-        .put(JSONArray(providers.map { it.first }.sorted())).toString()
+        .put(providerSnapshotKey).toString()
 
     suspend fun cachedEpisodeCatalog(context: Context, animeId: UInt): ProviderAnimeAvailability? =
         withContext(Dispatchers.IO) {
-            val providers = StillExtensionController.getEnabledExtensionSummaries(context)
-            if (providers.isEmpty()) return@withContext null
-            val key = persistentAvailabilityKey(animeId, null, providers)
+            val generation = currentAvailabilityGeneration()
+            val snapshot = StillExtensionController.getEpisodeProviderSnapshot(context)
+            if (snapshot.providers.isEmpty()) return@withContext null
+            val key = persistentAvailabilityKey(animeId, null, snapshot.cacheKey)
             runCatching {
                 StillDatabase.get(context).readEpisodeCatalog(key, System.currentTimeMillis() - EPISODE_CACHE_MAX_AGE_MS)
-                    ?.let { decodeEpisodeCatalog(it, providers) }
-            }.getOrNull()
+                    ?.let { decodeEpisodeCatalog(it, snapshot.providers) }
+            }.getOrNull()?.takeIf { generation == currentAvailabilityGeneration() }
         }
 
     internal fun encodeEpisodeCatalog(result: ProviderAnimeAvailability): String = JSONObject()
@@ -219,6 +265,7 @@ internal object ProviderCatalog {
         anime: Details,
         preferredProviderId: String? = null,
         refresh: Boolean = false,
+        traceId: ULong = 0uL,
     ): ProviderAnimeAvailability {
         val key = AvailabilityKey(anime.id, preferredProviderId)
         val request = synchronized(availabilityLock) {
@@ -228,33 +275,65 @@ internal object ProviderCatalog {
             }
 
             val generation = availabilityGeneration
-            val current = availabilityRequests.getOrPut(key) {
-                AvailabilityRequest(availabilityScope.async(start = CoroutineStart.LAZY) {
-                    val gateway = UniFfiExtensionGateway(context.applicationContext)
-                    val providers = gateway.listEnabledProviders()
-                    val result = loadAnimeAvailability(anime, gateway, preferredProviderId, providers)
-                    if (result.episodes.isNotEmpty()) {
-                        val cacheKey = persistentAvailabilityKey(anime.id, preferredProviderId, providers)
-                        runCatching {
-                            StillDatabase.get(context).writeEpisodeCatalog(
-                                cacheKey, System.currentTimeMillis(), encodeEpisodeCatalog(result),
-                            )
+            val existing = availabilityRequests[key]
+            val current = if (existing != null && (!refresh || existing.refresh)) existing else {
+                val work = AvailabilityRequest(refresh)
+                if (refresh) availabilityCache.remove(key)
+                work.job = availabilityScope.launch(start = CoroutineStart.LAZY) {
+                    try {
+                        val app = context.applicationContext
+                        val gateway = UniFfiExtensionGateway(app, refresh, traceId)
+                        val snapshot = StillExtensionController.getEpisodeProviderSnapshot(app)
+                        fun publish(result: ProviderAnimeAvailability) {
+                            synchronized(availabilityLock) {
+                                if (generation != availabilityGeneration || availabilityRequests[key] !== work) {
+                                    work.result.cancel()
+                                    return
+                                }
+                                if (result.status != PlaybackAvailabilityStatus.RetryableError) {
+                                    val now = SystemClock.elapsedRealtime()
+                                    val hasEpisodes = result.episodes.isNotEmpty()
+                                    availabilityCache[key] = AvailabilityEntry(
+                                        result,
+                                        freshUntil = now + if (hasEpisodes) 90_000L else 15_000L,
+                                        displayUntil = now + if (hasEpisodes) 300_000L else 15_000L,
+                                    )
+                                    while (availabilityCache.size > 48) {
+                                        availabilityCache.remove(availabilityCache.keys.first())
+                                    }
+                                }
+                                val persist = result.episodes.isNotEmpty()
+                                if (work.result.complete(result) && (
+                                        persist || (refresh && result.status != PlaybackAvailabilityStatus.RetryableError)
+                                    )
+                                ) {
+                                    episodeWriter
+                                    episodeWrites.trySend(EpisodeWrite(
+                                        app, persistentAvailabilityKey(anime.id, preferredProviderId, snapshot.cacheKey),
+                                        result.takeIf { persist }, generation,
+                                    ))
+                                }
+                            }
                         }
+                        val result = loadAnimeAvailability(
+                            anime, gateway, preferredProviderId, snapshot.providers, ::publish,
+                        )
+                        if (!work.result.isCompleted) publish(result)
+                    } catch (error: CancellationException) {
+                        work.result.cancel(error)
+                        throw error
+                    } catch (error: Exception) {
+                        work.result.completeExceptionally(error)
                     }
-                    synchronized(availabilityLock) {
-                        if (generation == availabilityGeneration && result.status != PlaybackAvailabilityStatus.RetryableError) {
-                            val now = SystemClock.elapsedRealtime()
-                            val hasEpisodes = result.episodes.isNotEmpty()
-                            availabilityCache[key] = AvailabilityEntry(
-                                result,
-                                freshUntil = now + if (hasEpisodes) 90_000L else 15_000L,
-                                displayUntil = now + if (hasEpisodes) 300_000L else 15_000L,
-                            )
-                            while (availabilityCache.size > 48) availabilityCache.remove(availabilityCache.keys.first())
-                        }
-                    }
-                    result
-                })
+                }
+                availabilityRequests[key] = work
+                if (existing != null) {
+                    // Prevent a superseded lookup from publishing after the explicit refresh.
+                    existing.job.cancel()
+                    existing.result.cancel()
+                }
+                work.job.start()
+                work
             }
             current.observers++
             current
@@ -266,6 +345,7 @@ internal object ProviderCatalog {
                 request.observers--
                 if (request.observers == 0) {
                     if (availabilityRequests[key] === request) availabilityRequests.remove(key)
+                    request.job.cancel()
                     request.result.cancel()
                 }
             }
@@ -277,6 +357,7 @@ internal object ProviderCatalog {
         extensionGateway: ExtensionGateway,
         preferredProviderId: String? = null,
         providers: List<Pair<String, String>>? = null,
+        onFirstEpisodes: (ProviderAnimeAvailability) -> Unit = {},
     ): ProviderAnimeAvailability {
         val singleFormat = isMovieOrSingleFormat(anime, match = null)
         val statusUpper = anime.status?.trim()?.uppercase().orEmpty()
@@ -320,16 +401,23 @@ internal object ProviderCatalog {
             val completed = Channel<Pair<Pair<String, String>, Result<List<ExtensionEpisode>>>>(orderedProviders.size)
             val lookups = orderedProviders.map { provider ->
                 async {
-                    val result = try {
-                        withTimeoutOrNull(EPISODE_LOOKUP_TIMEOUT_MS) {
-                            extensionGateway.loadEpisodes(provider.first, anime)
-                        } ?: Result.failure(ExtensionException.Timeout("Episode lookup timed out"))
+                    try {
+                        val result = try {
+                            withTimeoutOrNull(EPISODE_LOOKUP_TIMEOUT_MS) {
+                                extensionGateway.loadEpisodes(provider.first, anime)
+                            } ?: Result.failure(ExtensionException.Timeout("Episode lookup timed out"))
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (error: Exception) {
+                            Result.failure(error)
+                        }
+                        // Gateways may return cancellation as Result.failure.
+                        (result.exceptionOrNull() as? CancellationException)?.let { throw it }
+                        completed.send(provider to result)
                     } catch (cancelled: CancellationException) {
+                        completed.close(cancelled)
                         throw cancelled
-                    } catch (error: Exception) {
-                        Result.failure(error)
                     }
-                    completed.send(provider to result)
                 }
             }
             try {
@@ -339,7 +427,16 @@ internal object ProviderCatalog {
                     val rawEpisodes = result.getOrNull().orEmpty()
                     if (rawEpisodes.isNotEmpty()) {
                         val mapped = mapExtensionEpisodes(anime, providerId, providerName, rawEpisodes, providerNames)
-                        if (mapped.episodes.isNotEmpty()) return@coroutineScope mapped
+                        if (mapped.episodes.isNotEmpty()) {
+                            val reference = extensionGateway.catalogReference(providerId)
+                            val verified = if (reference == null) mapped else mapped.copy(
+                                episodes = mapped.episodes.map { item ->
+                                    item.copy(extensionCatalogReference = reference)
+                                },
+                            )
+                            onFirstEpisodes(verified)
+                            return@coroutineScope verified
+                        }
                     }
                     if (result.isSuccess) {
                         matchedProviderWithoutEpisodes = providerName
@@ -616,6 +713,9 @@ internal object ProviderCatalog {
             hasDub = ep.hasDub,
             providerEpisode = legacyRef,
             extensionProviderId = ep.extensionProviderId,
+            episodeLookupHint = ep.extensionCatalogReference?.let { reference ->
+                ep.extensionEpisodeId?.let { EpisodeLookupHint(reference, it) }
+            },
             requiredExtensionEpisodeId = ep.extensionEpisodeId?.takeIf {
                 ep.key != "al-${anime.id}-ep-${ep.number}"
             },
@@ -637,6 +737,11 @@ internal object ProviderCatalog {
      * Resolves an extension-backed episode progressively across all enabled extensions,
      * preferring [preferredProviderId] or [episode.extensionProviderId] with automatic fallback.
      */
+    fun resolutionRequestKey(episodeKey: String, priority: TaskPriority, traceId: ULong): String {
+        val lane = if (priority == TaskPriority.NORMAL) "prefetch" else "play"
+        return "startup/$traceId/$lane:$episodeKey"
+    }
+
     suspend fun resolveExtensionEpisode(
         context: Context,
         request: PlaybackSessionRequest,
@@ -647,10 +752,11 @@ internal object ProviderCatalog {
         onSources: ((ProviderDiscoveryOutcome, List<ExtensionSourceOption>) -> Unit)? = null,
         forceRefresh: Boolean = false,
         priority: TaskPriority = TaskPriority.CRITICAL,
+        traceId: ULong = 0uL,
     ): PlayableEpisode {
         val result = StillExtensionController.discoverSourcesForEpisode(
             context = context,
-            requestKey = if (priority == TaskPriority.NORMAL) "prefetch:${episode.key}" else "play:${episode.key}",
+            requestKey = resolutionRequestKey(episode.key, priority, traceId),
             anilistId = episode.animeId?.takeIf { it > 0L }?.toUInt(),
             title = request.animeTitle,
             titleHints = request.titleHints,
@@ -666,6 +772,7 @@ internal object ProviderCatalog {
                 preferredProviderId ?: episode.extensionProviderId
             },
             requiredEpisodeId = episode.requiredExtensionEpisodeId,
+            episodeHint = episode.episodeLookupHint,
             forceRefresh = forceRefresh,
             priority = priority,
             onUpdate = onSources?.let { deliver ->

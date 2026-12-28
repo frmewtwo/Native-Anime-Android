@@ -1,3 +1,4 @@
+use crate::extensions::latency::{self, Metric, ProviderTrace};
 use crate::extensions::network_bridge::{ExtensionNetworkBridge, HttpRequest, HttpResponse};
 use crate::extensions::scheduler::{CancelHandle, MAX_WORKERS, WorkerPermit};
 use crate::extensions::security::{sanitize_log_message, sha256_hex};
@@ -215,7 +216,8 @@ impl ExtensionStorage {
 
 struct WorkerCall {
     manifest: ExtensionManifest,
-    script: String,
+    script: Arc<str>,
+    trace: Option<Arc<ProviderTrace>>,
     settings_json: String,
     method: String,
     arg1_json: String,
@@ -425,7 +427,7 @@ impl ExtensionRuntimeHost {
         &self,
         permit: &WorkerPermit,
         manifest: ExtensionManifest,
-        script: String,
+        script: Arc<str>,
         settings_json: String,
         method: &str,
         arg1_json: String,
@@ -433,6 +435,12 @@ impl ExtensionRuntimeHost {
         timeout: Duration,
         cancel: CancelHandle,
     ) -> Result<(String, bool), ExtensionError> {
+        let _method = latency::span(match method {
+            "resolveAnime" => Some(Metric::ResolveAnime),
+            "getEpisodes" => Some(Metric::GetEpisodes),
+            "getStreams" => Some(Metric::GetStreams),
+            _ => None,
+        });
         if cancel.is_cancelled() {
             return Err(ExtensionError::Cancelled {
                 detail: "Extension task cancelled".to_owned(),
@@ -444,6 +452,7 @@ impl ExtensionRuntimeHost {
         let call = WorkerCall {
             manifest,
             script,
+            trace: latency::current(),
             settings_json,
             method: method.to_owned(),
             arg1_json,
@@ -573,6 +582,7 @@ fn run_worker_loop(
                     s.version != call.manifest.version || s.settings_hash != settings_hash
                 });
 
+                let init_started = Instant::now();
                 if needs_init {
                     slots.remove(&ext_id);
                     if slots.len() >= MAX_WARM_CONTEXTS
@@ -583,14 +593,17 @@ fn run_worker_loop(
                     {
                         slots.remove(&oldest_key);
                     }
-                    match create_and_init_slot(
-                        &call,
-                        &settings_hash,
-                        limit,
-                        &network,
-                        &storage,
-                        &tokio_handle,
-                    ) {
+                    match latency::with_worker(call.trace.clone(), || {
+                        let _init = latency::span(Metric::ColdInit);
+                        create_and_init_slot(
+                            &call,
+                            &settings_hash,
+                            limit,
+                            &network,
+                            &storage,
+                            &tokio_handle,
+                        )
+                    }) {
                         Ok(slot) => {
                             slots.insert(ext_id.clone(), slot);
                         }
@@ -610,19 +623,27 @@ fn run_worker_loop(
                     continue;
                 };
                 slot.last_used = Instant::now();
-                let result = execute_call_on_slot(
-                    slot,
-                    &call.manifest,
-                    &call.settings_json,
-                    &call.method,
-                    &call.arg1_json,
-                    &call.arg2_json,
-                    call.deadline,
-                    call.cancel,
-                    &network,
-                    &storage,
-                    &tokio_handle,
-                );
+                let result = latency::with_worker(call.trace.clone(), || {
+                    if !needs_init {
+                        latency::add(
+                            Metric::WarmInit,
+                            init_started.elapsed().as_micros().max(1) as u64,
+                        );
+                    }
+                    execute_call_on_slot(
+                        slot,
+                        &call.manifest,
+                        &call.settings_json,
+                        &call.method,
+                        &call.arg1_json,
+                        &call.arg2_json,
+                        call.deadline,
+                        Arc::clone(&call.cancel),
+                        &network,
+                        &storage,
+                        &tokio_handle,
+                    )
+                });
                 let remove_slot = matches!(
                     result,
                     Err(ExtensionError::MemoryLimit { .. })
@@ -1197,6 +1218,7 @@ fn attach_fetch_and_timer_fns<'js>(
     let perms = manifest.network_permissions.clone();
     let cancel_f = Arc::clone(cancel);
     let fetch_tasks = Arc::clone(&pending_events.tasks);
+    let trace = latency::current();
 
     target
         .set(
@@ -1211,7 +1233,7 @@ fn attach_fetch_and_timer_fns<'js>(
                 let perms = perms.clone();
                 let cancel_f = Arc::clone(&cancel_f);
                 pcount.fetch_add(1, Ordering::AcqRel);
-                let task = handle.spawn(async move {
+                let task = handle.spawn(latency::with_network(trace.clone(), async move {
                     let result = if cancel_f.load(Ordering::Acquire) {
                         Err(ExtensionError::Cancelled {
                             detail: "Fetch cancelled".to_owned(),
@@ -1227,7 +1249,7 @@ fn attach_fetch_and_timer_fns<'js>(
                     let _ = tx.send(RuntimeEvent {
                         kind: RuntimeEventKind::FetchDone { id, result },
                     });
-                });
+                }));
                 track_host_task(&fetch_tasks, task);
                 true
             }),

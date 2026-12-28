@@ -1,6 +1,7 @@
 package dev.nativeanime.alpha
 
 import androidx.media3.common.MimeTypes
+import kotlinx.coroutines.async
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -148,6 +149,8 @@ class ExtensionPolicyTest {
     @Test
     fun availabilityReturnsFastProviderWhilePreferredProviderIsWaiting() = kotlinx.coroutines.runBlocking {
         val slowStarted = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val releaseCleanup = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val firstPublished = kotlinx.coroutines.CompletableDeferred<ProviderAnimeAvailability>()
         val slowCancelled = kotlinx.coroutines.CompletableDeferred<Unit>()
         val gateway = object : ProviderCatalog.ExtensionGateway {
             override suspend fun listEnabledProviders() = listOf("slow" to "Slow", "second-slow" to "Second Slow", "fast" to "Fast")
@@ -161,6 +164,7 @@ class ExtensionPolicyTest {
                     try {
                         kotlinx.coroutines.awaitCancellation()
                     } finally {
+                        kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { releaseCleanup.await() }
                         slowCancelled.complete(Unit)
                     }
                 }
@@ -178,11 +182,20 @@ class ExtensionPolicyTest {
             }
         }
 
-        val result = kotlinx.coroutines.withTimeout(2_000) {
-            ProviderCatalog.loadAnimeAvailability(sampleAnime(), gateway, preferredProviderId = "slow")
+        val result = async {
+            ProviderCatalog.loadAnimeAvailability(
+                sampleAnime(), gateway, preferredProviderId = "slow",
+                onFirstEpisodes = { firstPublished.complete(it) },
+            )
         }
-
-        assertEquals("fast", result.activeProviderId)
+        try {
+            val first = kotlinx.coroutines.withTimeout(2_000) { firstPublished.await() }
+            assertEquals("fast", first.activeProviderId)
+            assertTrue(!slowCancelled.isCompleted)
+        } finally {
+            releaseCleanup.complete(Unit)
+        }
+        assertEquals("fast", result.await().activeProviderId)
         assertTrue(slowCancelled.isCompleted)
     }
 

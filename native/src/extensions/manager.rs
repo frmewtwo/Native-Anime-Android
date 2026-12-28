@@ -3,6 +3,7 @@ use crate::extensions::discovery::{
     EnabledExtension, cached_provider_episodes, discover_sources_progressive,
     load_provider_episodes, resolve_single_provider_streams,
 };
+use crate::extensions::latency::{self, Metric};
 use crate::extensions::manifest::{
     active_script_path, atomic_install_script, atomic_write_json, backup_script_path,
     check_update_allowed, parse_and_validate_repo_manifest, resolve_entry_url, rollback_script,
@@ -16,10 +17,11 @@ use crate::extensions::runtime::{
 use crate::extensions::scheduler::{CancelHandle, PriorityScheduler};
 use crate::extensions::security::compare_versions;
 use crate::extensions::types::{
-    AnimeMatch, AnimeQuery, DiscoveryResult, ExtensionDeviceConfig, ExtensionEpisode,
-    ExtensionError, ExtensionHealthSnapshot, ExtensionManifest, ExtensionTrustState,
-    InstalledExtensionRecord, NetworkPermissions, PlaybackSource, RepositoryManifest,
-    RepositoryRecord, RuntimePoolStats, RuntimeTestStats, StreamPreferences, TaskPriority,
+    AnimeMatch, AnimeQuery, DiscoveryResult, EpisodeLookupHint, ExtensionDeviceConfig,
+    ExtensionEpisode, ExtensionEpisodeCatalog, ExtensionError, ExtensionHealthSnapshot,
+    ExtensionManifest, ExtensionTrustState, InstalledExtensionRecord, NetworkPermissions,
+    PlaybackSource, RepositoryManifest, RepositoryRecord, RuntimePoolStats, RuntimeTestStats,
+    StreamPreferences, TaskPriority,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -27,7 +29,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::{
     Arc, Mutex, RwLock,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
 
@@ -45,6 +47,8 @@ pub struct ExtensionManager {
     storage_root: RwLock<Option<PathBuf>>,
     state: Mutex<PersistedState>,
     cache: Arc<ExtensionCache>,
+    provider_snapshot: RwLock<Option<Vec<EnabledExtension>>>,
+    provider_generation: AtomicU64,
     network: Arc<ExtensionNetworkBridge>,
     storage: Arc<ExtensionStorage>,
     scheduler: Arc<PriorityScheduler>,
@@ -80,6 +84,8 @@ impl ExtensionManager {
             storage_root: RwLock::new(None),
             state: Mutex::new(PersistedState::default()),
             cache: Arc::new(ExtensionCache::default()),
+            provider_snapshot: RwLock::new(None),
+            provider_generation: AtomicU64::new(0),
             network,
             storage: Arc::new(ExtensionStorage::default()),
             scheduler: Arc::new(PriorityScheduler::new(2)),
@@ -111,8 +117,10 @@ impl ExtensionManager {
         } else {
             PersistedState::default()
         };
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         *self.storage_root.write().unwrap_or_else(|e| e.into_inner()) = Some(storage_dir);
-        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = loaded;
+        *state = loaded;
+        self.invalidate_provider_snapshot();
         Ok(())
     }
 
@@ -197,7 +205,17 @@ impl ExtensionManager {
             })
     }
 
+    fn invalidate_provider_snapshot(&self) {
+        let mut snapshot = self
+            .provider_snapshot
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        self.provider_generation.fetch_add(1, Ordering::Release);
+        *snapshot = None;
+    }
+
     fn persist_state_locked(&self, state: &PersistedState) -> Result<(), ExtensionError> {
+        self.invalidate_provider_snapshot();
         let root = self.require_root()?;
         let raw = serde_json::to_vec_pretty(state).map_err(|e| ExtensionError::Internal {
             detail: format!("Failed serializing extension state: {e}"),
@@ -793,30 +811,63 @@ impl ExtensionManager {
         &self,
         preferred_id: Option<&str>,
     ) -> Result<Vec<EnabledExtension>, ExtensionError> {
-        let root = self.require_root()?;
-        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let mut out = Vec::new();
-        for rec in guard.installed.values() {
-            if !rec.enabled || rec.trust_state != ExtensionTrustState::Trusted {
-                continue;
-            }
-            if let Some(pid) = preferred_id
-                && rec.manifest.id != pid
+        let select = |providers: &[EnabledExtension]| {
+            providers
+                .iter()
+                .filter(|provider| preferred_id.is_none_or(|id| provider.manifest.id == id))
+                .cloned()
+                .collect()
+        };
+        loop {
+            if let Some(snapshot) = self
+                .provider_snapshot
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
             {
+                return Ok(select(snapshot));
+            }
+            let (root, generation, installed) = {
+                let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let generation = self.provider_generation.load(Ordering::Acquire);
+                (
+                    self.require_root()?,
+                    generation,
+                    state
+                        .installed
+                        .values()
+                        .filter(|record| {
+                            record.enabled && record.trust_state == ExtensionTrustState::Trusted
+                        })
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                )
+            };
+            let loaded: Vec<_> = installed
+                .into_iter()
+                .filter_map(|record| {
+                    let script =
+                        fs::read_to_string(active_script_path(&root, &record.manifest.id)).ok()?;
+                    Some(EnabledExtension {
+                        manifest: record.manifest,
+                        script: script.into(),
+                        settings_json: record.settings_json,
+                        priority: record.priority,
+                    })
+                })
+                .collect();
+            // Recheck under the same lock as state mutations: the files may have
+            // been updated or rolled back while we were reading them.
+            let _state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if self.provider_generation.load(Ordering::Acquire) != generation {
                 continue;
             }
-            let path = active_script_path(&root, &rec.manifest.id);
-            let Ok(script) = fs::read_to_string(&path) else {
-                continue;
-            };
-            out.push(EnabledExtension {
-                manifest: rec.manifest.clone(),
-                script,
-                settings_json: rec.settings_json.clone(),
-                priority: rec.priority,
-            });
+            let mut snapshot = self
+                .provider_snapshot
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            return Ok(select(snapshot.get_or_insert(loaded)));
         }
-        Ok(out)
     }
 
     pub fn cancel_request(&self, request_key: &str) {
@@ -827,6 +878,16 @@ impl ExtensionManager {
             .remove(request_key)
         {
             handle.cancel();
+        }
+    }
+
+    pub fn promote_request(&self, request_key: &str) {
+        let active = self
+            .active_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(cancel) = active.get(request_key) {
+            self.scheduler.promote_request(cancel);
         }
     }
 
@@ -849,32 +910,71 @@ impl ExtensionManager {
         query: AnimeQuery,
         priority: TaskPriority,
     ) -> Result<(AnimeMatch, Vec<ExtensionEpisode>), ExtensionError> {
-        let providers = self.load_enabled_providers(Some(provider_id))?;
-        let provider =
-            providers
-                .into_iter()
-                .next()
-                .ok_or_else(|| ExtensionError::ProviderUnavailable {
-                    detail: format!("Extension '{provider_id}' is not enabled or trusted"),
-                })?;
-        if let Some(cached) = cached_provider_episodes(&provider, &query, &self.cache) {
-            return Ok(cached);
-        }
-        let cancel = CancelHandle::new();
-        let permit = self
-            .scheduler
-            .acquire_for(Some(provider_id), priority, cancel.clone())
-            .await?;
-        load_provider_episodes(
-            &provider,
-            &query,
-            &self.ensure_runtime(),
-            &self.cache,
-            &permit,
-            cancel,
+        self.get_episode_catalog(provider_id, query, priority, false)
+            .await
+            .map(|(matched, catalog)| (matched, catalog.episodes))
+    }
+
+    pub async fn get_episode_catalog(
+        &self,
+        provider_id: &str,
+        query: AnimeQuery,
+        priority: TaskPriority,
+        force_refresh: bool,
+    ) -> Result<(AnimeMatch, ExtensionEpisodeCatalog), ExtensionError> {
+        tokio::time::timeout(
             DEFAULT_EXEC_TIMEOUT,
+            self.cache.track_generation(async {
+                let provider = self
+                    .load_enabled_providers(Some(provider_id))?
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| ExtensionError::ProviderUnavailable {
+                        detail: format!("Extension '{provider_id}' is not enabled or trusted"),
+                    })?;
+                let cached = (!force_refresh)
+                    .then(|| cached_provider_episodes(&provider, &query, &self.cache))
+                    .flatten();
+                let (matched, episodes) = if let Some(cached) = cached {
+                    latency::add(Metric::MappingHit, 1);
+                    latency::add(Metric::EpisodesHit, 1);
+                    cached
+                } else {
+                    let cancel = CancelHandle::new();
+                    let permit = self
+                        .scheduler
+                        .acquire_for(Some(provider_id), priority, cancel.clone())
+                        .await?;
+                    load_provider_episodes(
+                        &provider,
+                        &query,
+                        &self.ensure_runtime(),
+                        &self.cache,
+                        &permit,
+                        cancel,
+                        DEFAULT_EXEC_TIMEOUT,
+                        force_refresh,
+                    )
+                    .await?
+                };
+                let reference = self
+                    .cache
+                    .remember_episode_reference(&provider, &query, &matched, &episodes);
+                Ok((
+                    matched,
+                    ExtensionEpisodeCatalog {
+                        episodes,
+                        reference,
+                    },
+                ))
+            }),
         )
         .await
+        .unwrap_or_else(|_| {
+            Err(ExtensionError::Timeout {
+                detail: "Provider episode lookup exceeded its deadline".to_owned(),
+            })
+        })
     }
 
     pub async fn discover_sources(
@@ -896,6 +996,7 @@ impl ExtensionManager {
             None,
             false,
             None,
+            None,
         )
         .await
     }
@@ -911,6 +1012,7 @@ impl ExtensionManager {
         priority: TaskPriority,
         required_episode_id: Option<String>,
         force_refresh: bool,
+        episode_hint: Option<EpisodeLookupHint>,
         report: Option<&(dyn Fn(crate::extensions::types::DiscoveryUpdate) + Send + Sync)>,
     ) -> Result<DiscoveryResult, ExtensionError> {
         let cancel = self.register_cancel(request_key);
@@ -921,25 +1023,33 @@ impl ExtensionManager {
         };
         let providers = self.load_enabled_providers(None)?;
         let runtime = self.ensure_runtime();
-        Ok(discover_sources_progressive(
-            providers,
-            preferred_provider_id.as_deref(),
-            query,
-            episode_number,
-            required_episode_id.as_deref(),
-            force_refresh,
-            preferences,
-            runtime,
-            Arc::clone(&self.cache),
-            Arc::clone(&self.network),
-            Arc::clone(&self.scheduler),
-            priority,
-            cancel,
-            DEFAULT_EXEC_TIMEOUT,
-            self.allow_loopback_tests,
-            report,
-        )
-        .await)
+        Ok(self
+            .cache
+            .track_generation(discover_sources_progressive(
+                providers,
+                preferred_provider_id.as_deref(),
+                query,
+                episode_number,
+                required_episode_id.as_deref(),
+                episode_hint.as_ref(),
+                force_refresh,
+                preferences,
+                runtime,
+                Arc::clone(&self.cache),
+                Arc::clone(&self.network),
+                Arc::clone(&self.scheduler),
+                priority,
+                cancel,
+                DEFAULT_EXEC_TIMEOUT,
+                self.allow_loopback_tests,
+                request_key
+                    .strip_prefix("startup/")
+                    .and_then(|tail| tail.split('/').next())
+                    .and_then(|id| id.parse().ok())
+                    .unwrap_or(0),
+                report,
+            ))
+            .await)
     }
 
     pub async fn refresh_stream(
@@ -1006,7 +1116,7 @@ impl ExtensionManager {
         let runtime = self.ensure_runtime();
         let provider = EnabledExtension {
             manifest,
-            script,
+            script: script.into(),
             settings_json: "{}".to_owned(),
             priority: 0,
         };
@@ -1020,6 +1130,7 @@ impl ExtensionManager {
             &preferences,
             &runtime,
             &self.cache,
+            None,
             &self.network,
             &self.scheduler,
             TaskPriority::High,
@@ -1064,6 +1175,7 @@ impl ExtensionManager {
             &preferences,
             &runtime,
             &self.cache,
+            None,
             &self.network,
             &self.scheduler,
             TaskPriority::Critical,

@@ -602,6 +602,7 @@ fn fast_provider_reports_a_source_while_preferred_provider_is_still_waiting() {
             TaskPriority::Critical,
             None,
             false,
+            None,
             Some(&|update| {
                 if update.outcome.provider_id == "test.fast" && !update.sources.is_empty() {
                     release_slow.send(()).unwrap();
@@ -624,4 +625,111 @@ fn fast_provider_reports_a_source_while_preferred_provider_is_still_waiting() {
     assert_eq!(manager.pool_stats().warm_runtimes, 0);
     assert_eq!(manager.pool_stats().effective_workers, 1);
     let _ = fs::remove_dir_all(storage.parent().unwrap());
+}
+
+#[test]
+fn explicit_refresh_replaces_verified_episodes_and_rejects_an_old_reference() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&requests);
+    let server = std::thread::spawn(move || {
+        for episode_id in ["old", "fresh"] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 512];
+            assert!(stream.read(&mut request).unwrap() > 0);
+            observed.fetch_add(1, Ordering::Relaxed);
+            let body =
+                format!(r#"[{{"id":"{episode_id}","number":1,"has_sub":true,"has_dub":false}}]"#);
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+    let provider = "test.fresh";
+    let js = format!(
+        r#"
+        export default {{
+            resolveAnime(query) {{
+                return {{ provider_id: "{provider}", provider_anime_id: "anime",
+                    title: query.title, anilist_id: query.anilist_id }};
+            }},
+            async getEpisodes() {{
+                return (await fetch("http://{addr}/episodes")).json();
+            }},
+            getStreams(ep) {{
+                return [{{ url: "https://example.org/" + ep.id + ".m3u8", transport: "hls", audio: "sub" }}];
+            }}
+        }};
+    "#
+    );
+    let (storage, cache) = temp_dirs("verified-episode");
+    let manager = ExtensionManager::new(true).unwrap();
+    manager.configure_dirs(storage, cache).unwrap();
+    manager
+        .install_extension_bytes(
+            make_manifest(provider, "1.0.0", &js, vec!["127.0.0.1"], true),
+            js.as_bytes(),
+            None,
+            ExtensionTrustState::Trusted,
+            None,
+            false,
+        )
+        .unwrap();
+    let query = AnimeQuery {
+        anilist_id: Some(932),
+        title: "Verified fixture".to_owned(),
+        title_hints: vec![],
+        season: None,
+        format: Some("TV".to_owned()),
+        release_year: None,
+    };
+    let rt = test_rt();
+    let (_, old) = rt
+        .block_on(manager.get_episode_catalog(provider, query.clone(), TaskPriority::High, false))
+        .unwrap();
+    let (_, cached) = rt
+        .block_on(manager.get_episode_catalog(provider, query.clone(), TaskPriority::High, false))
+        .unwrap();
+    assert_eq!(old.episodes, cached.episodes);
+    assert_eq!(requests.load(Ordering::Relaxed), 1);
+    let hint = native_anime_core::extensions::types::EpisodeLookupHint {
+        catalog_reference: old.reference.unwrap(),
+        episode_id: "old".to_owned(),
+    };
+    let discover = |hint| {
+        manager.discover_sources_reporting(
+            "fixture-handoff",
+            Some(provider.to_owned()),
+            query.clone(),
+            1,
+            StreamPreferences {
+                audio: AudioVariant::Sub,
+                preferred_quality: None,
+                server_id: None,
+            },
+            TaskPriority::Critical,
+            None,
+            false,
+            hint,
+            None,
+        )
+    };
+    assert_eq!(
+        rt.block_on(discover(Some(hint.clone()))).unwrap().sources[0].url,
+        "https://example.org/old.m3u8"
+    );
+    let (_, fresh) = rt
+        .block_on(manager.get_episode_catalog(provider, query.clone(), TaskPriority::High, true))
+        .unwrap();
+    assert_eq!(fresh.episodes[0].id, "fresh");
+    assert_eq!(
+        rt.block_on(discover(Some(hint))).unwrap().sources[0].url,
+        "https://example.org/fresh.m3u8"
+    );
+    assert_eq!(requests.load(Ordering::Relaxed), 2);
+    server.join().unwrap();
 }

@@ -1,3 +1,4 @@
+use crate::extensions::latency::{self, Metric};
 use crate::extensions::types::{
     ExtensionDeviceConfig, ExtensionError, RuntimePoolStats, TaskPriority,
 };
@@ -41,6 +42,7 @@ pub fn effective_worker_limit(
 #[derive(Clone)]
 pub struct CancelHandle {
     flag: Arc<AtomicBool>,
+    promoted: Arc<AtomicBool>,
     changed: Arc<Notify>,
 }
 
@@ -54,6 +56,7 @@ impl CancelHandle {
     pub fn new() -> Self {
         Self {
             flag: Arc::new(AtomicBool::new(false)),
+            promoted: Arc::new(AtomicBool::new(false)),
             changed: Arc::new(Notify::new()),
         }
     }
@@ -153,9 +156,9 @@ impl SchedulerState {
     fn next_ready(&self) -> Option<(usize, usize, usize)> {
         let order = if self.high_streak >= FAIRNESS_EVERY {
             [
+                TaskPriority::Critical,
                 TaskPriority::Normal,
                 TaskPriority::Low,
-                TaskPriority::Critical,
                 TaskPriority::High,
             ]
         } else {
@@ -262,6 +265,7 @@ impl PriorityScheduler {
         priority: TaskPriority,
         cancel: CancelHandle,
     ) -> Result<WorkerPermit, ExtensionError> {
+        let _queue = latency::span(Metric::Queue);
         let cancelled = || ExtensionError::Cancelled {
             detail: "Queued extension task was cancelled".to_owned(),
         };
@@ -277,7 +281,12 @@ impl PriorityScheduler {
                 });
             }
             let (tx, rx) = oneshot::channel();
-            guard.queues[priority.rank() as usize].push_back(QueuedItem {
+            let effective_priority = if cancel.promoted.load(Ordering::Acquire) {
+                TaskPriority::Critical
+            } else {
+                priority
+            };
+            guard.queues[effective_priority.rank() as usize].push_back(QueuedItem {
                 provider: provider.map(str::to_owned),
                 cancel: cancel.clone(),
                 granted: tx,
@@ -285,10 +294,30 @@ impl PriorityScheduler {
             self.dispatch_locked(&mut guard);
             rx
         };
-        match select(std::pin::pin!(cancel.cancelled()), rx).await {
+        let permit = match select(std::pin::pin!(cancel.cancelled()), rx).await {
             Either::Left(_) => Err(cancelled()),
             Either::Right((result, _)) => result.map_err(|_| cancelled()),
+        }?;
+        latency::add(Metric::WorkerAcquired, 1);
+        Ok(permit)
+    }
+
+    pub fn promote_request(self: &Arc<Self>, cancel: &CancelHandle) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        cancel.promoted.store(true, Ordering::Release);
+        let critical = TaskPriority::Critical.rank() as usize;
+        for rank in (critical + 1)..state.queues.len() {
+            let queued = std::mem::take(&mut state.queues[rank]);
+            for entry in queued {
+                let target = if entry.cancel.is_same_request(cancel) {
+                    critical
+                } else {
+                    rank
+                };
+                state.queues[target].push_back(entry);
+            }
         }
+        self.dispatch_locked(&mut state);
     }
 
     fn dispatch_locked(self: &Arc<Self>, state: &mut SchedulerState) {
@@ -515,5 +544,50 @@ mod tests {
                 .unwrap()
                 .unwrap();
         });
+    }
+    #[test]
+    fn adoption_promotes_an_existing_prefetch_without_replacing_its_request() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let scheduler = Arc::new(PriorityScheduler::new(1));
+                let active = scheduler
+                    .acquire(TaskPriority::Critical, CancelHandle::new())
+                    .await
+                    .unwrap();
+                let speculative = CancelHandle::new();
+                let pending = tokio::spawn({
+                    let scheduler = Arc::clone(&scheduler);
+                    let cancel = speculative.clone();
+                    async move {
+                        scheduler
+                            .acquire(TaskPriority::Normal, cancel)
+                            .await
+                            .unwrap()
+                    }
+                });
+                tokio::task::yield_now().await;
+                let other = tokio::spawn({
+                    let scheduler = Arc::clone(&scheduler);
+                    async move {
+                        scheduler
+                            .acquire(TaskPriority::High, CancelHandle::new())
+                            .await
+                            .unwrap()
+                    }
+                });
+                tokio::task::yield_now().await;
+                scheduler.promote_request(&speculative);
+                drop(active);
+                let promoted = tokio::time::timeout(std::time::Duration::from_millis(250), pending)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(!other.is_finished());
+                drop(promoted);
+                drop(other.await.unwrap());
+            });
     }
 }

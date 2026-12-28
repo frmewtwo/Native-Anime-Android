@@ -1,10 +1,13 @@
+use crate::extensions::discovery::{EnabledExtension, anime_match_is_compatible};
 use crate::extensions::security::sha256_hex;
 use crate::extensions::types::{AnimeMatch, AudioVariant, ExtensionEpisode, PlaybackSource};
+use crate::extensions::types::{AnimeQuery, EpisodeLookupHint};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -123,9 +126,26 @@ type MemoryCacheState = (
     VecDeque<(CacheNamespace, String)>,
 );
 
+struct EpisodeReference {
+    id: u64,
+    provider_id: String,
+    provider_version: String,
+    settings_hash: String,
+    query: AnimeQuery,
+    matched: AnimeMatch,
+    episodes: Vec<ExtensionEpisode>,
+    expires: Instant,
+}
+
+tokio::task_local! { static WRITE_GENERATION: u64; }
+
 pub struct ExtensionCache {
     root: RwLock<Option<PathBuf>>,
     memory: Mutex<MemoryCacheState>,
+    episode_references: Mutex<VecDeque<EpisodeReference>>,
+    next_reference: AtomicU64,
+    generation: AtomicU64,
+    persistence_gate: RwLock<()>,
 }
 
 impl Default for ExtensionCache {
@@ -139,6 +159,10 @@ impl ExtensionCache {
         Self {
             root: RwLock::new(root),
             memory: Mutex::new((HashMap::new(), VecDeque::new())),
+            episode_references: Mutex::new(VecDeque::new()),
+            next_reference: AtomicU64::new(1),
+            generation: AtomicU64::new(0),
+            persistence_gate: RwLock::new(()),
         }
     }
 
@@ -146,7 +170,26 @@ impl ExtensionCache {
         *self.root.write().unwrap_or_else(|e| e.into_inner()) = Some(root);
     }
 
+    pub async fn track_generation<T>(&self, work: impl std::future::Future<Output = T>) -> T {
+        WRITE_GENERATION
+            .scope(self.generation.load(Ordering::Acquire), work)
+            .await
+    }
+
+    fn generation_is_current(&self) -> bool {
+        WRITE_GENERATION
+            .try_with(|generation| *generation == self.generation.load(Ordering::Acquire))
+            .unwrap_or(true)
+    }
+
     pub fn get<T: DeserializeOwned>(&self, ns: CacheNamespace, key: &str) -> Option<T> {
+        let _gate = self
+            .persistence_gate
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if !self.generation_is_current() {
+            return None;
+        }
         let map_key = (ns, key.to_owned());
         let now = Instant::now();
         {
@@ -194,7 +237,11 @@ impl ExtensionCache {
         value: &T,
         ttl: Duration,
     ) {
-        if ttl.is_zero() {
+        let _gate = self
+            .persistence_gate
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if ttl.is_zero() || !self.generation_is_current() {
             return;
         }
         let Ok(value_json) = serde_json::to_string(value) else {
@@ -239,32 +286,136 @@ impl ExtensionCache {
         extension_version: &str,
         sources: &[PlaybackSource],
     ) {
-        if sources.is_empty() {
-            return;
-        }
         let now_ms = unix_ms();
-        let mut ttl = MAX_STREAM_MEMORY_TTL;
-        for src in sources {
-            if let Some(exp) = src.expires_at_ms {
-                if exp <= now_ms {
-                    return; // Already expired; never cache.
-                }
-                let rem = Duration::from_millis(exp - now_ms);
-                ttl = ttl.min(rem);
-            }
-        }
-        // Leave a 15s safety buffer before expiry when possible.
-        if ttl > Duration::from_secs(30) {
-            ttl -= Duration::from_secs(15);
+        let mut ttl = Duration::ZERO;
+        let usable: Vec<&PlaybackSource> = sources
+            .iter()
+            .filter(|source| {
+                let remaining = source
+                    .expires_at_ms
+                    .map_or(MAX_STREAM_MEMORY_TTL, |expiry| {
+                        Duration::from_millis(expiry.saturating_sub(now_ms))
+                            .min(MAX_STREAM_MEMORY_TTL)
+                    });
+                ttl = ttl.max(remaining);
+                !remaining.is_zero()
+            })
+            .collect();
+        if usable.is_empty() {
+            return;
         }
         self.put(
             CacheNamespace::Streams,
             key,
             extension_id,
             extension_version,
-            &sources.to_vec(),
+            &usable,
             ttl,
         );
+    }
+
+    pub fn remember_episode_reference(
+        &self,
+        provider: &EnabledExtension,
+        query: &AnimeQuery,
+        matched: &AnimeMatch,
+        episodes: &[ExtensionEpisode],
+    ) -> Option<u64> {
+        let _gate = self
+            .persistence_gate
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if !self.generation_is_current()
+            || query.anilist_id.is_none_or(|id| id == 0)
+            || episodes.is_empty()
+        {
+            return None;
+        }
+        let mut refs = self
+            .episode_references
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        refs.retain(|reference| reference.expires > Instant::now());
+        if refs.len() >= 24 {
+            refs.pop_front();
+        }
+        let id = self.next_reference.fetch_add(1, Ordering::Relaxed);
+        refs.push_back(EpisodeReference {
+            id,
+            provider_id: provider.manifest.id.clone(),
+            provider_version: provider.manifest.version.clone(),
+            settings_hash: crate::extensions::security::sha256_hex(
+                provider.settings_json.as_bytes(),
+            ),
+            query: query.clone(),
+            matched: matched.clone(),
+            episodes: episodes.to_vec(),
+            expires: Instant::now() + Duration::from_secs(90),
+        });
+        Some(id)
+    }
+
+    pub fn resolve_episode_reference(
+        &self,
+        provider: &EnabledExtension,
+        query: &AnimeQuery,
+        episode_number: u32,
+        required_episode_id: Option<&str>,
+        hint: &EpisodeLookupHint,
+    ) -> Option<(AnimeMatch, ExtensionEpisode)> {
+        let _gate = self
+            .persistence_gate
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if !self.generation_is_current() {
+            return None;
+        }
+        let refs = self
+            .episode_references
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = refs
+            .iter()
+            .find(|entry| entry.id == hint.catalog_reference)?;
+        if entry.expires <= Instant::now()
+            || entry.provider_id != provider.manifest.id
+            || entry.provider_version != provider.manifest.version
+            || entry.settings_hash
+                != crate::extensions::security::sha256_hex(provider.settings_json.as_bytes())
+            || entry.query.anilist_id != query.anilist_id
+            || entry.query.season != query.season
+            || entry.query.format != query.format
+            || entry.query.release_year != query.release_year
+            || !anime_match_is_compatible(query, &entry.matched)
+        {
+            return None;
+        }
+        let single = episode_number == 1
+            && entry.episodes.len() == 1
+            && query.format.as_deref().is_some_and(|format| {
+                ["MOVIE", "OVA", "ONA", "SPECIAL"]
+                    .iter()
+                    .any(|single| single.eq_ignore_ascii_case(format))
+            });
+        let mut found = entry.episodes.iter().filter(|ep| {
+            (ep.number == episode_number || (single && ep.number == 0))
+                && required_episode_id.is_none_or(|id| id == ep.id)
+        });
+        let episode = found.next()?;
+        if episode.id != hint.episode_id || found.next().is_some() {
+            return None;
+        }
+        Some((entry.matched.clone(), episode.clone()))
+    }
+
+    pub fn invalidate_episode_references(&self, provider_id: &str, anilist_id: Option<u32>) {
+        self.episode_references
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|entry| {
+                entry.provider_id != provider_id
+                    || anilist_id.is_some_and(|id| entry.query.anilist_id != Some(id))
+            });
     }
 
     pub fn get_mapping(&self, key: &str) -> Option<AnimeMatch> {
@@ -277,18 +428,23 @@ impl ExtensionCache {
 
     pub fn get_streams(&self, key: &str) -> Option<Vec<PlaybackSource>> {
         let now_ms = unix_ms();
-        let sources: Vec<PlaybackSource> = self.get(CacheNamespace::Streams, key)?;
-        if sources
-            .iter()
-            .any(|s| s.expires_at_ms.is_some_and(|exp| exp <= now_ms))
-        {
-            self.remove(CacheNamespace::Streams, key);
-            return None;
-        }
-        Some(sources)
+        let mut sources: Vec<PlaybackSource> = self.get(CacheNamespace::Streams, key)?;
+        sources.retain(|source| {
+            source
+                .expires_at_ms
+                .is_none_or(|expiry| expiry > now_ms + 5_000)
+        });
+        (!sources.is_empty()).then_some(sources)
     }
 
     pub fn remove(&self, ns: CacheNamespace, key: &str) {
+        let _gate = self
+            .persistence_gate
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if !self.generation_is_current() {
+            return;
+        }
         let mut guard = self.memory.lock().unwrap_or_else(|e| e.into_inner());
         guard.0.remove(&(ns, key.to_owned()));
         drop(guard);
@@ -299,7 +455,33 @@ impl ExtensionCache {
         }
     }
 
+    pub fn invalidate_episode_streams(&self, provider: &EnabledExtension, anilist_id: u32) {
+        let _gate = self
+            .persistence_gate
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if !self.generation_is_current() {
+            return;
+        }
+        let prefix = format!(
+            "str:{}@{}:al={anilist_id}:",
+            provider.manifest.id, provider.manifest.version
+        );
+        let mut memory = self.memory.lock().unwrap_or_else(|e| e.into_inner());
+        let preserve = |key: &(CacheNamespace, String)| {
+            key.0 != CacheNamespace::Streams || !key.1.starts_with(&prefix)
+        };
+        memory.0.retain(|key, _| preserve(key));
+        memory.1.retain(preserve);
+    }
+
     pub fn invalidate_extension(&self, extension_id: &str) {
+        let _gate = self
+            .persistence_gate
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.invalidate_episode_references(extension_id, None);
         {
             let mut guard = self.memory.lock().unwrap_or_else(|e| e.into_inner());
             guard.0.retain(|_, v| v.extension_id != extension_id);
@@ -339,6 +521,15 @@ impl ExtensionCache {
     }
 
     pub fn clear_all(&self) {
+        let _gate = self
+            .persistence_gate
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.episode_references
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.trim_memory();
         if let Some(root) = self.root.read().unwrap_or_else(|e| e.into_inner()).clone() {
             let _ = fs::remove_dir_all(root);
@@ -548,5 +739,59 @@ mod tests {
         };
         cache.put_streams(&sk, "ext.a", "1.0.0", &[expired]);
         assert!(cache.get_streams(&sk).is_none());
+    }
+    #[test]
+    fn expiring_source_does_not_evict_other_sources_in_same_batch() {
+        let cache = ExtensionCache::default();
+        let short = PlaybackSource {
+            provider_id: "ext.a".to_owned(),
+            provider_name: "Test".to_owned(),
+            url: "https://example.com/short.m3u8".to_owned(),
+            transport: StreamTransport::Hls,
+            audio: AudioVariant::Sub,
+            server_id: None,
+            server_name: None,
+            quality: None,
+            headers: vec![],
+            subtitles: vec![],
+            expires_at_ms: Some(unix_ms() + 1_000),
+            refresh_token: None,
+            can_refresh: false,
+        };
+        let long = PlaybackSource {
+            url: "https://example.com/long.m3u8".to_owned(),
+            expires_at_ms: None,
+            ..short.clone()
+        };
+        cache.put_streams("mixed", "ext.a", "1.0.0", &[short, long.clone()]);
+        assert_eq!(cache.get_streams("mixed").unwrap(), vec![long]);
+    }
+    #[test]
+    fn an_inflight_lookup_cannot_repopulate_a_cleared_cache() {
+        let cache = ExtensionCache::default();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(cache.track_generation(async {
+            cache.put(
+                CacheNamespace::Winner,
+                "before",
+                "test",
+                "1",
+                &true,
+                Duration::from_secs(5),
+            );
+            cache.clear_all();
+            cache.put(
+                CacheNamespace::Winner,
+                "after",
+                "test",
+                "1",
+                &true,
+                Duration::from_secs(5),
+            );
+        }));
+        assert_eq!(cache.get::<bool>(CacheNamespace::Winner, "before"), None);
+        assert_eq!(cache.get::<bool>(CacheNamespace::Winner, "after"), None);
     }
 }

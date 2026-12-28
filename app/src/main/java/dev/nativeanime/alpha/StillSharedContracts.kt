@@ -275,6 +275,7 @@ internal data class ProviderEpisodeItem(
     val extensionProviderId: String? = null,
     val extensionProviderName: String? = null,
     val extensionEpisodeId: String? = null,
+    val extensionCatalogReference: ULong? = null,
 )
 
 @Immutable

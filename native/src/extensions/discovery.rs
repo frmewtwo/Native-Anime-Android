@@ -2,13 +2,14 @@ use crate::extensions::cache::{
     CacheNamespace, EPISODE_TTL, ExtensionCache, ExtensionCacheKey, MAPPING_TTL, WINNER_TTL,
     unix_ms,
 };
+use crate::extensions::latency::{self, Metric};
 use crate::extensions::network_bridge::ExtensionNetworkBridge;
 use crate::extensions::runtime::ExtensionRuntimeHost;
 use crate::extensions::scheduler::{CancelHandle, PriorityScheduler, WorkerPermit};
 use crate::extensions::security::validate_media_url;
 use crate::extensions::types::{
-    AnimeMatch, AnimeQuery, AudioVariant, DiscoveryResult, DiscoveryUpdate, ExtensionEpisode,
-    ExtensionError, ExtensionManifest, PlaybackSource, ProviderDiscoveryOutcome,
+    AnimeMatch, AnimeQuery, AudioVariant, DiscoveryResult, DiscoveryUpdate, EpisodeLookupHint,
+    ExtensionEpisode, ExtensionError, ExtensionManifest, PlaybackSource, ProviderDiscoveryOutcome,
     ProviderHealthStatus, StreamPreferences, StreamTransport, SubtitleTrack, TaskPriority,
 };
 use futures_util::{StreamExt, stream};
@@ -20,7 +21,7 @@ use std::time::{Duration, Instant};
 #[derive(Clone)]
 pub struct EnabledExtension {
     pub manifest: ExtensionManifest,
-    pub script: String,
+    pub script: Arc<str>,
     pub settings_json: String,
     pub priority: i32,
 }
@@ -249,6 +250,7 @@ pub fn cached_provider_episodes(
         .map(|episodes| (matched, episodes))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn load_provider_episodes(
     provider: &EnabledExtension,
     query: &AnimeQuery,
@@ -257,13 +259,24 @@ pub async fn load_provider_episodes(
     permit: &WorkerPermit,
     cancel: CancelHandle,
     per_provider_timeout: Duration,
+    force_refresh: bool,
 ) -> Result<(AnimeMatch, Vec<ExtensionEpisode>), ExtensionError> {
     let al_id = query.anilist_id.unwrap_or(0);
     let map_key = mapping_key(provider, query);
+    let missing_key = format!("{map_key}:missing");
+    if force_refresh && al_id > 0 {
+        cache.invalidate_episode_references(&provider.manifest.id, Some(al_id));
+        cache.invalidate_episode_streams(provider, al_id);
+        if let Some(previous) = cached_mapping(provider, query, cache) {
+            cache.remove(CacheNamespace::Episodes, &episodes_key(provider, &previous));
+        }
+        cache.remove(CacheNamespace::Mappings, &map_key);
+        cache.remove(CacheNamespace::Mappings, &missing_key);
+    }
     let resolved_match = if let Some(hit) = cached_mapping(provider, query, cache) {
+        latency::add(Metric::MappingHit, 1);
         hit
     } else {
-        let missing_key = format!("{map_key}:missing");
         if al_id > 0 && cache.get::<bool>(CacheNamespace::Mappings, &missing_key) == Some(true) {
             return Err(ExtensionError::AnimeNotFound {
                 detail: "Provider has no exact anime match".to_owned(),
@@ -324,37 +337,38 @@ pub async fn load_provider_episodes(
     };
 
     let ep_key = episodes_key(provider, &resolved_match);
-    let episodes: Vec<ExtensionEpisode> = if let Some(cached) = cache.get_episodes(&ep_key) {
-        cached
-    } else {
-        let arg = serde_json::to_string(&resolved_match).unwrap_or_else(|_| "{}".to_owned());
-        let (raw, _) = runtime
-            .call_json(
-                permit,
-                provider.manifest.clone(),
-                provider.script.clone(),
-                provider.settings_json.clone(),
-                "getEpisodes",
-                arg,
-                None,
-                per_provider_timeout,
-                cancel.clone(),
-            )
-            .await?;
-        let list: Vec<ExtensionEpisode> =
-            serde_json::from_str(&raw).map_err(|_| ExtensionError::EpisodeUnavailable {
-                detail: format!("{} returned invalid episode list", provider.manifest.name),
-            })?;
-        cache.put(
-            CacheNamespace::Episodes,
-            &ep_key,
-            &provider.manifest.id,
-            &provider.manifest.version,
-            &list,
-            EPISODE_TTL,
-        );
-        list
-    };
+    let episodes: Vec<ExtensionEpisode> =
+        if !force_refresh && let Some(cached) = cache.get_episodes(&ep_key) {
+            cached
+        } else {
+            let arg = serde_json::to_string(&resolved_match).unwrap_or_else(|_| "{}".to_owned());
+            let (raw, _) = runtime
+                .call_json(
+                    permit,
+                    provider.manifest.clone(),
+                    provider.script.clone(),
+                    provider.settings_json.clone(),
+                    "getEpisodes",
+                    arg,
+                    None,
+                    per_provider_timeout,
+                    cancel.clone(),
+                )
+                .await?;
+            let list: Vec<ExtensionEpisode> =
+                serde_json::from_str(&raw).map_err(|_| ExtensionError::EpisodeUnavailable {
+                    detail: format!("{} returned invalid episode list", provider.manifest.name),
+                })?;
+            cache.put(
+                CacheNamespace::Episodes,
+                &ep_key,
+                &provider.manifest.id,
+                &provider.manifest.version,
+                &list,
+                EPISODE_TTL,
+            );
+            list
+        };
 
     Ok((resolved_match, episodes))
 }
@@ -369,6 +383,7 @@ pub async fn resolve_single_provider_streams(
     prefs: &StreamPreferences,
     runtime: &Arc<ExtensionRuntimeHost>,
     cache: &Arc<ExtensionCache>,
+    episode_hint: Option<&EpisodeLookupHint>,
     network: &Arc<ExtensionNetworkBridge>,
     scheduler: &Arc<PriorityScheduler>,
     priority: TaskPriority,
@@ -377,29 +392,49 @@ pub async fn resolve_single_provider_streams(
     allow_loopback_tests: bool,
 ) -> Result<(AnimeMatch, Vec<PlaybackSource>, bool), ExtensionError> {
     let al_id = query.anilist_id.unwrap_or(0);
-    let stream_key = format!(
-        "{}:s={}:quality={:?}:server={:?}:episode_id={:?}",
-        ExtensionCacheKey::stream(
-            &provider.manifest.id,
-            &provider.manifest.version,
-            al_id,
-            episode_number,
-            prefs.audio,
-            &provider.settings_json,
-        ),
-        query.season.unwrap_or(0),
-        prefs.preferred_quality,
-        prefs.server_id,
-        required_episode_id,
-    );
-    let cached_stream = || {
+    let verified_reference = || {
+        episode_hint.and_then(|hint| {
+            cache.resolve_episode_reference(
+                provider,
+                query,
+                episode_number,
+                required_episode_id,
+                hint,
+            )
+        })
+    };
+    let make_stream_key = |reference: Option<&(AnimeMatch, ExtensionEpisode)>| {
+        format!(
+            "{}:s={}:quality={:?}:server={:?}:episode_id={:?}",
+            ExtensionCacheKey::stream(
+                &provider.manifest.id,
+                &provider.manifest.version,
+                al_id,
+                episode_number,
+                prefs.audio,
+                &provider.settings_json,
+            ),
+            query.season.unwrap_or(0),
+            prefs.preferred_quality,
+            prefs.server_id,
+            required_episode_id.or_else(|| reference.map(|(_, episode)| episode.id.as_str())),
+        )
+    };
+    let cached_stream = |reference: Option<&(AnimeMatch, ExtensionEpisode)>, stream_key: &str| {
         if force_refresh {
             return None;
         }
-        let matched = cached_mapping(provider, query, cache)?;
-        Some((matched, cache.get_streams(&stream_key)?))
+        let sources = cache.get_streams(stream_key)?;
+        let matched = reference
+            .map(|(matched, _)| matched.clone())
+            .or_else(|| cached_mapping(provider, query, cache))?;
+        Some((matched, sources))
     };
-    if let Some((matched, sources)) = cached_stream() {
+    let reference = verified_reference();
+    if let Some((matched, sources)) =
+        cached_stream(reference.as_ref(), &make_stream_key(reference.as_ref()))
+    {
+        latency::add(Metric::StreamsHit, 1);
         return Ok((matched, sources, true));
     }
 
@@ -408,49 +443,60 @@ pub async fn resolve_single_provider_streams(
         .await?;
     let started = Instant::now();
 
-    // A compatible result may have arrived while this request was waiting for
-    // the same provider's worker.
-    if let Some((matched, sources)) = cached_stream() {
+    // A refresh or equivalent lookup may have completed while this request was
+    // waiting for the same provider's worker.
+    let reference = verified_reference();
+    let stream_key = make_stream_key(reference.as_ref());
+    if let Some((matched, sources)) = cached_stream(reference.as_ref(), &stream_key) {
+        latency::add(Metric::StreamsHit, 1);
         return Ok((matched, sources, true));
     }
-    let (resolved_match, episodes) = load_provider_episodes(
-        provider,
-        query,
-        runtime,
-        cache,
-        &permit,
-        cancel.clone(),
-        per_provider_timeout,
-    )
-    .await?;
+    let (resolved_match, target_ep) = if let Some(reference) = reference {
+        latency::add(Metric::MappingHit, 1);
+        latency::add(Metric::EpisodesHit, 1);
+        reference
+    } else {
+        let (resolved_match, episodes) = load_provider_episodes(
+            provider,
+            query,
+            runtime,
+            cache,
+            &permit,
+            cancel.clone(),
+            per_provider_timeout,
+            false,
+        )
+        .await?;
 
-    let single_feature = episode_number == 1
-        && episodes.len() == 1
-        && query.format.as_deref().is_some_and(|format| {
-            ["MOVIE", "OVA", "ONA", "SPECIAL"]
-                .iter()
-                .any(|single| single.eq_ignore_ascii_case(format))
+        let single_feature = episode_number == 1
+            && episodes.len() == 1
+            && query.format.as_deref().is_some_and(|format| {
+                ["MOVIE", "OVA", "ONA", "SPECIAL"]
+                    .iter()
+                    .any(|single| single.eq_ignore_ascii_case(format))
+            });
+        let mut matches = episodes.into_iter().filter(|episode| {
+            (episode.number == episode_number || (single_feature && episode.number == 0))
+                && required_episode_id.is_none_or(|id| id == episode.id)
         });
-    let mut matches = episodes.into_iter().filter(|episode| {
-        (episode.number == episode_number || (single_feature && episode.number == 0))
-            && required_episode_id.is_none_or(|id| id == episode.id)
-    });
-    let target_ep = matches
-        .next()
-        .ok_or_else(|| ExtensionError::EpisodeUnavailable {
-            detail: format!(
-                "Episode {episode_number} is unavailable on {}",
-                provider.manifest.name
-            ),
-        })?;
-    if matches.next().is_some() {
-        return Err(ExtensionError::EpisodeUnavailable {
-            detail: format!(
-                "Episode {episode_number} is ambiguous on {}",
-                provider.manifest.name
-            ),
-        });
-    }
+        let target_ep = matches
+            .next()
+            .ok_or_else(|| ExtensionError::EpisodeUnavailable {
+                detail: format!(
+                    "Episode {episode_number} is unavailable on {}",
+                    provider.manifest.name
+                ),
+            })?;
+        if matches.next().is_some() {
+            return Err(ExtensionError::EpisodeUnavailable {
+                detail: format!(
+                    "Episode {episode_number} is ambiguous on {}",
+                    provider.manifest.name
+                ),
+            });
+        }
+        (resolved_match, target_ep)
+    };
     if prefs.audio == AudioVariant::Sub && !target_ep.has_sub {
         return Err(ExtensionError::AudioUnavailable {
             detail: format!("SUB is unavailable on {}", provider.manifest.name),
@@ -515,6 +561,7 @@ pub async fn discover_sources_progressive(
     query: AnimeQuery,
     episode_number: u32,
     required_episode_id: Option<&str>,
+    episode_hint: Option<&EpisodeLookupHint>,
     force_refresh: bool,
     prefs: StreamPreferences,
     runtime: Arc<ExtensionRuntimeHost>,
@@ -525,9 +572,11 @@ pub async fn discover_sources_progressive(
     cancel: CancelHandle,
     per_provider_timeout: Duration,
     allow_loopback_tests: bool,
+    trace_id: u64,
     report: Option<&(dyn Fn(DiscoveryUpdate) + Send + Sync)>,
 ) -> DiscoveryResult {
     let started = Instant::now();
+    let deadline = tokio::time::Instant::now() + per_provider_timeout;
     let winner_key = query
         .anilist_id
         .map(|id| ExtensionCacheKey::winner(id, prefs.audio));
@@ -563,23 +612,36 @@ pub async fn discover_sources_progressive(
                     ),
                 })
             } else {
-                resolve_single_provider_streams(
-                    &provider,
-                    query,
-                    episode_number,
-                    required_episode_id,
-                    force_refresh,
-                    prefs,
-                    runtime,
-                    cache,
-                    network,
-                    scheduler,
-                    priority,
-                    cancel,
-                    per_provider_timeout,
-                    allow_loopback_tests,
+                tokio::time::timeout_at(
+                    deadline,
+                    latency::measure(
+                        trace_id,
+                        "streams",
+                        resolve_single_provider_streams(
+                            &provider,
+                            query,
+                            episode_number,
+                            required_episode_id,
+                            force_refresh,
+                            prefs,
+                            runtime,
+                            cache,
+                            episode_hint,
+                            network,
+                            scheduler,
+                            priority,
+                            cancel,
+                            per_provider_timeout,
+                            allow_loopback_tests,
+                        ),
+                    ),
                 )
                 .await
+                .unwrap_or_else(|_| {
+                    Err(ExtensionError::Timeout {
+                        detail: "Provider source lookup exceeded its deadline".to_owned(),
+                    })
+                })
             };
             let latency_ms = started.elapsed().as_millis() as u64;
             let (matched, sources, error_kind, error_message) = match result {

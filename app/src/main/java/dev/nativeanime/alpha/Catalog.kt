@@ -144,6 +144,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -379,6 +380,9 @@ internal fun CatalogApp(playback: PlaybackSessionModel) {
                         if (activeDetailsId != null) {
                             if (catalogReady) DetailsScreen(
                                 id = activeDetailsId.toUInt(),
+                                summary = sequenceOf(
+                                    home?.trending?.media.orEmpty(), home?.seasonal?.media.orEmpty(), search.rows,
+                                ).flatten().firstOrNull { it.id.toLong() == activeDetailsId },
                                 token = artworkToken,
                                 onArtworkError = reportArtworkError,
                                 startWatching = watchFromHome,
@@ -2265,9 +2269,31 @@ private fun SearchField(
 }
 
 @OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3ExpressiveApi::class)
+private fun AnimeSummary.episodeIdentity(): Details? {
+    val releaseDate = startDate ?: uniffi.native_anime_core.ReleaseDate(seasonYear, null, null)
+    if (format.isNullOrBlank() || status.isNullOrBlank() || status == "NOT_YET_RELEASED" ||
+        (seasonYear == null && releaseDate.year == null) ||
+        listOf(title.english, title.romaji, title.native).all { it.isNullOrBlank() }
+    ) return null
+    return Details(
+        id = id, title = title, synonyms = emptyList(), description = null,
+        format = format, status = status, duration = duration, season = null, seasonYear = seasonYear,
+        genres = genres, studios = emptyList(), episodes = episodes, averageScore = averageScore,
+        startDate = releaseDate, coverImage = coverImage, bannerImage = bannerImage,
+        trailer = null, nextAiringEpisode = null, related = emptyList(), hasPrequel = false,
+    )
+}
+
+private fun Details.matchesEpisodeIdentity(seed: Details): Boolean =
+    id == seed.id && title == seed.title && format == seed.format &&
+        status == seed.status &&
+        (seasonYear ?: startDate.year) == (seed.seasonYear ?: seed.startDate.year) &&
+        ProviderCatalog.isMovieOrSingleFormat(this, null) == ProviderCatalog.isMovieOrSingleFormat(seed, null)
+
 @Composable
 private fun DetailsScreen(
     id: UInt,
+    summary: AnimeSummary?,
     token: String,
     onArtworkError: (CatalogException) -> Unit,
     startWatching: Boolean,
@@ -2287,6 +2313,8 @@ private fun DetailsScreen(
     val uriHandler = LocalUriHandler.current
     val scope = rememberCoroutineScope()
 
+    val episodeIdentity = remember(id) { summary?.takeIf { it.id == id }?.episodeIdentity() }
+    val latency = remember(id) { StartupLatency.begin() }
     var details by remember(id) { mutableStateOf<Details?>(null) }
     var retry by remember(id) { mutableIntStateOf(0) }
     var error by remember(id) { mutableStateOf(false) }
@@ -2309,8 +2337,17 @@ private fun DetailsScreen(
 
     LaunchedEffect(id, retry) {
         error = false
-        details = catalogCall { loadAnime(id) }
-        error = details == null
+        val full = catalogCall { loadAnime(id) }?.takeIf { it.id == id }
+        if (full != null && episodeIdentity != null && !full.matchesEpisodeIdentity(episodeIdentity)) {
+            availability = ProviderAnimeAvailability(
+                status = PlaybackAvailabilityStatus.Loading,
+                statusMessage = "Checking episode availability…",
+            )
+            showingCachedEpisodes = false
+        }
+        details = full
+        if (full != null) latency.mark("metadata")
+        error = full == null
     }
 
     LaunchedEffect(details, token, cacheClearEpoch) {
@@ -2326,28 +2363,70 @@ private fun DetailsScreen(
     }
 
     LaunchedEffect(id) {
+        latency.increment("episode-initial-lookups")
         if (availability.episodes.isEmpty()) {
+            val cacheStarted = android.os.SystemClock.elapsedRealtime()
+            latency.increment("episode-disk-lookups")
             ProviderCatalog.cachedEpisodeCatalog(context, id)?.let { cached ->
                 if (availability.status == PlaybackAvailabilityStatus.Loading ||
                     availability.status == PlaybackAvailabilityStatus.RetryableError
                 ) {
                     availability = cached
                     showingCachedEpisodes = true
+                    latency.increment("episode-disk-hits")
                 }
             }
+            latency.span("episode-disk-cache", cacheStarted)
+        } else {
+            latency.increment("episode-memory-hits")
         }
     }
 
-    LaunchedEffect(details, providerRetry) {
-        val anime = details ?: return@LaunchedEffect
-        val refreshed = ProviderCatalog.loadAnimeAvailability(context, anime, refresh = providerRetry > 0)
-        val previous = availability
-        availability = ProviderCatalog.preserveStaleEpisodes(previous, refreshed)
-        showingCachedEpisodes = availability === previous && previous.episodes.isNotEmpty()
+    LaunchedEffect(id, retry, providerRetry, cacheClearEpoch) {
+        suspend fun fullMetadata(): Details? =
+            snapshotFlow { details to error }.first { (loaded, failed) -> loaded != null || failed }.first
+
+        fun publish(refreshed: ProviderAnimeAvailability) {
+            val previous = availability
+            availability = ProviderCatalog.preserveStaleEpisodes(previous, refreshed)
+            showingCachedEpisodes = availability === previous && previous.episodes.isNotEmpty()
+        }
+
+        val seed = episodeIdentity.takeIf { providerRetry == 0 && details == null && retry == 0 }
+        if (seed != null) {
+            val early = ProviderCatalog.loadAnimeAvailability(context, seed, traceId = latency.id.toULong())
+            val ready = details
+            if (early.episodes.isNotEmpty() && (ready == null || ready.matchesEpisodeIdentity(seed))) {
+                publish(early)
+            }
+            val full = fullMetadata() ?: return@LaunchedEffect
+            if (!full.matchesEpisodeIdentity(seed)) {
+                availability = ProviderAnimeAvailability(
+                    status = PlaybackAvailabilityStatus.Loading,
+                    statusMessage = "Checking episode availability…",
+                )
+                showingCachedEpisodes = false
+            }
+            val identityChanged = !full.matchesEpisodeIdentity(seed)
+            val additionalHints = early.episodes.isEmpty() && early.hasEnabledExtensions &&
+                early.status != PlaybackAvailabilityStatus.RetryableError &&
+                ProviderCatalog.buildTitleHints(full) != ProviderCatalog.buildTitleHints(seed)
+            if (identityChanged || additionalHints) {
+                publish(ProviderCatalog.loadAnimeAvailability(context, full, refresh = true, traceId = latency.id.toULong()))
+            } else if (early.episodes.isEmpty()) {
+                publish(early)
+            }
+        } else {
+            val full = fullMetadata() ?: return@LaunchedEffect
+            publish(ProviderCatalog.loadAnimeAvailability(context, full, refresh = providerRetry > 0, traceId = latency.id.toULong()))
+        }
         completedProviderRetry = providerRetry
     }
 
-    val anime = details
+    val anime = details ?: episodeIdentity?.takeIf { availability.episodes.isNotEmpty() }
+    LaunchedEffect(anime != null, availability.episodes.isNotEmpty()) {
+        if (anime != null && availability.episodes.isNotEmpty()) latency.mark("TTFE")
+    }
     if (anime == null) {
         Column(
             Modifier
@@ -2473,6 +2552,7 @@ private fun DetailsScreen(
 
     var autoOpened by rememberSaveable(id.toLong(), startWatching, initialEpisodeKey) { mutableStateOf(false) }
     LaunchedEffect(
+        details != null,
         startWatching,
         initialEpisodeKey,
         availability.status,
@@ -2480,7 +2560,9 @@ private fun DetailsScreen(
         resumeLoaded,
         latestResume?.episodeKey,
     ) {
-        if (startWatching && !autoOpened && availability.status != PlaybackAvailabilityStatus.Loading && resumeLoaded) {
+        if (details != null && startWatching && !autoOpened &&
+            availability.status != PlaybackAvailabilityStatus.Loading && resumeLoaded
+        ) {
             autoOpened = true
             requestEpisodePlayback(initialEpisodeKey ?: latestResume?.episodeKey)
         }
