@@ -317,6 +317,16 @@ jobs:
           scripts/make-playback-fixtures.sh
           ./gradlew --no-daemon -PnativeAbi=x86_64 :app:assembleSmoke
           scripts/verify-apk.sh app/build/outputs/apk/smoke/app-smoke.apk x86_64
+      - name: Assemble the settings performance baseline
+        if: github.ref == 'refs/heads/feat/native-material-expressive'
+        run: |
+          baseline=7b070c42787849b028a991ecb3b448e554cf9e40
+          git fetch --depth=1 origin "$baseline"
+          git worktree add --detach "$RUNNER_TEMP/still-baseline" "$baseline"
+          mkdir -p "$RUNNER_TEMP/still-baseline/app/build/generated"
+          cp -a app/build/generated/native "$RUNNER_TEMP/still-baseline/app/build/generated/"
+          cd "$RUNNER_TEMP/still-baseline"
+          ./gradlew --no-daemon -PnativeAbi=x86_64 :app:assembleDebug
       - name: Make room for the emulator data partition
         run: |
           # The installed test APK is the only build output the emulator needs.
@@ -343,6 +353,7 @@ jobs:
           emulator-boot-timeout: 300
           script: |
             ./gradlew --no-daemon -PnativeAbi=x86_64 :app:connectedDebugAndroidTest
+            if [ "$GITHUB_REF" = refs/heads/feat/native-material-expressive ]; then scripts/profile-expressive-settings.sh "$RUNNER_TEMP/still-baseline/app/build/outputs/apk/debug/app-debug.apk" app/build/outputs/apk/debug/app-debug.apk artifacts/emulator-smoke; fi
             scripts/smoke-android.sh app/build/outputs/apk/smoke/app-smoke.apk artifacts/emulator-smoke "$RUN_CATALOG_SMOKE"
       - name: Preserve emulator screens and recordings
         if: always()
