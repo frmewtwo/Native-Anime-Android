@@ -266,7 +266,7 @@ internal class PlaybackDiagnosticBuffer(private val maxEntries: Int = 20) {
         private val secretHeaderRegex = Regex("(?i)(authorization|cookie|proxy-authorization|x-api-key|x-auth-token)\\s*[:=]\\s*[^\\s,;]+")
         private val querySecretRegex = Regex("(?i)([?&](?:token|sig|signature|key|auth|expires|policy|hdnts|cookie)=)[^&\\s]+")
 
-        @OptIn(UnstableApi::class)
+        @androidx.annotation.OptIn(UnstableApi::class)
         fun classifyResourceType(dataType: Int, trackType: Int): String = when {
             trackType == C.TRACK_TYPE_TEXT -> "subtitle"
             dataType == C.DATA_TYPE_MANIFEST -> "manifest"
