@@ -273,7 +273,7 @@ ensure_controls() {
 }
 
 # Confirm the emulator actually displays moving, colored pixels from the synthetic fixture.
-# Crop to the central video area and sample RGB to exclude the timeline and system bars.
+# The portrait frame starts below its header. Sample inside the picture on either orientation.
 verify_video_motion() {
     engine=$1
     for frame in 1 2 3; do
@@ -282,7 +282,7 @@ verify_video_motion() {
             cp "$scratch/$frame.png" "$evidence/$engine-motion-$frame.png"
         fi
         ffmpeg -nostdin -hide_banner -loglevel error -y -i "$scratch/$frame.png" \
-            -vf 'crop=iw*0.56:min(ih*0.25\,iw*0.25),scale=96:54' \
+            -vf 'crop=iw*0.56:min(ih*0.25\,iw*0.25):(iw-ow)/2:if(gt(ih\,iw)\,iw*0.28\,(ih-oh)/2),scale=96:54' \
             -frames:v 1 -c:v rawvideo -threads:v 1 -pix_fmt rgb24 -f rawvideo "$scratch/$frame.rgb"
         sleep 0.35
     done
@@ -366,13 +366,13 @@ prepare_count() {
 before_prepares=$(prepare_count)
 test "$before_prepares" -eq 1
 for rotation in 1 2; do
-    ensure_controls 'content-desc="Fullscreen"'
-    tap_text Fullscreen
+    ensure_controls 'text="Landscape cinema"'
+    tap_text 'Landscape cinema'
     ensure_controls 'content-desc="Exit fullscreen"'
     wait_for_text 'Synthetic episode 1'
     if [ "$rotation" -eq 1 ]; then capture player-landscape; fi
     tap_text 'Exit fullscreen'
-    ensure_controls 'content-desc="Fullscreen"'
+    ensure_controls 'text="Landscape cinema"'
     ensure_controls 'content-desc="Play"'
     test "$(playback_position)" = "$before_rotation"
 done
