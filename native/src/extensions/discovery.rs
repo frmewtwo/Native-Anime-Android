@@ -120,7 +120,8 @@ pub fn validate_and_filter_sources(
         let mut dropped_subs = 0usize;
         let mut last_drop_reason = "";
         for sub in item.subtitles {
-            match crate::extensions::security::validate_subtitle_url(&sub.url, allow_loopback_tests) {
+            match crate::extensions::security::validate_subtitle_url(&sub.url, allow_loopback_tests)
+            {
                 Ok(_) => safe_subs.push(sub),
                 Err(err) => {
                     dropped_subs += 1;

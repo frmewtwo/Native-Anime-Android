@@ -525,7 +525,9 @@ mod tests {
         assert!(validate_media_url("https://site.example.com/embed/12345", false).is_err());
         assert!(validate_media_url("https://site.example.com/watch.html", false).is_err());
         assert!(validate_media_url("javascript:alert(1)", false).is_err());
-        assert!(validate_subtitle_url("https://subs.example.com/embed/caption?id=1", false).is_ok());
+        assert!(
+            validate_subtitle_url("https://subs.example.com/embed/caption?id=1", false).is_ok()
+        );
         assert!(validate_subtitle_url("https://subs.example.com/subtitle.php?id=1", false).is_ok());
         assert!(validate_subtitle_url("http://subs.example.com/en.vtt", false).is_err());
         assert!(validate_subtitle_url("https://user:pass@subs.example.com/en.vtt", false).is_err());

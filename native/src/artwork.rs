@@ -905,10 +905,7 @@ fn is_tmdb_v3_api_key(token: &str) -> bool {
     trimmed.len() == 32 && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn attach_tmdb_auth(
-    request: reqwest::RequestBuilder,
-    token: &str,
-) -> reqwest::RequestBuilder {
+fn attach_tmdb_auth(request: reqwest::RequestBuilder, token: &str) -> reqwest::RequestBuilder {
     let trimmed = token.trim();
     if is_tmdb_v3_api_key(trimmed) {
         request.query(&[("api_key", trimmed)])
@@ -959,7 +956,9 @@ mod tests {
     fn detects_tmdb_v3_api_key_vs_v4_bearer_token() {
         assert!(is_tmdb_v3_api_key("0123456789abcdef0123456789abcdef"));
         assert!(is_tmdb_v3_api_key("  0123456789ABCDEF0123456789abcdef  "));
-        assert!(!is_tmdb_v3_api_key("eyJhbGciOiJIUzI1NiJ9.payload.signature"));
+        assert!(!is_tmdb_v3_api_key(
+            "eyJhbGciOiJIUzI1NiJ9.payload.signature"
+        ));
         assert!(!is_tmdb_v3_api_key("too-short"));
         assert!(!is_tmdb_v3_api_key("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"));
     }
