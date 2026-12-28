@@ -66,7 +66,7 @@ internal val alphaInk = StillPalette.DefaultDark.ink
 internal val alphaMuted = StillPalette.DefaultDark.muted
 internal val alphaAccent = StillPalette.DefaultDark.accent
 internal val alphaOnAccent = StillPalette.DefaultDark.onAccent
-private val navigationShape = RoundedCornerShape(percent = 50)
+private val navigationShape = RoundedCornerShape(34.dp)
 
 internal enum class CatalogTab(val label: String, val icon: AlphaIcon) {
     Home("Home", AlphaIcon.Home),
@@ -181,7 +181,7 @@ internal fun AlphaNavigation(
         modifier = modifier
             .widthIn(min = 264.dp, max = 360.dp)
             .fillMaxWidth()
-            .heightIn(min = 56.dp)
+            .heightIn(min = 60.dp)
             .onSizeChanged { onMeasuredHeight(it.height) }
             .shadow(
                 elevation = if (palette.isDark) 6.dp else 8.dp,

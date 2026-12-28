@@ -205,6 +205,11 @@ internal fun CatalogApp(playback: PlaybackSessionModel) {
     var catalogReady by remember { mutableStateOf(false) }
     var tabHistory by rememberSaveable { mutableStateOf(arrayListOf(CatalogTab.Home.name)) }
     val tab = CatalogTab.valueOf(tabHistory.last())
+    val selectTab: (CatalogTab) -> Unit = { selected ->
+        if (selected != tab) {
+            tabHistory = ArrayList(tabHistory.filterNot { it == selected.name } + selected.name)
+        }
+    }
     var animeId by rememberSaveable { mutableStateOf<Long?>(null) }
     var watchFromHome by rememberSaveable { mutableStateOf(false) }
     var watchEpisodeFromHome by rememberSaveable { mutableStateOf<String?>(null) }
@@ -329,11 +334,7 @@ internal fun CatalogApp(playback: PlaybackSessionModel) {
                 blur = themeConfig.blurEnabled,
                 animeId = animeId,
                 tab = tab,
-                select = { selected ->
-                    if (selected != tab) {
-                        tabHistory = ArrayList(tabHistory.filterNot { it == selected.name } + selected.name)
-                    }
-                },
+                select = selectTab,
             ) {
                 val detailsId = animeId
                 val backTransformModifier = if (effectiveMotion && predictiveProgress > 0f) {
@@ -401,6 +402,7 @@ internal fun CatalogApp(playback: PlaybackSessionModel) {
                                     cacheClearEpoch = cacheClearEpoch,
                                     posters = posters,
                                     state = homeListState,
+                                    onSearch = { selectTab(CatalogTab.Search) },
                                     watch = { id, episodeKey ->
                                         watchFromHome = true
                                         watchEpisodeFromHome = episodeKey
@@ -703,6 +705,7 @@ private fun HomeScreen(
     cacheClearEpoch: Long,
     posters: VisiblePosters,
     state: LazyListState,
+    onSearch: () -> Unit,
     watch: (UInt, String?) -> Unit,
     open: (UInt) -> Unit,
 ) {
@@ -761,6 +764,7 @@ private fun HomeScreen(
                     posters = posters,
                     progressVersion = progressVersion,
                     onRefresh = retry,
+                    onSearch = onSearch,
                     watch = watch,
                     open = open,
                 )
@@ -817,6 +821,7 @@ private fun HomeHeroShowcase(
     posters: VisiblePosters,
     progressVersion: Long,
     onRefresh: () -> Unit,
+    onSearch: () -> Unit,
     watch: (UInt, String?) -> Unit,
     open: (UInt) -> Unit,
 ) {
@@ -830,7 +835,7 @@ private fun HomeHeroShowcase(
     val heroHeight = if (isLandscape) {
         (screen.screenHeightDp * 0.72f).dp.coerceIn(260.dp, 360.dp)
     } else {
-        (screen.screenHeightDp * 0.58f).dp.coerceIn(420.dp, 560.dp)
+        (screen.screenHeightDp * 0.58f).dp.coerceIn(405.dp, 490.dp)
     }
 
     val enhancements = remember(token, cacheClearEpoch) { mutableStateMapOf<UInt, Artwork>() }
@@ -854,6 +859,7 @@ private fun HomeHeroShowcase(
                 HomeBrandHeader(
                     refreshing = loading,
                     onRefresh = onRefresh,
+                    onSearch = onSearch,
                     modifier = Modifier
                         .fillMaxWidth()
                         .statusBarsPadding()
@@ -962,13 +968,8 @@ private fun HomeHeroShowcase(
             val safeBanner = item.bannerImage?.takeIf { !bannerFailed && it.startsWith("https://") }
             val cover = item.coverImage?.best()
             val backdrop = enhancements[item.id]?.backdrop
-            // Prefer tall cover artwork on portrait phones to avoid cropping landscape banners to empty sky.
-            val primaryArt = if (isLandscape) {
-                safeBanner ?: cover
-            } else {
-                cover ?: safeBanner
-            }
-            val enhancementArt = if (isLandscape) backdrop else null
+            val primaryArt = safeBanner ?: cover
+            val enhancementArt = backdrop
             if (primaryArt == null && enhancementArt == null) {
                 Box(
                     Modifier
@@ -988,11 +989,7 @@ private fun HomeHeroShowcase(
                     baseScale = ContentScale.Crop,
                     baseAlignment = Alignment.TopCenter,
                     onBaseError = {
-                        if (!isLandscape && cover != null) {
-                            // no-op; fallback already handled by AsyncImage
-                        } else if (safeBanner != null) {
-                            failedBanners[item.id] = true
-                        }
+                        if (safeBanner != null) failedBanners[item.id] = true
                     },
                 )
             }
@@ -1018,6 +1015,7 @@ private fun HomeHeroShowcase(
         HomeBrandHeader(
             refreshing = loading,
             onRefresh = onRefresh,
+            onSearch = onSearch,
             modifier = Modifier
                 .fillMaxWidth()
                 .statusBarsPadding()
@@ -1026,13 +1024,13 @@ private fun HomeHeroShowcase(
                 .align(Alignment.TopStart),
         )
 
-        // Zangetsu-inspired centered lower hero cluster: logo/title, compact metadata, actions, pagination dots.
+        // Anchor the title, metadata and actions at the lower start of the artwork.
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .align(Alignment.BottomCenter)
-                .padding(start = 24.dp, end = 24.dp, bottom = 14.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
+                .align(Alignment.BottomStart)
+                .padding(start = 20.dp, end = 20.dp, bottom = 14.dp),
+            horizontalAlignment = Alignment.Start,
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             AnimatedContent(
@@ -1054,23 +1052,24 @@ private fun HomeHeroShowcase(
                 )
                 Column(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalAlignment = Alignment.CenterHorizontally,
+                    horizontalAlignment = Alignment.Start,
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     HeroTitle(
                         title = featured.title.display(),
                         logo = enhancements[featured.id]?.logo,
                         logoModifier = Modifier.fillMaxWidth(.72f).height(62.dp),
-                        contentAlignment = Alignment.Center,
+                        contentAlignment = Alignment.CenterStart,
                     ) { title ->
                         BasicText(
                             text = title,
                             style = TextStyle(
                                 color = palette.ink,
-                                fontSize = if (isLandscape) 24.sp else 28.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                textAlign = TextAlign.Center,
-                                lineHeight = if (isLandscape) 28.sp else 33.sp,
+                                fontSize = if (isLandscape) 36.sp else 41.sp,
+                                fontFamily = StillTitleFont,
+                                fontWeight = FontWeight.ExtraBold,
+                                letterSpacing = (-1.2).sp,
+                                lineHeight = if (isLandscape) 38.sp else 44.sp,
                             ),
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
@@ -1082,7 +1081,6 @@ private fun HomeHeroShowcase(
                             style = TextStyle(
                                 color = palette.muted,
                                 fontSize = 13.sp,
-                                textAlign = TextAlign.Center,
                             ),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -1093,7 +1091,7 @@ private fun HomeHeroShowcase(
 
             val canWatch = activeFeatured.status?.equals("NOT_YET_RELEASED", ignoreCase = true) != true
             Row(
-                horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 if (canWatch) {
@@ -1117,7 +1115,7 @@ private fun HomeHeroShowcase(
 
             if (featuredList.size > 1) {
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(0.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     repeat(featuredList.size) { index ->
@@ -1128,20 +1126,21 @@ private fun HomeHeroShowcase(
                             label = "Hero indicator width",
                         )
                         Box(
-                            Modifier
-                                .height(6.dp)
-                                .width(dotWidth)
-                                .clip(CircleShape)
-                                .background(if (active) palette.accent else palette.subtle.copy(alpha = 0.55f))
+                            Modifier.size(48.dp)
+                                .semantics { contentDescription = "Featured title ${index + 1}" }
                                 .clickable(role = Role.Tab) {
                                     if (safeIndex != index) {
-                                        if (hapticsEnabled) {
-                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        }
+                                        if (hapticsEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                         activeIndex = index
                                     }
                                 },
-                        )
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Box(
+                                Modifier.size(dotWidth, 5.dp).clip(CircleShape)
+                                    .background(if (active) palette.accent else palette.subtle.copy(alpha = 0.55f)),
+                            )
+                        }
                     }
                 }
             }
@@ -1154,6 +1153,7 @@ private fun HomeHeroShowcase(
 private fun HomeBrandHeader(
     refreshing: Boolean,
     onRefresh: () -> Unit,
+    onSearch: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalStillPalette.current
@@ -1171,22 +1171,35 @@ private fun HomeBrandHeader(
                 text = "still.",
                 style = TextStyle(
                     color = Color(0xFFF2F4F1),
-                    fontSize = 24.sp,
-                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 27.sp,
+                    fontFamily = StillTitleFont,
+                    fontWeight = FontWeight.ExtraBold,
                 ),
             )
         }
-        StillIconButton(
-            description = "Refresh home",
-            onClick = onRefresh,
-            size = 38.dp,
-            containerColor = palette.surface.copy(alpha = 0.72f),
-            haptic = true,
-        ) {
-            if (refreshing) {
-                LoadingIndicator(modifier = Modifier.size(18.dp), color = palette.accent)
-            } else {
-                StillIcon(AlphaIcon.Refresh, palette.ink, Modifier.size(18.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+            StillIconButton(
+                description = "Refresh home",
+                onClick = onRefresh,
+                size = 36.dp,
+                border = false,
+                containerColor = palette.surface.copy(alpha = 0.72f),
+                haptic = true,
+            ) {
+                if (refreshing) {
+                    LoadingIndicator(modifier = Modifier.size(18.dp), color = palette.accent)
+                } else {
+                    StillIcon(AlphaIcon.Refresh, Color.White, Modifier.size(17.dp))
+                }
+            }
+            StillIconButton(
+                description = "Search anime",
+                onClick = onSearch,
+                size = 44.dp,
+                border = false,
+                containerColor = palette.surface.copy(alpha = 0.82f),
+            ) {
+                StillIcon(AlphaIcon.Search, Color.White, Modifier.size(20.dp))
             }
         }
     }
@@ -1243,9 +1256,8 @@ private fun ContinueWatchingShelf(
                         Modifier
                             .fillMaxWidth()
                             .height(137.dp)
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(palette.surfaceHigh)
-                            .border(1.dp, palette.border, RoundedCornerShape(14.dp)),
+                            .clip(RoundedCornerShape(22.dp))
+                            .background(palette.surfaceHigh),
                     ) {
                         if (artUrl != null) {
                             AsyncImage(
@@ -1283,14 +1295,14 @@ private fun ContinueWatchingShelf(
                         }
                         Box(
                             Modifier
-                                .align(Alignment.Center)
+                                .align(Alignment.BottomStart)
+                                .padding(10.dp)
                                 .size(38.dp)
                                 .clip(CircleShape)
-                                .background(Color(0xB8090D0F))
-                                .border(1.dp, Color.White.copy(alpha = 0.25f), CircleShape),
+                                .background(palette.accent),
                             contentAlignment = Alignment.Center,
                         ) {
-                            StillIcon(AlphaIcon.Play, Color.White, Modifier.size(18.dp))
+                            StillIcon(AlphaIcon.Play, palette.onAccent, Modifier.size(18.dp))
                         }
                         if (progress > 0f) {
                             Box(
@@ -1330,7 +1342,7 @@ private fun ContinueWatchingShelf(
                         if (entry.animeId != null) {
                             Box(
                                 Modifier
-                                    .size(30.dp)
+                                    .size(48.dp)
                                     .clip(CircleShape)
                                     .clickable(role = Role.Button) { onDetails(entry) }
                                     .semantics { contentDescription = "Details" },
