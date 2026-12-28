@@ -1,5 +1,5 @@
-#!/usr/bin/env bash
-set -euo pipefail
+#!/bin/sh
+set -eu
 
 project=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 abi=${1:-arm64-v8a}
@@ -15,7 +15,7 @@ asset_dir="$project/app/build/generated/native/assets/mpv"
 mkdir -p "$work/lib" "$work/include/mpv" "$work/include/libavcodec" "$output" "$asset_dir"
 
 download() {
-    local url=$1 checksum=$2 file=$3
+    url=$1 checksum=$2 file=$3
     if ! printf '%s  %s\n' "$checksum" "$file" | sha256sum -c --status; then
         curl -fsSL --retry 3 -o "$file.tmp" "$url"
         printf '%s  %s\n' "$checksum" "$file.tmp" | sha256sum -c

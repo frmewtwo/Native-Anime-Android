@@ -63,7 +63,9 @@ internal class PlaybackSession(
     private var openJob: Job? = null
     private var discoveryJob: Job? = null
     private var prefetchJob: Job? = null
-    private var prefetchedEpisodeKey: String? = null
+    private var prefetchAttemptKey: String? = null
+    var prefetchedEpisodeKey by mutableStateOf<String?>(null)
+        private set
     @Volatile private var subtitleDelayUs = 0L
     private var loadGeneration = 0
     private var playbackPrefs = StillPlaybackPreferences()
@@ -98,7 +100,7 @@ internal class PlaybackSession(
     var media3Player by mutableStateOf<ExoPlayer?>(null)
         private set
     var videoView: PlayerView? = null
-    var subtitleShadowView: androidx.media3.ui.SubtitleView? = null
+    var renderSubtitleCues: ((List<androidx.media3.common.text.Cue>) -> Unit)? = null
     var availableSources by mutableStateOf<List<ExtensionSourceOption>>(emptyList())
         private set
     var selectedSourceId by mutableStateOf<String?>(null)
@@ -162,8 +164,8 @@ internal class PlaybackSession(
         val duration = active.snapshot.durationMs
         if (duration <= 0 || active.positionMs.longValue < duration * 0.85) return
         val next = request.episodes.getOrNull(index + 1) ?: return
-        if (next.extensionProviderId == null || prefetchedEpisodeKey == next.key) return
-        prefetchedEpisodeKey = next.key
+        if (next.extensionProviderId == null || prefetchAttemptKey == next.key) return
+        prefetchAttemptKey = next.key
         val prefs = playbackPrefs
         prefetchJob = scope.launch {
             try {
@@ -174,9 +176,13 @@ internal class PlaybackSession(
                     audioPreference = prefs.preferredAudio,
                     preferredQuality = prefs.qualityPreference,
                     preferredProviderId = providerPreference,
-                    priority = uniffi.native_anime_core.TaskPriority.LOW,
+                    // Generic LOW tasks are paused while video is playing. NORMAL is
+                    // the lowest lane eligible during playback, below a user's play request.
+                    priority = uniffi.native_anime_core.TaskPriority.NORMAL,
                 )
+                prefetchedEpisodeKey = next.key
             } catch (cancelled: CancellationException) {
+                StillExtensionController.cancelDiscovery("prefetch:${next.key}")
                 throw cancelled
             } catch (_: Exception) {
                 // The foreground request retries normally when the next episode is opened.
@@ -194,6 +200,7 @@ internal class PlaybackSession(
         }
         if (!prefs.autoNext) {
             prefetchJob?.cancel()
+            prefetchAttemptKey = null
             prefetchedEpisodeKey = null
         }
         if (configured) return
@@ -388,6 +395,7 @@ internal class PlaybackSession(
         discoveryJob = null
         prefetchJob?.cancel()
         prefetchJob = null
+        prefetchAttemptKey = null
         prefetchedEpisodeKey = null
         findingSources = false
         val engine = media3Player
@@ -831,7 +839,7 @@ internal class PlaybackSession(
 
                     override fun onCues(cueGroup: CueGroup) {
                         if (media3Player !== engine) return
-                        subtitleShadowView?.setCues(cueGroup.cues)
+                        renderSubtitleCues?.invoke(cueGroup.cues)
                         val count = cueGroup.cues.size
                         if (count > 0) {
                             val firstCue = !media3Transport.snapshot.captionReceived

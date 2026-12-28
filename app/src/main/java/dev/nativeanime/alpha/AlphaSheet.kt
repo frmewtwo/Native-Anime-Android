@@ -21,6 +21,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -55,6 +57,8 @@ import androidx.compose.ui.window.DialogWindowProvider
 import java.util.function.Consumer
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
+
+internal val LocalAlphaSheetDismiss = compositionLocalOf<(() -> Unit)?> { null }
 
 @Composable
 internal fun AlphaSheet(
@@ -310,7 +314,9 @@ internal fun AlphaSheet(
                             .background(palette.sheetHandle, RoundedCornerShape(2.dp)),
                     )
                 }
-                content()
+                CompositionLocalProvider(LocalAlphaSheetDismiss provides ::animateDismiss) {
+                    content()
+                }
             }
         }
     }

@@ -12,6 +12,8 @@ import android.media.AudioManager
 import android.net.Uri
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityManager
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
 import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
@@ -31,8 +33,10 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
@@ -50,6 +54,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.TrackGroup
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
+import androidx.media3.common.text.Cue
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
@@ -60,10 +65,12 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
+import androidx.media3.ui.SubtitleView
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.io.File
+import kotlin.math.roundToInt
 
 internal data class AniKotoEpisodeRef(val seriesId: UInt, val episodeId: UInt)
 
@@ -800,7 +807,7 @@ internal fun PlaybackScreen(session: PlaybackSession, titleLogo: String? = null,
         onDispose { lifecycle.removeObserver(observer) }
     }
 
-    val episodeItems = remember(episodes, savedProgress, safeIndex) {
+    val episodeItems = remember(episodes, savedProgress, safeIndex, prefetchedEpisodeKey) {
         episodes.mapIndexed { idx, ep ->
             val progress = savedProgress[ep.key]
             BrowserEpisodeItem(
@@ -817,6 +824,7 @@ internal fun PlaybackScreen(session: PlaybackSession, titleLogo: String? = null,
                 hasSub = ep.hasSub,
                 hasDub = ep.hasDub,
                 isFixture = ep.key.startsWith("fixture-"),
+                cacheLabel = if (ep.key == prefetchedEpisodeKey) "PREFETCHED" else null,
             )
         }
     }
@@ -970,16 +978,69 @@ internal fun PlaybackScreen(session: PlaybackSession, titleLogo: String? = null,
     }
     val style = playbackPrefs.subtitleStyle
     val fractionalTextSize = SubtitleSizePreset.Medium.fractionalSize * style.fontScale
-    val bottomPadding = style.bottomMargin + if (controlsVisible && !locked) 0.1f else 0f
-    fun configureSubtitleView(view: androidx.media3.ui.SubtitleView, shadow: Boolean = false) {
-        view.setApplyEmbeddedStyles(!style.overrideAssStyles)
-        view.setApplyEmbeddedFontSizes(!style.overrideAssStyles)
-        view.setFractionalTextSize(fractionalTextSize)
-        view.setStyle(if (shadow) style.toCaptionStyleCompat(shadowLayer = true) else captionStyle)
-        view.setBottomPaddingFraction(bottomPadding)
+    var videoHeightPx by remember { mutableIntStateOf(0) }
+    var hudClearancePx by remember { mutableIntStateOf(0) }
+    val clearanceFraction = if (videoHeightPx > 0 && !sourceSheetOpen) {
+        hudClearancePx.toFloat() / videoHeightPx
+    } else {
+        0f
+    }
+    val hudSubtitleLift = animateFloatAsState(
+        targetValue = (clearanceFraction - style.bottomMargin).coerceIn(0f, 0.55f),
+        animationSpec = if (LocalStillMotionEnabled.current) StillMotion.effectsFast else snap(),
+        label = "Subtitle HUD clearance",
+    )
+    LaunchedEffect(activeEngineKind, mpvTransport) {
+        if (activeEngineKind == PlayerEngineKind.LibMpv) {
+            snapshotFlow { (hudSubtitleLift.value * 100f).roundToInt() }
+                .collect(mpvTransport::setSubtitleHudLift)
+        }
+    }
+    val subtitleViews = remember { arrayOfNulls<SubtitleView>(2) }
+    fun renderCues(cues: List<Cue>) {
+        val primary = subtitleViews[0] ?: return
+        val preserveAss = !style.overrideAssStyles && media3Player?.currentTracks?.groups?.any { group ->
+            group.type == C.TRACK_TYPE_TEXT && (0 until group.length).any { index ->
+                val format = group.getTrackFormat(index)
+                val sourceMime = if (format.sampleMimeType == MimeTypes.APPLICATION_MEDIA3_CUES) {
+                    format.codecs
+                } else {
+                    format.sampleMimeType
+                }
+                group.isTrackSelected(index) && sourceMime == MimeTypes.TEXT_SSA
+            }
+        } == true
+        val viewportHeight = primary.height.takeIf { it > 0 } ?: videoHeightPx
+        val lift = if (viewportHeight > 0) hudSubtitleLift.value * videoHeightPx / viewportHeight else 0f
+        val bottomPadding = (style.bottomMargin + lift).coerceAtMost(0.7f)
+        val visibleCues = if (lift <= 0f) cues else cues.map { cue ->
+            // Leave top-authored signs in place. Bottom dialogue can also carry an explicit VTT line.
+            when {
+                cue.text == null || cue.line == Cue.DIMEN_UNSET -> cue
+                cue.lineType == Cue.LINE_TYPE_FRACTION && cue.line >= 0.5f ->
+                    cue.buildUpon().setLine(cue.line.coerceAtMost(1f - bottomPadding), Cue.LINE_TYPE_FRACTION).build()
+                cue.lineType == Cue.LINE_TYPE_NUMBER && cue.line < 0f ->
+                    cue.buildUpon().setLine(Cue.DIMEN_UNSET, Cue.TYPE_UNSET).build()
+                else -> cue
+            }
+        }
+        val both = style.edge == SubtitleEdgePreset.Both
+        subtitleViews.forEachIndexed { index, view ->
+            if (view == null) return@forEachIndexed
+            val shadow = index == 1
+            view.visibility = if (!shadow || both) android.view.View.VISIBLE else android.view.View.GONE
+            if (!shadow || both) {
+                view.setApplyEmbeddedStyles(preserveAss)
+                view.setApplyEmbeddedFontSizes(false)
+                view.setFractionalTextSize(fractionalTextSize)
+                view.setStyle(if (shadow) style.toCaptionStyleCompat(shadowLayer = true) else captionStyle)
+                view.setBottomPaddingFraction(bottomPadding)
+                view.setCues(visibleCues)
+            }
+        }
     }
 
-    Box(Modifier.fillMaxSize().background(Color.Black)) {
+    Box(Modifier.fillMaxSize().background(Color.Black).onSizeChanged { videoHeightPx = it.height }) {
         if (activeEngineKind == PlayerEngineKind.LibMpv) {
             androidx.compose.runtime.key(mpvTransport) {
                 MpvVideoSurface(
@@ -997,16 +1058,16 @@ internal fun PlaybackScreen(session: PlaybackSession, titleLogo: String? = null,
                         videoView = this
                         this.player = media3Player
                         this.resizeMode = resizeMode
-                        subtitleView?.let { subtitles ->
-                            val parent = subtitles.parent as? android.view.ViewGroup
-                            subtitleShadowView = parent?.let {
-                                androidx.media3.ui.SubtitleView(viewContext).also { shadow ->
-                                    shadow.visibility = android.view.View.GONE
-                                    parent.addView(shadow, parent.indexOfChild(subtitles),
+                        subtitleView?.let { stock ->
+                            val parent = stock.parent as? android.view.ViewGroup ?: return@let
+                            stock.visibility = android.view.View.GONE
+                            val insertAt = parent.indexOfChild(stock)
+                            for (layer in 1 downTo 0) {
+                                subtitleViews[layer] = SubtitleView(viewContext).also { view ->
+                                    parent.addView(view, insertAt + 1 + (1 - layer),
                                         android.widget.FrameLayout.LayoutParams(-1, -1))
                                 }
                             }
-                            configureSubtitleView(subtitles)
                         }
                     }
                 },
@@ -1014,21 +1075,15 @@ internal fun PlaybackScreen(session: PlaybackSession, titleLogo: String? = null,
                 update = {
                     if (it.player !== media3Player) it.player = media3Player
                     if (it.resizeMode != resizeMode) it.resizeMode = resizeMode
-                    it.subtitleView?.let { subtitles -> configureSubtitleView(subtitles) }
-                    subtitleShadowView?.let { shadow ->
-                        val drawShadow = style.edge == SubtitleEdgePreset.Both
-                        shadow.visibility = if (drawShadow) android.view.View.VISIBLE else android.view.View.GONE
-                        if (drawShadow) {
-                            configureSubtitleView(shadow, shadow = true)
-                            shadow.setCues(it.player?.currentCues?.cues)
-                        }
-                    }
+                    renderSubtitleCues = ::renderCues
+                    renderCues(it.player?.currentCues?.cues.orEmpty())
                 },
                 onRelease = {
                     it.player = null
                     if (videoView === it) {
                         videoView = null
-                        subtitleShadowView = null
+                        renderSubtitleCues = null
+                        subtitleViews.fill(null)
                     }
                 },
             )
@@ -1139,6 +1194,7 @@ internal fun PlaybackScreen(session: PlaybackSession, titleLogo: String? = null,
             currentSource = availableSources.firstOrNull { it.id == selectedSourceId },
             sourceSheetOpen = sourceSheetOpen,
             onModalChanged = { playerModalOpen = it },
+            onSubtitleClearanceChanged = { hudClearancePx = it },
             onOpenSources = {
                 bumpInteraction()
                 sourceSheetOpen = true

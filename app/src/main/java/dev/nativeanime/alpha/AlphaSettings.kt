@@ -635,7 +635,6 @@ internal fun AlphaSettings(
                     .heightIn(min = 50.dp)
                     .clip(RoundedCornerShape(25.dp))
                     .background(palette.surfaceHigh)
-                    .border(1.dp, palette.border, RoundedCornerShape(25.dp))
                     .padding(horizontal = 16.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -796,6 +795,7 @@ internal fun AlphaSettings(
         },
         blur = themeConfig.blurEnabled,
     ) {
+        val dismissSheet = LocalAlphaSheetDismiss.current
         val sheetScroll = rememberScrollState()
         Column(
             Modifier
@@ -826,11 +826,7 @@ internal fun AlphaSettings(
                 }
                 StillIconButton(
                     description = "Close ${selection.title}",
-                    onClick = {
-                        activePage = null
-                        highlightedPrefKey = null
-                        tokenInput = ""
-                    },
+                    onClick = { dismissSheet?.invoke() },
                     size = 36.dp,
                 ) {
                     StillIcon(AlphaIcon.Close, palette.ink, Modifier.size(17.dp))
@@ -967,8 +963,8 @@ private fun SettingsQuickTiles(
     val mpvAvailable = remember { MpvEngineBridge.isAvailable }
     val engineLabel = when {
         !mpvAvailable || engine == PlayerEnginePreference.Media3 -> "Media3"
-        engine == PlayerEnginePreference.LibMpv -> "libmpv"
-        else -> "Auto · Media3 first"
+        engine == PlayerEnginePreference.LibMpv -> "Spyou-MPV"
+        else -> "Media3 first"
     }
     val tile = Modifier
         .heightIn(min = 120.dp)
@@ -980,8 +976,11 @@ private fun SettingsQuickTiles(
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             StillIcon(AlphaIcon.Play, palette.accent, Modifier.size(20.dp))
-            SettingsText("Playback engine", size = 13, color = palette.muted)
+            SettingsText("Playback Core", size = 13, color = palette.muted)
             SettingsText(engineLabel, size = 17, weight = FontWeight.Bold)
+            if (mpvAvailable && engine == PlayerEnginePreference.Auto) {
+                SettingsText("Spyou-MPV fallback", size = 12, color = palette.muted)
+            }
         }
         Column(
             Modifier.weight(1f).then(tile).padding(12.dp),

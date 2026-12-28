@@ -2,11 +2,13 @@ package dev.nativeanime.alpha
 
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -29,12 +31,17 @@ import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -42,7 +49,10 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -70,6 +80,7 @@ internal data class BrowserEpisodeItem(
     val hasSub: Boolean = false,
     val hasDub: Boolean = false,
     val isFixture: Boolean = false,
+    val cacheLabel: String? = null,
 )
 
 internal const val EPISODE_RANGE_SIZE = 24
@@ -119,37 +130,89 @@ internal fun EpisodeBrowserToolbar(
     currentEpisodeNumber: Int? = null,
     onJumpToCurrent: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
+    refreshing: Boolean = false,
+    onRefresh: (() -> Unit)? = null,
 ) {
     val palette = LocalStillPalette.current
-    Row(
-        modifier = modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        BasicText(
-            text = if (episodeCount == 1) "1 episode" else "$episodeCount episodes",
-            style = TextStyle(
-                color = palette.muted,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Medium,
-            ),
-            modifier = Modifier.weight(1f),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-        if (currentEpisodeNumber != null && onJumpToCurrent != null) {
-            EpisodeFilterPill(
-                label = "Jump to E$currentEpisodeNumber",
-                icon = AlphaIcon.History,
-                selected = false,
-                onClick = onJumpToCurrent,
+    Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            BasicText(
+                text = if (episodeCount == 1) "1 episode" else "$episodeCount episodes",
+                style = TextStyle(
+                    color = palette.muted,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                ),
+                modifier = Modifier.weight(1f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
+            if (currentEpisodeNumber != null && onJumpToCurrent != null) {
+                EpisodeFilterPill(
+                    label = "Jump to E$currentEpisodeNumber",
+                    icon = AlphaIcon.History,
+                    selected = false,
+                    onClick = onJumpToCurrent,
+                )
+            }
+            EpisodeFilterPill(
+                label = if (descending) "Newest" else "Oldest",
+                icon = if (descending) AlphaIcon.ArrowDownward else AlphaIcon.ArrowUpward,
+                selected = false,
+                onClick = onToggleSort,
+            )
+            if (onRefresh != null) {
+                if (refreshing) {
+                    Box(Modifier.size(48.dp))
+                } else {
+                    StillIconButton(
+                        description = "Refresh episodes",
+                        onClick = onRefresh,
+                        size = 36.dp,
+                        border = false,
+                    ) {
+                        StillIcon(AlphaIcon.Refresh, palette.accent, Modifier.size(17.dp))
+                    }
+                }
+            }
         }
-        EpisodeFilterPill(
-            label = if (descending) "Newest" else "Oldest",
-            icon = if (descending) AlphaIcon.ArrowDownward else AlphaIcon.ArrowUpward,
-            selected = false,
-            onClick = onToggleSort,
+        if (refreshing) EpisodeRefreshIndicator()
+    }
+}
+
+@Composable
+internal fun EpisodeRefreshIndicator(modifier: Modifier = Modifier) {
+    val palette = LocalStillPalette.current
+    val motion = LocalStillMotionEnabled.current
+    val phase = remember { mutableFloatStateOf(0.5f) }
+    LaunchedEffect(motion) {
+        if (!motion) {
+            phase.floatValue = 0.5f
+            return@LaunchedEffect
+        }
+        val start = withFrameNanos { it }
+        while (true) {
+            withFrameNanos { now -> phase.floatValue = ((now - start) % 1_100_000_000L) / 1_100_000_000f }
+        }
+    }
+    Canvas(
+        modifier.fillMaxWidth().height(4.dp).semantics { contentDescription = "Loading episodes" },
+    ) {
+        val radius = CornerRadius(size.height / 2f)
+        val center = size.width * (phase.floatValue * 1.5f - 0.25f)
+        val halfWidth = size.width / 4f
+        drawRoundRect(palette.surfaceHigh, cornerRadius = radius)
+        drawRoundRect(
+            Brush.horizontalGradient(
+                listOf(Color.Transparent, palette.accent, Color.Transparent),
+                startX = center - halfWidth,
+                endX = center + halfWidth,
+            ),
+            cornerRadius = radius,
         )
     }
 }
@@ -213,6 +276,8 @@ internal fun EpisodeBrowserRow(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     onLongPress: (() -> Unit)? = null,
+    groupIndex: Int = 0,
+    groupSize: Int = 1,
 ) {
     val palette = LocalStillPalette.current
     val hapticsEnabled = LocalStillHapticsEnabled.current
@@ -235,10 +300,6 @@ internal fun EpisodeBrowserRow(
         item.completed -> palette.surface.copy(alpha = 0.82f)
         else -> palette.surfaceHigh
     }
-    val rowBorderColor = when {
-        item.isCurrent -> palette.accent.copy(alpha = 0.45f)
-        else -> palette.border
-    }
 
     val statusText = when {
         item.isCurrent -> "Now playing"
@@ -259,7 +320,9 @@ internal fun EpisodeBrowserRow(
         releaseLabel,
     ).joinToString(" · ")
 
-    val rowShape = RoundedCornerShape(14.dp)
+    val pressed by interaction.collectIsPressedAsState()
+    val rowShape = stillGroupedItemShape(groupIndex, groupSize, pressed)
+    val episodeBadge = "EP ${item.number.toString().padStart(2, '0')}"
     val clickModifier = if (onLongPress != null) {
         Modifier.combinedClickable(
             interactionSource = interaction,
@@ -288,7 +351,6 @@ internal fun EpisodeBrowserRow(
             .stillSpringPress(interaction, pressedScale = 0.985f)
             .clip(rowShape)
             .background(containerColor)
-            .border(1.dp, rowBorderColor, rowShape)
             .then(clickModifier)
             .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -329,37 +391,21 @@ internal fun EpisodeBrowserRow(
                             .padding(horizontal = 6.dp, vertical = 2.dp),
                     ) {
                         BasicText(
-                            text = "E${item.number}",
+                            text = episodeBadge,
                             style = TextStyle(
                                 color = Color(0xFFF2F4F1),
                                 fontSize = 10.5.sp,
                                 fontWeight = FontWeight.SemiBold,
-                                fontFeatureSettings = "tnum",
+                                fontFamily = FontFamily.Monospace,
                             ),
                         )
-                    }
-                    if (progressFraction > 0f || item.completed) {
-                        Box(
-                            Modifier
-                                .align(Alignment.BottomStart)
-                                .fillMaxWidth()
-                                .height(3.dp)
-                                .background(Color(0x70000000)),
-                        ) {
-                            Box(
-                                Modifier
-                                    .fillMaxWidth(if (item.completed) 1f else progressFraction)
-                                    .height(3.dp)
-                                    .background(palette.accent),
-                            )
-                        }
                     }
                 }
             } else {
                 Box(
                     Modifier
-                        .size(44.dp)
-                        .clip(RoundedCornerShape(12.dp))
+                        .size(52.dp, 42.dp)
+                        .clip(RoundedCornerShape(15.dp))
                         .background(
                             when {
                                 item.isCurrent -> palette.accent
@@ -369,16 +415,16 @@ internal fun EpisodeBrowserRow(
                     contentAlignment = Alignment.Center,
                 ) {
                     BasicText(
-                        item.number.toString().padStart(2, '0'),
+                        episodeBadge,
                         style = TextStyle(
                             color = when {
                                 item.isCurrent -> palette.onAccent
                                 item.completed -> palette.subtle
                                 else -> palette.ink
                             },
-                            fontSize = 13.sp,
+                            fontSize = 10.5.sp,
                             fontWeight = FontWeight.SemiBold,
-                            fontFeatureSettings = "tnum",
+                            fontFamily = FontFamily.Monospace,
                         ),
                     )
                 }
@@ -444,17 +490,13 @@ internal fun EpisodeBrowserRow(
                         )
                     }
                 }
-                if (item.hasSub || item.hasDub || item.isCurrent || item.completed) {
+                if (item.hasSub || item.hasDub || item.cacheLabel != null) {
                     FlowRow(
                         modifier = Modifier.padding(top = 1.dp),
                         horizontalArrangement = Arrangement.spacedBy(5.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        if (item.isCurrent) {
-                            EpisodeBadgePill(label = "CURRENT", emphasized = true)
-                        } else if (item.completed) {
-                            EpisodeBadgePill(label = "WATCHED", emphasized = false)
-                        }
+                        item.cacheLabel?.let { EpisodeBadgePill(label = it, emphasized = true) }
                         if (item.hasSub) {
                             EpisodeBadgePill(label = "SUB", emphasized = false)
                         }
@@ -463,7 +505,7 @@ internal fun EpisodeBrowserRow(
                         }
                     }
                 }
-                if (validThumbUrl == null && progressFraction > 0f && !item.completed) {
+                if (progressFraction > 0f || item.completed) {
                     Box(
                         Modifier
                             .padding(top = 2.dp)
@@ -474,7 +516,7 @@ internal fun EpisodeBrowserRow(
                     ) {
                         Box(
                             Modifier
-                                .fillMaxWidth(progressFraction)
+                                .fillMaxWidth(if (item.completed) 1f else progressFraction)
                                 .height(3.dp)
                                 .clip(RoundedCornerShape(2.dp))
                                 .background(palette.accent),
@@ -508,7 +550,7 @@ private fun EpisodeBadgePill(
     val palette = LocalStillPalette.current
     Box(
         Modifier
-            .clip(RoundedCornerShape(6.dp))
+            .clip(CircleShape)
             .background(if (emphasized) palette.accentDim else palette.surfaceHighest)
             .padding(horizontal = 6.dp, vertical = 2.dp),
     ) {

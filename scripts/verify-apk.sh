@@ -43,6 +43,7 @@ with ZipFile(apk) as archive, TemporaryDirectory() as tmp:
     names = {Path(entry.filename).name for entry in libraries}
     required = {"libnative_anime_core.so", "libjnidispatch.so"}
     if not skip_mpv:
+        assert archive.getinfo("assets/mpv/subfont.ttf").file_size > 0, "Missing MPV subtitle font"
         required |= {
             "libmpv.so",
             "libmpv_still.so",

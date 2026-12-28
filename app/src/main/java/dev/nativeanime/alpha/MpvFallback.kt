@@ -531,13 +531,24 @@ internal class MpvPlayerTransport(
         }
     }
 
+    private var subtitleHudLiftPercent = 0
+
+    fun setSubtitleHudLift(percent: Int) {
+        subtitleHudLiftPercent = percent
+        val h = handle
+        if (h == 0L || destroyed.get()) return
+        MpvNative.nativeSetPropertyString(h, "sub-pos", (100 - percent).toString())
+    }
+
     fun applySubtitleStyle(style: SubtitleStyleConfig) {
         currentStyle = style
         val h = handle
         if (h == 0L || destroyed.get()) return
+        setSubtitleHudLift(subtitleHudLiftPercent)
         val outline = style.edge == SubtitleEdgePreset.Outline || style.edge == SubtitleEdgePreset.Both
         val shadow = style.edge == SubtitleEdgePreset.DropShadow || style.edge == SubtitleEdgePreset.Both
         MpvNative.nativeSetPropertyDouble(h, "sub-scale", style.fontScale.toDouble())
+        MpvNative.nativeSetPropertyDouble(h, "secondary-sub-scale", style.fontScale.toDouble())
         MpvNative.nativeSetPropertyString(h, "sub-color", style.color.mpvColorHex)
         MpvNative.nativeSetPropertyDouble(h, "sub-border-size", if (outline) 3.0 else 0.0)
         MpvNative.nativeSetPropertyString(h, "sub-border-color", "#FF000000")
@@ -547,7 +558,7 @@ internal class MpvPlayerTransport(
         val background = if (hasBox) "#%08X".format(Locale.US, style.backgroundArgb) else "#AA000000"
         MpvNative.nativeSetPropertyString(h, "sub-back-color", background)
         MpvNative.nativeSetPropertyString(h, "sub-margin-y", (style.bottomMargin * 720f).toInt().toString())
-        val assOverride = if (style.overrideAssStyles) "force" else "no"
+        val assOverride = if (style.overrideAssStyles) "force" else "scale"
         MpvNative.nativeSetPropertyString(h, "sub-ass-override", assOverride)
         MpvNative.nativeSetPropertyString(h, "secondary-sub-ass-override", assOverride)
         MpvNative.nativeSetPropertyDouble(h, "sub-delay", style.delayMs / 1000.0)
@@ -801,15 +812,7 @@ internal class MpvPlayerTransport(
             if (destroyed.get()) return@post
             val tracks = parseTrackList(json, textDisabled)
             snapshot = snapshot.copy(tracks = tracks)
-            if (fileLoaded && !textDisabled && !SubtitlePolicy.decodePreference(preferText).disabled) {
-                val preferred = SubtitlePolicy.explicitRoleTrack(tracks, preferText)
-                if (primarySubtitleId == null && preferred != null) {
-                    primarySubtitleId = preferred.id.substringAfterLast(':')
-                    setSecondarySubtitle("no")
-                    MpvNative.nativeSetPropertyString(handle, "sid", primarySubtitleId.orEmpty())
-                }
-                updateSecondarySubtitle(tracks.filter { it.kind == PlayerTrackKind.Text })
-            }
+            applySubtitleTrackPolicy(tracks.filter { it.kind == PlayerTrackKind.Text })
         }
     }
 
@@ -862,6 +865,7 @@ internal class MpvPlayerTransport(
                             setSecondarySubtitle("no")
                         }
                     }
+                    applySubtitleTrackPolicy(snapshot.textTracks)
                     recomputePlaybackState()
                 }
                 MPV_EVENT_PLAYBACK_RESTART -> {
@@ -976,6 +980,8 @@ internal class MpvPlayerTransport(
         val h = handle
         if (h == 0L || destroyed.get()) return
         hwdecFallbackAttempted = true
+        fileLoaded = false
+        snapshot = snapshot.copy(tracks = emptyList())
         externalSubtitleAdded = false
         primarySubtitleId = null
         setSecondarySubtitle("no")
@@ -986,6 +992,7 @@ internal class MpvPlayerTransport(
         }
         val resumePos = positionMs.longValue.coerceAtLeast(0L)
         MpvNative.nativeSetPropertyString(h, "hwdec", activeHwdecMode)
+        MpvNative.nativeSetPropertyString(h, "sid", if (textDisabled) "no" else "auto")
         MpvNative.nativeSetPropertyString(h, "start", if (resumePos > 0L) "+${resumePos / 1000.0}" else "none")
         MpvNative.nativeCommand(h, arrayOf("loadfile", uri.toString(), "replace"))
     }
@@ -1017,6 +1024,17 @@ internal class MpvPlayerTransport(
         if (MpvNative.nativeSetPropertyString(h, "secondary-sid", id) >= 0) secondarySubtitleId = id
     }
 
+    private fun applySubtitleTrackPolicy(tracks: List<PlayerTrackOption>) {
+        if (!fileLoaded || textDisabled || SubtitlePolicy.decodePreference(preferText).disabled) return
+        val preferred = SubtitlePolicy.explicitRoleTrack(tracks, preferText)
+        if (primarySubtitleId == null && preferred != null) {
+            val id = preferred.id.substringAfterLast(':')
+            setSecondarySubtitle("no")
+            if (MpvNative.nativeSetPropertyString(handle, "sid", id) >= 0) primarySubtitleId = id
+        }
+        updateSecondarySubtitle(tracks)
+    }
+
     private fun updateSecondarySubtitle(tracks: List<PlayerTrackOption>, explicit: PlayerTrackOption? = null) {
         val h = handle
         if (h == 0L || !fileLoaded || textDisabled || !currentStyle.autoPairForcedSigns) {
@@ -1046,7 +1064,8 @@ internal class MpvPlayerTransport(
                 val title = obj.optString("title").takeIf { it.isNotBlank() }
                 val codec = obj.optString("codec").takeIf { it.isNotBlank() }
                 val label = title ?: lang?.uppercase(Locale.US) ?: codec ?: "Track $idNum"
-                val selected = obj.optBoolean("selected", false) && (kind != PlayerTrackKind.Text || !textDisabled)
+                val selected = obj.optBoolean("selected", false) &&
+                    (kind != PlayerTrackKind.Text || (!textDisabled && idNum.toString() != secondarySubtitleId))
                 result += PlayerTrackOption(
                     id = "${kind.name}:$idNum",
                     kind = kind,

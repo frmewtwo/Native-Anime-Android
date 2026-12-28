@@ -43,13 +43,15 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -61,6 +63,7 @@ import kotlinx.coroutines.launch
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableLongState
 import androidx.compose.runtime.getValue
@@ -81,6 +84,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -173,6 +177,7 @@ internal fun PlayerControlsOverlay(
     currentSource: ExtensionSourceOption?,
     sourceSheetOpen: Boolean,
     onModalChanged: (Boolean) -> Unit,
+    onSubtitleClearanceChanged: (Int) -> Unit,
     onOpenSources: () -> Unit,
     onBuildDiagnostics: (() -> String)? = null,
 ) {
@@ -346,6 +351,14 @@ internal fun PlayerControlsOverlay(
         val compact = !isFullscreen || maxWidth < 560.dp
         val narrow = maxWidth < 360.dp
         val inlineFooter = isFullscreen && maxWidth >= 640.dp
+        val chromeVerticalPadding = if (compact) 10.dp else 8.dp
+        val chromeDensity = LocalDensity.current
+        val footerBottomPx = WindowInsets.safeDrawing.getBottom(chromeDensity) +
+            with(chromeDensity) { (chromeVerticalPadding + 8.dp).roundToPx() }
+        var footerHeightPx by remember { mutableIntStateOf(0) }
+        SideEffect {
+            onSubtitleClearanceChanged(if (chromeVisible && footerHeightPx > 0) footerHeightPx + footerBottomPx else 0)
+        }
         val edgePadding: Dp = when {
             narrow -> 10.dp
             compact -> 14.dp
@@ -392,7 +405,7 @@ internal fun PlayerControlsOverlay(
             Modifier
                 .fillMaxSize()
                 .safeDrawingPadding()
-                .padding(horizontal = edgePadding, vertical = if (compact) 10.dp else 8.dp),
+                .padding(horizontal = edgePadding, vertical = chromeVerticalPadding),
         ) {
             // Keep title and source controls within the display cutout insets.
             AnimatedVisibility(
@@ -900,13 +913,21 @@ internal fun PlayerControlsOverlay(
                         styleReturnRoute = null
                         open(PlayerSheetRoute.SubtitleStyle)
                     }
-                    CompactToolButton("Engine and quality", AlphaIcon.HighQuality, Modifier.weight(1f)) {
-                        open(PlayerSheetRoute.Options)
+                    if (inlineFooter) {
+                        CompactToolButton("Engine and quality", AlphaIcon.HighQuality, Modifier.weight(1f)) {
+                            open(PlayerSheetRoute.Options)
+                        }
                     }
                 }
                 val rightTools: @Composable RowScope.() -> Unit = {
-                    CompactToolButton("Speed", AlphaIcon.Speed, Modifier.weight(1f)) { open(PlayerSheetRoute.Speed) }
-                    CompactToolButton("Screen fit", AlphaIcon.FitScreen, Modifier.weight(1f)) { open(PlayerSheetRoute.Fit) }
+                    if (inlineFooter) {
+                        CompactToolButton("Speed", AlphaIcon.Speed, Modifier.weight(1f)) { open(PlayerSheetRoute.Speed) }
+                        CompactToolButton("Screen fit", AlphaIcon.FitScreen, Modifier.weight(1f)) { open(PlayerSheetRoute.Fit) }
+                    } else {
+                        CompactToolButton("Playback options", AlphaIcon.HighQuality, Modifier.weight(1f)) {
+                            open(PlayerSheetRoute.Options)
+                        }
+                    }
                     if (hasNext) {
                         CompactToolButton("Next", AlphaIcon.Next, Modifier.weight(1f)) { onSelectEpisode(currentIndex + 1) }
                     }
@@ -916,16 +937,19 @@ internal fun PlayerControlsOverlay(
                 if (inlineFooter) {
                     // Share the dock height with the timeline to leave more room for subtitles.
                     Row(
-                        Modifier.fillMaxWidth(),
+                        Modifier.fillMaxWidth().onSizeChanged { footerHeightPx = it.height },
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        PlayerToolDock(Modifier.width(176.dp), leftTools)
+                        PlayerToolDock(Modifier.width(200.dp), leftTools)
                         Box(Modifier.weight(1f)) { timeline() }
-                        PlayerToolDock(Modifier.width(176.dp), rightTools)
+                        PlayerToolDock(Modifier.width(200.dp), rightTools)
                     }
                 } else {
-                    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Column(
+                        Modifier.fillMaxWidth().onSizeChanged { footerHeightPx = it.height },
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
                         timeline()
                         Row(
                             Modifier.fillMaxWidth(),
@@ -1504,7 +1528,7 @@ private fun CompactToolButton(
     val interaction = remember { MutableInteractionSource() }
     Box(
         modifier = modifier
-            .height(36.dp)
+            .height(48.dp)
             .stillSpringPress(interaction, pressedScale = 0.92f)
             .clip(CircleShape)
             .clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = onClick)
@@ -1803,23 +1827,35 @@ internal fun SubtitleStudioControls(style: SubtitleStyleConfig, onChange: (Subti
                 .padding(bottom = (7 + 100 * style.bottomMargin).dp, start = 8.dp, end = 8.dp),
             contentAlignment = Alignment.BottomCenter,
         ) {
-            BasicText(
-                "Even still frames carry momentum.",
-                modifier = Modifier.background(Color(style.backgroundArgb)).padding(horizontal = 5.dp, vertical = 2.dp),
-                style = TextStyle(
-                    color = Color(style.color.argb),
-                    fontSize = (16f * style.fontScale).sp,
-                    fontWeight = FontWeight.Medium,
-                    shadow = if (style.edge == SubtitleEdgePreset.None) null else
-                        androidx.compose.ui.graphics.Shadow(Color.Black, blurRadius = 4f),
-                ),
+            val sample = "Even still frames carry momentum."
+            val outline = style.edge == SubtitleEdgePreset.Outline || style.edge == SubtitleEdgePreset.Both
+            val shadow = style.edge == SubtitleEdgePreset.DropShadow || style.edge == SubtitleEdgePreset.Both
+            val sampleStyle = TextStyle(
+                color = Color(style.color.argb),
+                fontSize = (16f * style.fontScale).sp,
+                fontWeight = FontWeight.Medium,
+                textAlign = TextAlign.Center,
+                shadow = if (shadow) Shadow(Color.Black, Offset(1.5f, 2f), 4f) else null,
             )
+            val stroke = with(LocalDensity.current) { 2.dp.toPx() }
+            Box(
+                Modifier.background(Color(style.backgroundArgb), RoundedCornerShape(5.dp))
+                    .padding(horizontal = 7.dp, vertical = 3.dp),
+            ) {
+                if (outline) {
+                    BasicText(
+                        sample,
+                        Modifier.clearAndSetSemantics {},
+                        style = sampleStyle.copy(color = Color.Black, drawStyle = Stroke(stroke)),
+                    )
+                }
+                BasicText(sample, style = sampleStyle)
+            }
         }
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             SubtitleStudioPreset.entries.forEach { preset ->
-                SheetPillButton(preset.label, false) {
-                    onChange(preset.style.copy(autoPairForcedSigns = style.autoPairForcedSigns, delayMs = style.delayMs))
-                }
+                val presetStyle = preset.style.copy(autoPairForcedSigns = style.autoPairForcedSigns, delayMs = style.delayMs)
+                SheetPillButton(preset.label, selected = style == presetStyle) { onChange(presetStyle) }
             }
         }
         SubtitleStudioSlider("Font size", style.fontScale, 0.7f..1.6f) { onChange(style.copy(fontScale = it)) }
@@ -1842,7 +1878,7 @@ internal fun SubtitleStudioControls(style: SubtitleStyleConfig, onChange: (Subti
         SubtitleStudioSlider("Background box", style.boxOpacity, 0f..1f) { onChange(style.copy(boxOpacity = it)) }
         SubtitleStudioSlider("Bottom margin", style.bottomMargin, 0f..0.25f) { onChange(style.copy(bottomMargin = it)) }
         StillSwitchRow("Auto-pair forced signs", checked = style.autoPairForcedSigns,
-            subtitle = "Pairs signs with dialogue in libmpv", onCheckedChange = { onChange(style.copy(autoPairForcedSigns = it)) })
+            subtitle = "Pairs signs with dialogue in Spyou-MPV", onCheckedChange = { onChange(style.copy(autoPairForcedSigns = it)) })
         StillSwitchRow("Override ASS styles", checked = style.overrideAssStyles,
             onCheckedChange = { onChange(style.copy(overrideAssStyles = it)) })
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -2202,13 +2238,15 @@ internal fun PlayerEpisodesSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f, fill = false),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
         ) {
-            items(visibleIndices, key = { idx -> episodes.getOrNull(idx)?.key ?: "ep-$idx" }) { idx ->
-                val item = episodes.getOrNull(idx) ?: return@items
+            itemsIndexed(visibleIndices, key = { _, idx -> episodes.getOrNull(idx)?.key ?: "ep-$idx" }) { groupIndex, idx ->
+                val item = episodes.getOrNull(idx) ?: return@itemsIndexed
                 EpisodeBrowserRow(
                     item = if (item.number > 0) item else item.copy(number = idx + 1),
                     onClick = { onSelectEpisode(idx) },
+                    groupIndex = groupIndex,
+                    groupSize = visibleIndices.size,
                 )
             }
         }

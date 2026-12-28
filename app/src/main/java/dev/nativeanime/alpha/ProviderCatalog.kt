@@ -650,7 +650,7 @@ internal object ProviderCatalog {
     ): PlayableEpisode {
         val result = StillExtensionController.discoverSourcesForEpisode(
             context = context,
-            requestKey = if (priority == TaskPriority.LOW) "prefetch:${episode.key}" else "play:${episode.key}",
+            requestKey = if (priority == TaskPriority.NORMAL) "prefetch:${episode.key}" else "play:${episode.key}",
             anilistId = episode.animeId?.takeIf { it > 0L }?.toUInt(),
             title = request.animeTitle,
             titleHints = request.titleHints,

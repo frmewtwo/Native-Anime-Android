@@ -62,6 +62,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -1926,6 +1927,8 @@ private fun DetailsScreen(
     val selectedSegment = DetailsSegment.valueOf(selectedSegmentName)
 
     var providerRetry by remember(id) { mutableIntStateOf(0) }
+    var completedProviderRetry by remember(id) { mutableIntStateOf(0) }
+    var showingCachedEpisodes by remember(id) { mutableStateOf(false) }
     var availability by remember(id) {
         mutableStateOf(
             ProviderCatalog.cachedAvailability(id) ?: ProviderAnimeAvailability(
@@ -1960,6 +1963,7 @@ private fun DetailsScreen(
                     availability.status == PlaybackAvailabilityStatus.RetryableError
                 ) {
                     availability = cached
+                    showingCachedEpisodes = true
                 }
             }
         }
@@ -1968,7 +1972,10 @@ private fun DetailsScreen(
     LaunchedEffect(details, providerRetry) {
         val anime = details ?: return@LaunchedEffect
         val refreshed = ProviderCatalog.loadAnimeAvailability(context, anime, refresh = providerRetry > 0)
-        availability = ProviderCatalog.preserveStaleEpisodes(availability, refreshed)
+        val previous = availability
+        availability = ProviderCatalog.preserveStaleEpisodes(previous, refreshed)
+        showingCachedEpisodes = availability === previous && previous.episodes.isNotEmpty()
+        completedProviderRetry = providerRetry
     }
 
     val anime = details
@@ -2042,7 +2049,7 @@ private fun DetailsScreen(
         )
     }
 
-    val browserItems = remember(availability.episodes, savedProgress, episodeImages, latestResume?.episodeKey, anime) {
+    val browserItems = remember(availability.episodes, savedProgress, episodeImages, latestResume?.episodeKey, anime, showingCachedEpisodes) {
         val fallbackDurationMs = anime.duration?.toLong()?.takeIf { it > 0L }?.times(60_000L) ?: 0L
         availability.episodes.map { ep ->
             val progress = savedProgress[ep.key]
@@ -2059,6 +2066,7 @@ private fun DetailsScreen(
                 releaseLabel = ep.releaseLabel,
                 hasSub = ep.hasSub,
                 hasDub = ep.hasDub,
+                cacheLabel = if (showingCachedEpisodes) "CACHED" else null,
             )
         }
     }
@@ -2119,7 +2127,7 @@ private fun DetailsScreen(
         LazyColumn(
             state = list,
             contentPadding = PaddingValues(bottom = LocalCatalogBottomPadding.current + 16.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+            verticalArrangement = Arrangement.spacedBy(if (selectedSegment == DetailsSegment.Episodes) 3.dp else 16.dp),
         ) {
             // 1. Landscape backdrop header + balanced Poster + Title/Metadata composition.
             item("header", contentType = "details-header") {
@@ -2288,7 +2296,7 @@ private fun DetailsScreen(
                     when (availability.status) {
                         PlaybackAvailabilityStatus.Loading -> {
                             item("episodes-loading", contentType = "status") {
-                                StillLoadingView("Loading episodes…")
+                                EpisodeRefreshIndicator(Modifier.padding(horizontal = 20.dp))
                             }
                         }
                         PlaybackAvailabilityStatus.RetryableError -> {
@@ -2386,6 +2394,8 @@ private fun DetailsScreen(
                                                 }
                                             },
                                             modifier = Modifier.padding(horizontal = 20.dp),
+                                            refreshing = providerRetry != completedProviderRetry,
+                                            onRefresh = { providerRetry++ },
                                         )
                                         if (ranges.isNotEmpty()) {
                                             EpisodeRangeSelector(
@@ -2396,7 +2406,7 @@ private fun DetailsScreen(
                                         }
                                     }
                                 }
-                                items(visibleEpisodes, key = { it.key }, contentType = { "episode" }) { item ->
+                                itemsIndexed(visibleEpisodes, key = { _, item -> item.key }, contentType = { _, _ -> "episode" }) { index, item ->
                                     val isPlayable = playableEpisodes.any { it.key == item.key }
                                     Box(Modifier.padding(horizontal = 20.dp)) {
                                         EpisodeBrowserRow(
@@ -2409,6 +2419,8 @@ private fun DetailsScreen(
                                                 }
                                             },
                                             onLongPress = { actionTargetEpisode = item },
+                                            groupIndex = index,
+                                            groupSize = visibleEpisodes.size,
                                         )
                                     }
                                 }
