@@ -28,7 +28,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+
+internal fun playerSheetWidth(screenWidth: Dp): Dp = (screenWidth * 0.48f).coerceIn(300.dp, 380.dp)
 
 /**
  * In-composition adaptive player overlay sheet (no separate Android Dialog window).
@@ -64,7 +67,7 @@ internal fun PlayerSheet(
     ) {
         if (isLandscape) {
             val panelShape = RoundedCornerShape(topStart = 26.dp, bottomStart = 26.dp)
-            val maxPanelWidth = (config.screenWidthDp * 0.48f).dp.coerceIn(300.dp, 380.dp)
+            val maxPanelWidth = playerSheetWidth(config.screenWidthDp.dp)
             Column(
                 modifier = Modifier
                     .fillMaxHeight()

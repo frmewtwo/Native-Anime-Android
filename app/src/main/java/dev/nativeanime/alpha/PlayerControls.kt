@@ -537,8 +537,8 @@ internal fun PlayerControlsOverlay(
             }
 
 
-            val showStandaloneStatus = (portrait || !chromeVisible) && !locked && !modalOpen &&
-                snapshot.errorMessage == null && (!videoReady || snapshot.state == PlayerPlaybackState.Buffering)
+            val showStandaloneStatus = !locked && !modalOpen && snapshot.errorMessage == null &&
+                (!videoReady || snapshot.state == PlayerPlaybackState.Buffering)
             Box(Modifier.align(Alignment.Center), contentAlignment = Alignment.Center) {
                 AnimatedVisibility(
                     visible = snapshot.errorMessage != null && !modalOpen && !locked,
@@ -852,7 +852,12 @@ internal fun PlayerControlsOverlay(
                 }
             }
         } else {
-            video()
+            val stageWidth = if (activeSheet == PlayerSheetRoute.SubtitleStyle) {
+                (maxWidth - playerSheetWidth(maxWidth)).coerceAtLeast(1.dp)
+            } else {
+                maxWidth
+            }
+            Box(Modifier.width(stageWidth).fillMaxHeight()) { video() }
             Box(Modifier.matchParentSize().then(videoGestures))
             AnimatedVisibility(
                 visible = chromeVisible,
