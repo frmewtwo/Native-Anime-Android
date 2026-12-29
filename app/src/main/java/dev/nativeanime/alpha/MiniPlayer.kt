@@ -20,7 +20,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -34,6 +33,7 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.MutableLongState
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -49,7 +49,10 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -63,27 +66,26 @@ import androidx.compose.ui.unit.sp
 import kotlin.math.abs
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 /**
- * Full YouTube-style lifecycle state machine for STILL's coordinated player presentation.
- * There is always exactly one authoritative [PlaybackSession] across all states.
+ * Explicit presentation destinations for STILL's single authoritative [PlaybackSession].
+ * Dragging and transition animations are tracked independently from destination so active
+ * pointer gestures are never torn down mid-interaction.
  */
-internal enum class PlayerPresentationMode {
+internal enum class PlayerDestination {
     Closed,
-    Expanded,
-    Minimizing,
     Mini,
-    Dragging,
-    Expanding,
-    Dismissing,
+    ExpandedPortrait,
+    ExpandedLandscape,
     ;
 
-    val isMiniOrTransitioning: Boolean
-        get() = this != Closed && this != Expanded
+    val isExpanded: Boolean
+        get() = this == ExpandedPortrait || this == ExpandedLandscape
 
     val reservesCatalogSpace: Boolean
-        get() = this == Mini || this == Minimizing || this == Dismissing || this == Dragging
+        get() = this == Mini
 }
 
 @Immutable
@@ -95,7 +97,7 @@ internal data class MiniPlayerGeometrySnapshot(
 )
 
 /**
- * Pure, JVM-testable transition and gesture physics helpers for the mini-player.
+ * Pure, JVM-testable geometry, inset, and gesture physics helpers for the mini-player.
  */
 internal object MiniPlayerPhysics {
     fun computeExpandProgressAfterDrag(
@@ -108,13 +110,13 @@ internal object MiniPlayerPhysics {
     }
 
     /**
-     * Returns true when a release during an expanded-to-mini drag should settle to [PlayerPresentationMode.Mini].
+     * Returns true when releasing an expanded/mini vertical drag should settle to [PlayerDestination.Mini].
      */
     fun shouldSettleToMini(
         progress: Float,
         velocityY: Float,
-        progressThreshold: Float = 0.72f,
-        velocityThresholdPxPerSec: Float = 950f,
+        progressThreshold: Float = 0.68f,
+        velocityThresholdPxPerSec: Float = 900f,
     ): Boolean = when {
         velocityY > velocityThresholdPxPerSec -> true
         velocityY < -velocityThresholdPxPerSec -> false
@@ -122,7 +124,7 @@ internal object MiniPlayerPhysics {
     }
 
     /**
-     * Returns true when a release on the mini-player card should dismiss playback.
+     * Returns true when releasing a mini-player dismiss drag should close playback.
      */
     fun shouldDismissMini(
         offsetX: Float,
@@ -130,9 +132,9 @@ internal object MiniPlayerPhysics {
         cardWidthPx: Float,
         velocityX: Float,
         velocityY: Float,
-        horizontalFractionThreshold: Float = 0.36f,
-        downwardThresholdPx: Float = 140f,
-        velocityThresholdPxPerSec: Float = 1000f,
+        horizontalFractionThreshold: Float = 0.34f,
+        downwardThresholdPx: Float = 120f,
+        velocityThresholdPxPerSec: Float = 950f,
     ): Boolean {
         val safeWidth = cardWidthPx.coerceAtLeast(180f)
         return when {
@@ -142,6 +144,11 @@ internal object MiniPlayerPhysics {
             offsetY > downwardThresholdPx -> true
             else -> false
         }
+    }
+
+    fun normalizeVelocity(velocityPxPerSec: Float, travelPx: Float): Float {
+        val safeTravel = travelPx.coerceAtLeast(180f)
+        return (-velocityPxPerSec / safeTravel).coerceIn(-6f, 6f)
     }
 
     fun interpolateRect(from: Rect, to: Rect, fraction: Float): Rect {
@@ -156,15 +163,99 @@ internal object MiniPlayerPhysics {
 
     fun interpolateRadius(mini: Dp, expanded: Dp, fraction: Float): Dp =
         lerp(mini, expanded, fraction.coerceIn(0f, 1f))
+
+    /**
+     * Guards against stale pre-rotation bounds by verifying the measured mini-player rect fits
+     * reasonably inside the current window, otherwise computing a deterministic fallback rect.
+     */
+    fun resolveMiniCardBounds(
+        measured: Rect?,
+        rootWidthPx: Float,
+        rootHeightPx: Float,
+        horizontalMarginPx: Float,
+        cardHeightPx: Float,
+        bottomClearancePx: Float,
+    ): Rect {
+        val valid = measured != null &&
+            measured.width >= 160f &&
+            measured.height >= 40f &&
+            measured.left >= -4f &&
+            measured.top >= 0f &&
+            measured.right <= rootWidthPx + 4f &&
+            measured.bottom <= rootHeightPx + 4f
+        if (valid) return measured
+        val left = horizontalMarginPx.coerceAtLeast(0f)
+        val right = (rootWidthPx - horizontalMarginPx).coerceAtLeast(left + 160f)
+        val bottom = (rootHeightPx - bottomClearancePx).coerceAtLeast(cardHeightPx)
+        return Rect(
+            left = left,
+            top = bottom - cardHeightPx,
+            right = right,
+            bottom = bottom,
+        )
+    }
+
+    fun resolveMiniVideoBounds(
+        cardBounds: Rect,
+        measuredVideo: Rect?,
+        insetPx: Float,
+        videoWidthPx: Float,
+        videoHeightPx: Float,
+    ): Rect {
+        val valid = measuredVideo != null &&
+            measuredVideo.width >= 48f &&
+            measuredVideo.height >= 28f &&
+            measuredVideo.left >= cardBounds.left - 4f &&
+            measuredVideo.right <= cardBounds.right + 4f &&
+            measuredVideo.top >= cardBounds.top - 4f &&
+            measuredVideo.bottom <= cardBounds.bottom + 4f
+        if (valid) return measuredVideo
+        val left = cardBounds.left + insetPx
+        val top = cardBounds.top + ((cardBounds.height - videoHeightPx) * 0.5f).coerceAtLeast(0f)
+        return Rect(
+            left = left,
+            top = top,
+            right = (left + videoWidthPx).coerceAtMost(cardBounds.right),
+            bottom = (top + videoHeightPx).coerceAtMost(cardBounds.bottom),
+        )
+    }
+
+    fun computeDefaultPortraitVideoRect(
+        rootWidthPx: Float,
+        leftInsetPx: Float,
+        rightInsetPx: Float,
+        topInsetPx: Float,
+        horizontalPaddingPx: Float,
+        verticalPaddingPx: Float,
+        headerHeightPx: Float,
+        sectionSpacingPx: Float,
+    ): Rect {
+        val left = leftInsetPx + horizontalPaddingPx
+        val right = (rootWidthPx - rightInsetPx - horizontalPaddingPx).coerceAtLeast(left + 160f)
+        val width = right - left
+        val height = width * (9f / 16f)
+        val top = topInsetPx + verticalPaddingPx + headerHeightPx + sectionSpacingPx
+        return Rect(left = left, top = top, right = right, bottom = top + height)
+    }
 }
 
 /**
- * Coordinates smooth, interruptible transitions across Expanded, Minimizing, Mini,
- * Dragging, Expanding, Dismissing, and Closed states without duplicating players.
+ * Coordinates smooth, interruptible transitions between [PlayerDestination.Closed],
+ * [PlayerDestination.Mini], [PlayerDestination.ExpandedPortrait], and
+ * [PlayerDestination.ExpandedLandscape] with a single authoritative transition job.
  */
 @Stable
 internal class MiniPlayerController {
-    var mode by mutableStateOf(PlayerPresentationMode.Closed)
+    var destination by mutableStateOf(PlayerDestination.Closed)
+        private set
+
+    var isDragging by mutableStateOf(false)
+        private set
+
+    var isTransitioning by mutableStateOf(false)
+        private set
+
+    var isDismissing by mutableStateOf(false)
         private set
 
     // 1f = fully expanded player, 0f = docked mini-player.
@@ -173,35 +264,90 @@ internal class MiniPlayerController {
     val dismissOffsetY = Animatable(0f)
     val dismissAlpha = Animatable(1f)
 
-    // Measured in root window coordinates by CatalogBody's MiniPlayerSlot placeholder.
+    // Synchronous drag state avoids spawning a coroutine per pointer-move event.
+    private var dragExpandProgress by mutableFloatStateOf(1f)
+    private var dragDismissX by mutableFloatStateOf(0f)
+    private var dragDismissY by mutableFloatStateOf(0f)
+    private var dragDismissAlpha by mutableFloatStateOf(1f)
+
+    val effectiveExpandProgress: Float
+        get() = (if (isDragging) dragExpandProgress else expandProgress.value).coerceIn(0f, 1f)
+
+    val effectiveDismissX: Float
+        get() = if (isDragging) dragDismissX else dismissOffsetX.value
+
+    val effectiveDismissY: Float
+        get() = if (isDragging) dragDismissY else dismissOffsetY.value
+
+    val effectiveDismissAlpha: Float
+        get() = (if (isDragging) dragDismissAlpha else dismissAlpha.value).coerceIn(0f, 1f)
+
+    /**
+     * Immediately true once user intent selects expanded playback (including while expanding),
+     * ensuring Home stops receiving input and floating navigation yields immediately.
+     */
+    val ownsFullScreen: Boolean
+        get() = destination.isExpanded && !isDismissing
+
+    val reservesCatalogSpace: Boolean
+        get() = !isDismissing && destination == PlayerDestination.Mini
+
+    // Measured in root window coordinates.
     var measuredMiniCardBounds by mutableStateOf<Rect?>(null)
     var measuredMiniVideoBounds by mutableStateOf<Rect?>(null)
+    var measuredExpandedVideoBounds by mutableStateOf<Rect?>(null)
     var measuredMiniHeightPx by mutableIntStateOf(0)
 
-    // Monotonic token guarantees rapid/interrupted transitions never invoke stale callbacks.
+    private var transitionJob: Job? = null
     private var transitionToken = 0
 
-    fun onSessionOpened(scope: CoroutineScope, motionEnabled: Boolean) {
-        val token = ++transitionToken
-        mode = PlayerPresentationMode.Expanded
-        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+    private fun nextToken(): Int {
+        transitionJob?.cancel()
+        transitionJob = null
+        return ++transitionToken
+    }
+
+    fun onSessionOpened(
+        scope: CoroutineScope,
+        initialDestination: PlayerDestination,
+        motionEnabled: Boolean,
+    ) {
+        val target = if (initialDestination.isExpanded) initialDestination else PlayerDestination.ExpandedPortrait
+        val token = nextToken()
+        isDragging = false
+        isDismissing = false
+        destination = target
+        dragDismissX = 0f
+        dragDismissY = 0f
+        dragDismissAlpha = 1f
+        dragExpandProgress = 1f
+        isTransitioning = motionEnabled && expandProgress.value < 0.99f
+        transitionJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             dismissOffsetX.snapTo(0f)
             dismissOffsetY.snapTo(0f)
             dismissAlpha.snapTo(1f)
-            if (motionEnabled && expandProgress.value < 0.99f) {
-                mode = PlayerPresentationMode.Expanding
+            if (isTransitioning) {
                 expandProgress.animateTo(1f, StillMotion.miniPlayerSpring)
-                if (token == transitionToken) mode = PlayerPresentationMode.Expanded
             } else {
                 expandProgress.snapTo(1f)
+            }
+            if (token == transitionToken) {
+                isTransitioning = false
             }
         }
     }
 
     fun onSessionClosedExternally(scope: CoroutineScope) {
-        ++transitionToken
-        mode = PlayerPresentationMode.Closed
-        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+        nextToken()
+        destination = PlayerDestination.Closed
+        isDragging = false
+        isTransitioning = false
+        isDismissing = false
+        dragExpandProgress = 1f
+        dragDismissX = 0f
+        dragDismissY = 0f
+        dragDismissAlpha = 1f
+        transitionJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             expandProgress.snapTo(1f)
             dismissOffsetX.snapTo(0f)
             dismissOffsetY.snapTo(0f)
@@ -209,16 +355,35 @@ internal class MiniPlayerController {
         }
     }
 
+    fun setOrientationDestination(isLandscape: Boolean) {
+        if (!destination.isExpanded || isDismissing) return
+        destination = if (isLandscape) {
+            PlayerDestination.ExpandedLandscape
+        } else {
+            PlayerDestination.ExpandedPortrait
+        }
+    }
+
     fun minimize(
         scope: CoroutineScope,
         motionEnabled: Boolean,
         initialVelocity: Float = 0f,
-        onMinimized: () -> Unit = {},
+        onStartMinimize: () -> Unit = {},
+        onSettled: () -> Unit = {},
     ) {
-        if (mode == PlayerPresentationMode.Closed || mode == PlayerPresentationMode.Dismissing) return
-        val token = ++transitionToken
-        mode = PlayerPresentationMode.Minimizing
-        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+        if (destination == PlayerDestination.Closed || isDismissing) return
+        val startProgress = effectiveExpandProgress
+        val token = nextToken()
+        isDragging = false
+        destination = PlayerDestination.Mini
+        isTransitioning = motionEnabled
+        dragExpandProgress = startProgress
+        dragDismissX = 0f
+        dragDismissY = 0f
+        dragDismissAlpha = 1f
+        onStartMinimize()
+        transitionJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            expandProgress.snapTo(startProgress)
             dismissOffsetX.snapTo(0f)
             dismissOffsetY.snapTo(0f)
             dismissAlpha.snapTo(1f)
@@ -232,23 +397,36 @@ internal class MiniPlayerController {
                 expandProgress.snapTo(0f)
             }
             if (token == transitionToken) {
-                mode = PlayerPresentationMode.Mini
-                onMinimized()
+                isTransitioning = false
+                onSettled()
             }
         }
     }
 
-    fun expand(
+    /**
+     * Always expands playback into [PlayerDestination.ExpandedPortrait], never restoring a
+     * previous landscape fullscreen orientation.
+     */
+    fun expandToPortrait(
         scope: CoroutineScope,
         motionEnabled: Boolean,
         initialVelocity: Float = 0f,
-        onExpanding: () -> Unit = {},
+        onStartExpand: () -> Unit = {},
+        onSettled: () -> Unit = {},
     ) {
-        if (mode == PlayerPresentationMode.Closed || mode == PlayerPresentationMode.Dismissing) return
-        val token = ++transitionToken
-        mode = PlayerPresentationMode.Expanding
-        onExpanding()
-        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+        if (destination == PlayerDestination.Closed || isDismissing) return
+        val startProgress = effectiveExpandProgress
+        val token = nextToken()
+        isDragging = false
+        destination = PlayerDestination.ExpandedPortrait
+        isTransitioning = motionEnabled
+        dragExpandProgress = startProgress
+        dragDismissX = 0f
+        dragDismissY = 0f
+        dragDismissAlpha = 1f
+        onStartExpand()
+        transitionJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            expandProgress.snapTo(startProgress)
             dismissOffsetX.snapTo(0f)
             dismissOffsetY.snapTo(0f)
             dismissAlpha.snapTo(1f)
@@ -262,55 +440,93 @@ internal class MiniPlayerController {
                 expandProgress.snapTo(1f)
             }
             if (token == transitionToken) {
-                mode = PlayerPresentationMode.Expanded
+                isTransitioning = false
+                onSettled()
             }
         }
     }
 
-    fun beginDrag(scope: CoroutineScope) {
-        if (mode == PlayerPresentationMode.Closed || mode == PlayerPresentationMode.Dismissing) return
-        ++transitionToken
-        mode = PlayerPresentationMode.Dragging
-        scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            expandProgress.stop()
-            dismissOffsetX.stop()
-            dismissOffsetY.stop()
-            dismissAlpha.stop()
-        }
+    fun beginDrag() {
+        if (destination == PlayerDestination.Closed || isDismissing) return
+        nextToken()
+        dragExpandProgress = expandProgress.value
+        dragDismissX = dismissOffsetX.value
+        dragDismissY = dismissOffsetY.value
+        dragDismissAlpha = dismissAlpha.value
+        isDragging = true
+        isTransitioning = false
     }
 
-    fun dragExpandProgressTo(scope: CoroutineScope, progress: Float) {
-        if (mode != PlayerPresentationMode.Dragging) return
-        scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            expandProgress.snapTo(progress.coerceIn(0f, 1f))
-        }
+    fun dragExpandProgressTo(progress: Float) {
+        if (!isDragging) return
+        dragExpandProgress = progress.coerceIn(0f, 1f)
     }
 
     fun endExpandDrag(
         scope: CoroutineScope,
         motionEnabled: Boolean,
         velocityY: Float,
-        onMinimized: () -> Unit = {},
-        onExpanded: () -> Unit = {},
+        travelPx: Float,
+        onMinimizeStart: () -> Unit = {},
+        onExpandStart: () -> Unit = {},
     ) {
-        if (mode != PlayerPresentationMode.Dragging) return
-        val progress = expandProgress.value
-        val normalizedVel = (-velocityY / 1000f).coerceIn(-6f, 6f)
+        if (!isDragging) return
+        val progress = dragExpandProgress
+        val normalizedVel = MiniPlayerPhysics.normalizeVelocity(velocityY, travelPx)
         if (MiniPlayerPhysics.shouldSettleToMini(progress, velocityY)) {
-            minimize(scope, motionEnabled, initialVelocity = normalizedVel, onMinimized = onMinimized)
+            minimize(
+                scope = scope,
+                motionEnabled = motionEnabled,
+                initialVelocity = normalizedVel,
+                onStartMinimize = onMinimizeStart,
+            )
         } else {
-            expand(scope, motionEnabled, initialVelocity = normalizedVel, onExpanding = onExpanded)
+            expandToPortrait(
+                scope = scope,
+                motionEnabled = motionEnabled,
+                initialVelocity = normalizedVel,
+                onStartExpand = onExpandStart,
+            )
         }
     }
 
-    fun dragDismissTo(scope: CoroutineScope, dx: Float, dy: Float, cardWidthPx: Float) {
-        if (mode != PlayerPresentationMode.Dragging) return
+    fun dragDismissTo(dx: Float, dy: Float, cardWidthPx: Float, downwardDismissPx: Float) {
+        if (!isDragging) return
         val safeWidth = cardWidthPx.coerceAtLeast(180f)
-        val distanceRatio = maxOf(abs(dx) / safeWidth, dy.coerceAtLeast(0f) / 260f).coerceIn(0f, 1f)
-        scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            dismissOffsetX.snapTo(dx)
-            dismissOffsetY.snapTo(dy.coerceAtLeast(0f))
-            dismissAlpha.snapTo(1f - distanceRatio * 0.45f)
+        val safeDown = downwardDismissPx.coerceAtLeast(120f)
+        val clampedY = dy.coerceAtLeast(0f)
+        val distanceRatio = maxOf(abs(dx) / safeWidth, clampedY / (safeDown * 1.8f)).coerceIn(0f, 1f)
+        dragDismissX = dx
+        dragDismissY = clampedY
+        dragDismissAlpha = 1f - distanceRatio * 0.45f
+    }
+
+    fun cancelDrag(scope: CoroutineScope, motionEnabled: Boolean) {
+        if (!isDragging) return
+        if (destination == PlayerDestination.Mini) {
+            settleOrDismissMini(
+                scope = scope,
+                motionEnabled = motionEnabled,
+                cardWidthPx = 320f,
+                downwardDismissPx = 120f,
+                velocityX = 0f,
+                velocityY = 0f,
+                onDismissFinished = {},
+            )
+        } else {
+            val targetProgress = dragExpandProgress
+            val token = nextToken()
+            isDragging = false
+            isTransitioning = motionEnabled
+            transitionJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                expandProgress.snapTo(targetProgress)
+                if (motionEnabled) {
+                    expandProgress.animateTo(1f, StillMotion.miniPlayerSpring)
+                } else {
+                    expandProgress.snapTo(1f)
+                }
+                if (token == transitionToken) isTransitioning = false
+            }
         }
     }
 
@@ -318,44 +534,68 @@ internal class MiniPlayerController {
         scope: CoroutineScope,
         motionEnabled: Boolean,
         cardWidthPx: Float,
+        downwardDismissPx: Float,
         velocityX: Float,
         velocityY: Float,
         onDismissFinished: () -> Unit,
     ) {
-        if (mode == PlayerPresentationMode.Dismissing || mode == PlayerPresentationMode.Closed) return
+        if (isDismissing || destination == PlayerDestination.Closed) return
+        val startX = effectiveDismissX
+        val startY = effectiveDismissY
+        val startAlpha = effectiveDismissAlpha
         val shouldDismiss = MiniPlayerPhysics.shouldDismissMini(
-            offsetX = dismissOffsetX.value,
-            offsetY = dismissOffsetY.value,
+            offsetX = startX,
+            offsetY = startY,
             cardWidthPx = cardWidthPx,
             velocityX = velocityX,
             velocityY = velocityY,
+            downwardThresholdPx = downwardDismissPx,
         )
         if (shouldDismiss) {
             val targetX = when {
-                abs(dismissOffsetX.value) > 24f || abs(velocityX) > 350f -> {
+                abs(startX) > cardWidthPx * 0.08f || abs(velocityX) > 350f -> {
                     val dir = if (abs(velocityX) > 200f) {
                         if (velocityX >= 0f) 1f else -1f
-                    } else if (dismissOffsetX.value >= 0f) 1f else -1f
+                    } else if (startX >= 0f) 1f else -1f
                     dir * (cardWidthPx.coerceAtLeast(320f) * 1.15f)
                 }
                 else -> 0f
             }
-            val targetY = if (targetX == 0f) 220f else dismissOffsetY.value
-            dismiss(scope, motionEnabled, targetX, targetY, velocityX, velocityY, onDismissFinished)
+            val targetY = if (targetX == 0f) downwardDismissPx * 1.8f else startY
+            dismiss(
+                scope = scope,
+                motionEnabled = motionEnabled,
+                targetX = targetX,
+                targetY = targetY,
+                initialVelocityX = velocityX,
+                initialVelocityY = velocityY,
+                onDismissFinished = onDismissFinished,
+            )
         } else {
-            val token = ++transitionToken
-            mode = PlayerPresentationMode.Mini
-            scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            val token = nextToken()
+            isDragging = false
+            isTransitioning = motionEnabled
+            transitionJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                dismissOffsetX.snapTo(startX)
+                dismissOffsetY.snapTo(startY)
+                dismissAlpha.snapTo(startAlpha)
                 if (motionEnabled) {
-                    launch { dismissOffsetX.animateTo(0f, StillMotion.miniPlayerSpring, initialVelocity = velocityX) }
-                    launch { dismissOffsetY.animateTo(0f, StillMotion.miniPlayerSpring, initialVelocity = velocityY) }
+                    val xJob = launch { dismissOffsetX.animateTo(0f, StillMotion.miniPlayerSpring, initialVelocity = velocityX) }
+                    val yJob = launch { dismissOffsetY.animateTo(0f, StillMotion.miniPlayerSpring, initialVelocity = velocityY) }
                     dismissAlpha.animateTo(1f, StillMotion.effectsFast)
+                    xJob.join()
+                    yJob.join()
                 } else {
                     dismissOffsetX.snapTo(0f)
                     dismissOffsetY.snapTo(0f)
                     dismissAlpha.snapTo(1f)
                 }
-                if (token == transitionToken) mode = PlayerPresentationMode.Mini
+                if (token == transitionToken) {
+                    dragDismissX = 0f
+                    dragDismissY = 0f
+                    dragDismissAlpha = 1f
+                    isTransitioning = false
+                }
             }
         }
     }
@@ -369,10 +609,18 @@ internal class MiniPlayerController {
         initialVelocityY: Float = 0f,
         onDismissFinished: () -> Unit,
     ) {
-        if (mode == PlayerPresentationMode.Dismissing || mode == PlayerPresentationMode.Closed) return
-        val token = ++transitionToken
-        mode = PlayerPresentationMode.Dismissing
-        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+        if (isDismissing || destination == PlayerDestination.Closed) return
+        val startX = effectiveDismissX
+        val startY = effectiveDismissY
+        val startAlpha = effectiveDismissAlpha
+        val token = nextToken()
+        isDragging = false
+        isDismissing = true
+        isTransitioning = motionEnabled
+        transitionJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            dismissOffsetX.snapTo(startX)
+            dismissOffsetY.snapTo(startY)
+            dismissAlpha.snapTo(startAlpha)
             if (motionEnabled) {
                 val tx = if (targetX != 0f) {
                     launch { dismissOffsetX.animateTo(targetX, tween(210), initialVelocity = initialVelocityX) }
@@ -385,7 +633,13 @@ internal class MiniPlayerController {
                 dismissAlpha.snapTo(0f)
             }
             if (token == transitionToken) {
-                mode = PlayerPresentationMode.Closed
+                destination = PlayerDestination.Closed
+                isDismissing = false
+                isTransitioning = false
+                dragExpandProgress = 1f
+                dragDismissX = 0f
+                dragDismissY = 0f
+                dragDismissAlpha = 1f
                 expandProgress.snapTo(1f)
                 dismissOffsetX.snapTo(0f)
                 dismissOffsetY.snapTo(0f)
@@ -435,13 +689,16 @@ private fun MiniPlayerProgressBar(
 internal val MiniPlayerCardHeight = 68.dp
 internal val MiniPlayerVideoWidth = 104.dp
 internal val MiniPlayerVideoHeight = 58.dp
+internal val MiniPlayerVideoInset = 5.dp
+internal val MiniPlayerVideoCornerRadius = 14.dp
 internal val MiniPlayerHorizontalMargin = 12.dp
 internal val MiniPlayerVerticalGap = 8.dp
 internal val MiniPlayerCornerRadius = 20.dp
 
 /**
- * STILL's YouTube-style floating mini-player card chrome rendered above the navigation capsule.
- * The live video host morphs directly into [videoSlot] using measured root coordinates.
+ * STILL's YouTube-style floating mini-player card chrome rendered directly above navigation.
+ * Does NOT host a second video composable — the single live video viewport slides directly into
+ * the thumbnail slot measured via [onVideoSlotPositioned].
  */
 @Composable
 internal fun MiniPlayerCardChrome(
@@ -456,28 +713,40 @@ internal fun MiniPlayerCardChrome(
     onExpand: () -> Unit,
     onTogglePlayback: () -> Unit,
     onClose: () -> Unit,
+    onVideoSlotPositioned: (Rect) -> Unit,
+    dragTravelPx: Float,
     modifier: Modifier = Modifier,
     alpha: Float = 1f,
-    videoPlaceholder: @Composable () -> Unit = {},
 ) {
     val palette = LocalStillPalette.current
     val motion = LocalStillMotionEnabled.current
     val haptics = rememberStillHaptics()
     val scope = rememberCoroutineScope()
-    var cardWidthPx by remember { androidx.compose.runtime.mutableFloatStateOf(0f) }
+    val density = LocalDensity.current
+    val downwardDismissPx = with(density) { 88.dp.toPx() }
+    var cardWidthPx by remember { mutableFloatStateOf(0f) }
     val shape = RoundedCornerShape(MiniPlayerCornerRadius)
+    val controlsWidthPx = with(density) { 100.dp.toPx() }
 
-    val swipeModifier = Modifier.pointerInput(motion) {
+    val swipeModifier = Modifier.pointerInput(motion, dragTravelPx, downwardDismissPx) {
         val touchSlop = viewConfiguration.touchSlop
         val tracker = VelocityTracker()
         awaitEachGesture {
             val down = awaitFirstDown(requireUnconsumed = false)
+            // Keep Play/Pause and Close clicks strictly isolated from card drag gestures.
+            if (cardWidthPx > 0f && down.position.x > cardWidthPx - controlsWidthPx) {
+                return@awaitEachGesture
+            }
             var dragMode = 0 // 0 = undecided, 1 = dismiss (x/down), 2 = expand (up)
             var totalDx = 0f
             var totalDy = 0f
             while (true) {
                 val event = awaitPointerEvent()
-                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                val change = event.changes.firstOrNull { it.id == down.id }
+                if (change == null) {
+                    if (dragMode != 0) controller.cancelDrag(scope, motion)
+                    break
+                }
                 if (!change.pressed) {
                     if (dragMode == 1) {
                         val vel = tracker.calculateVelocity()
@@ -485,6 +754,7 @@ internal fun MiniPlayerCardChrome(
                             scope = scope,
                             motionEnabled = motion,
                             cardWidthPx = cardWidthPx,
+                            downwardDismissPx = downwardDismissPx,
                             velocityX = vel.x,
                             velocityY = vel.y,
                             onDismissFinished = onClose,
@@ -495,7 +765,8 @@ internal fun MiniPlayerCardChrome(
                             scope = scope,
                             motionEnabled = motion,
                             velocityY = vel.y,
-                            onExpanded = onExpand,
+                            travelPx = dragTravelPx,
+                            onExpandStart = onExpand,
                         )
                     }
                     break
@@ -506,17 +777,17 @@ internal fun MiniPlayerCardChrome(
                 if (dragMode == 0) {
                     if (abs(totalDx) > touchSlop && abs(totalDx) > abs(totalDy) * 1.15f) {
                         dragMode = 1
-                        controller.beginDrag(scope)
+                        controller.beginDrag()
                         tracker.resetTracking()
                         tracker.addPosition(change.uptimeMillis, change.position)
                     } else if (totalDy > touchSlop && abs(totalDy) > abs(totalDx)) {
                         dragMode = 1
-                        controller.beginDrag(scope)
+                        controller.beginDrag()
                         tracker.resetTracking()
                         tracker.addPosition(change.uptimeMillis, change.position)
                     } else if (totalDy < -touchSlop && abs(totalDy) > abs(totalDx)) {
                         dragMode = 2
-                        controller.beginDrag(scope)
+                        controller.beginDrag()
                         tracker.resetTracking()
                         tracker.addPosition(change.uptimeMillis, change.position)
                     }
@@ -524,12 +795,12 @@ internal fun MiniPlayerCardChrome(
                 if (dragMode == 1) {
                     change.consume()
                     tracker.addPosition(change.uptimeMillis, change.position)
-                    controller.dragDismissTo(scope, totalDx, totalDy, cardWidthPx)
+                    controller.dragDismissTo(totalDx, totalDy, cardWidthPx, downwardDismissPx)
                 } else if (dragMode == 2) {
                     change.consume()
                     tracker.addPosition(change.uptimeMillis, change.position)
-                    val progress = MiniPlayerPhysics.computeExpandProgressAfterDrag(0f, totalDy, 480f)
-                    controller.dragExpandProgressTo(scope, progress)
+                    val progress = MiniPlayerPhysics.computeExpandProgressAfterDrag(0f, totalDy, dragTravelPx)
+                    controller.dragExpandProgressTo(progress)
                 }
             }
         }
@@ -541,9 +812,9 @@ internal fun MiniPlayerCardChrome(
             .height(MiniPlayerCardHeight)
             .onSizeChanged { cardWidthPx = it.width.toFloat() }
             .graphicsLayer {
-                this.alpha = alpha * controller.dismissAlpha.value
-                translationX = controller.dismissOffsetX.value
-                translationY = controller.dismissOffsetY.value
+                this.alpha = alpha * controller.effectiveDismissAlpha
+                translationX = controller.effectiveDismissX
+                translationY = controller.effectiveDismissY
             }
             .shadow(
                 elevation = if (palette.isDark) 10.dp else 8.dp,
@@ -570,20 +841,21 @@ internal fun MiniPlayerCardChrome(
         Row(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(start = 5.dp, end = 4.dp, top = 5.dp, bottom = 5.dp),
+                .padding(start = MiniPlayerVideoInset, end = 4.dp, top = MiniPlayerVideoInset, bottom = MiniPlayerVideoInset),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+            // Destination anchor for the single live video viewport (never hosts a second decoder/surface).
             Box(
                 modifier = Modifier
                     .width(MiniPlayerVideoWidth)
                     .height(MiniPlayerVideoHeight)
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(Color.Black),
-                contentAlignment = Alignment.Center,
-            ) {
-                videoPlaceholder()
-            }
+                    .clip(RoundedCornerShape(MiniPlayerVideoCornerRadius))
+                    .background(Color.Black.copy(alpha = 0.12f))
+                    .onGloballyPositioned { coords ->
+                        onVideoSlotPositioned(coords.boundsInRoot())
+                    },
+            )
 
             Column(
                 modifier = Modifier.weight(1f),
@@ -672,7 +944,7 @@ internal fun MiniPlayerCardChrome(
                                     scope = scope,
                                     motionEnabled = motion,
                                     targetX = cardWidthPx.coerceAtLeast(320f) * 0.9f,
-                                    targetY = 40f,
+                                    targetY = with(density) { 28.dp.toPx() },
                                     onDismissFinished = onClose,
                                 )
                             },

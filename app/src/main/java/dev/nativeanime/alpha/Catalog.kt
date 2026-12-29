@@ -111,6 +111,8 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
@@ -375,11 +377,12 @@ internal fun CatalogApp(playback: PlaybackSessionModel) {
     }
 
     val miniPlayer = playback.miniPlayer
-    val playbackExpanded = activePlayback != null && miniPlayer.mode == PlayerPresentationMode.Expanded
-    val miniPlayerReservesSpace = activePlayback != null && miniPlayer.mode.reservesCatalogSpace
+    val playbackExpanded = activePlayback != null && miniPlayer.ownsFullScreen
+    val miniPlayerReservesSpace = activePlayback != null && miniPlayer.reservesCatalogSpace
     LaunchedEffect(activePlayback) {
         if (activePlayback != null) {
-            miniPlayer.onSessionOpened(scope, effectiveMotion)
+            val initialDest = activity?.let(playback::initialDestinationFor) ?: PlayerDestination.ExpandedPortrait
+            miniPlayer.onSessionOpened(scope, initialDest, effectiveMotion)
         } else {
             miniPlayer.onSessionClosedExternally(scope)
         }
@@ -467,7 +470,16 @@ internal fun CatalogApp(playback: PlaybackSessionModel) {
                                     animeId = it.toLong()
                                 },
                                 launchPlayback = { request ->
-                                    activity?.let { playback.open(it, request) }
+                                    activity?.let { act ->
+                                        val before = playback.session
+                                        playback.open(act, request)
+                                        if (before != null && playback.session === before && !miniPlayer.ownsFullScreen) {
+                                            miniPlayer.expandToPortrait(
+                                                scope = scope,
+                                                motionEnabled = effectiveMotion,
+                                            )
+                                        }
+                                    }
                                 },
                                 rememberArtwork = { anime, artwork ->
                                     posters.cacheHero(anime.id, artwork)
@@ -575,14 +587,14 @@ internal fun CatalogApp(playback: PlaybackSessionModel) {
                     miniPlayer.minimize(
                         scope = scope,
                         motionEnabled = effectiveMotion,
-                        onMinimized = { activity?.let(playback::minimizeOrientation) },
+                        onStartMinimize = { activity?.let(playback::minimizeOrientation) },
                     )
                 },
                 onExpand = {
-                    activity?.let(playback::expandOrientation)
-                    miniPlayer.expand(
+                    miniPlayer.expandToPortrait(
                         scope = scope,
                         motionEnabled = effectiveMotion,
+                        onStartExpand = { activity?.let(playback::expandToPortraitOrientation) },
                     )
                 },
                 close = {
@@ -657,7 +669,9 @@ private fun CatalogBody(
             )
         }
         // Measured destination anchor positioned directly above AlphaNavigation (or above nav bar on Details).
-        val miniBottomOffset = if (dockShown) {
+        // Kept stable across playbackExpanded flips so mini-player transitions never jump mid-flight.
+        val navSlotOccupied = animeId == null && !imeVisible && modalDepth == 0
+        val miniBottomOffset = if (navSlotOccupied) {
             with(density) { navHeightPx.toDp() } + 10.dp + MiniPlayerVerticalGap
         } else {
             MiniPlayerVerticalGap
@@ -931,6 +945,7 @@ private fun HomeScreen(
                 containerColor = palette.surfaceHigh,
                 modifier = Modifier
                     .align(Alignment.TopCenter)
+                    .zIndex(3f)
                     .statusBarsPadding()
                     .displayCutoutPadding()
                     .padding(top = 6.dp),
@@ -1077,10 +1092,12 @@ private fun HomeHeroShowcase(
             ) {
                 HomeBrandHeader(
                     modifier = Modifier
+                        .fillMaxWidth()
                         .statusBarsPadding()
                         .displayCutoutPadding()
-                        .padding(start = 20.dp, top = if (isLandscape) 12.dp else 18.dp)
-                        .align(Alignment.TopStart),
+                        .padding(start = 20.dp, end = 20.dp, top = if (isLandscape) 12.dp else 18.dp)
+                        .align(Alignment.TopStart)
+                        .zIndex(2f),
                 )
             }
         }
@@ -1242,6 +1259,7 @@ private fun HomeHeroShowcase(
                 .fillMaxWidth()
                 .fillMaxHeight(artworkHeightFraction)
                 .align(Alignment.TopCenter)
+                .clipToBounds()
                 .graphicsLayer {
                     // Subtle parallax tracks finger movement continuously without jitter.
                     translationX = dragOffsetX.value * 0.36f
@@ -1292,10 +1310,12 @@ private fun HomeHeroShowcase(
         // Stationary brand bar — never moves horizontally when swiping hero slides.
         HomeBrandHeader(
             modifier = Modifier
+                .fillMaxWidth()
                 .statusBarsPadding()
                 .displayCutoutPadding()
-                .padding(start = 20.dp, top = if (isLandscape) 12.dp else 18.dp)
-                .align(Alignment.TopStart),
+                .padding(start = 20.dp, end = 20.dp, top = if (isLandscape) 12.dp else 18.dp)
+                .align(Alignment.TopStart)
+                .zIndex(2f),
         )
 
         // Anchor the title, metadata, actions and bottom-right pager at the lower edge.
@@ -1465,22 +1485,32 @@ private fun HomeBrandHeader(
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalStillPalette.current
-    Row(
-        modifier = modifier.heightIn(min = 48.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(7.dp),
+    Box(
+        modifier = modifier
+            .heightIn(min = 48.dp)
+            .semantics { contentDescription = "STILL" },
+        contentAlignment = Alignment.CenterStart,
     ) {
-        StillIcon(AlphaIcon.Brand, palette.accent, Modifier.size(24.dp))
-        BasicText(
-            text = "still.",
-            style = TextStyle(
-                color = Color(0xFFF2F4F1),
-                fontSize = 29.sp,
-                fontFamily = StillTitleFont,
-                fontWeight = FontWeight.ExtraBold,
-                letterSpacing = (-2.3).sp,
-            ),
-        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
+        ) {
+            StillIcon(AlphaIcon.Brand, palette.accent, Modifier.size(24.dp))
+            BasicText(
+                text = "still.",
+                style = TextStyle(
+                    color = Color(0xFFF2F4F1),
+                    fontSize = 29.sp,
+                    fontFamily = StillTitleFont,
+                    fontWeight = FontWeight.ExtraBold,
+                    letterSpacing = (-2.3).sp,
+                    shadow = Shadow(
+                        color = Color.Black.copy(alpha = 0.45f),
+                        blurRadius = 8f,
+                    ),
+                ),
+            )
+        }
     }
 }
 

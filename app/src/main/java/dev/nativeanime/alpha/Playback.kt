@@ -23,8 +23,11 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -51,6 +54,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.zIndex
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -869,10 +873,13 @@ internal fun PlaybackScreen(
     var interactionNonce by remember { mutableIntStateOf(0) }
     var scrubbing by remember { mutableStateOf(false) }
     val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
-    val presentationMode = miniPlayer?.mode ?: PlayerPresentationMode.Expanded
-    val isMinimized = presentationMode == PlayerPresentationMode.Mini || presentationMode == PlayerPresentationMode.Dismissing
-    val expandFraction = miniPlayer?.expandProgress?.value ?: 1f
-    val isExpanded = presentationMode == PlayerPresentationMode.Expanded
+    val ownsFullScreen = miniPlayer == null || miniPlayer.ownsFullScreen
+    val expandFraction = miniPlayer?.effectiveExpandProgress ?: 1f
+    val isMinimized = miniPlayer != null && !ownsFullScreen
+    val isExpanded = ownsFullScreen && expandFraction > 0.96f
+    LaunchedEffect(isLandscape, miniPlayer) {
+        miniPlayer?.setOrientationDestination(isLandscape)
+    }
     val bumpInteraction: () -> Unit = { interactionNonce++ }
     SideEffect { configure(playbackPrefs) }
 
@@ -997,7 +1004,7 @@ internal fun PlaybackScreen(
 
     // Only hide system bars during expanded landscape playback.
     // Portrait playback and mini-player states keep transparent edge-to-edge system bars.
-    val hideSystemBars = isExpanded && isLandscape
+    val hideSystemBars = ownsFullScreen && isLandscape
     DisposableEffect(context, hideSystemBars) {
         val window = activity?.window
         val controller = window?.let { WindowCompat.getInsetsController(it, it.decorView) }
@@ -1177,6 +1184,7 @@ internal fun PlaybackScreen(
     var videoZoom by remember { androidx.compose.runtime.mutableFloatStateOf(1f) }
     var videoPanX by remember { androidx.compose.runtime.mutableFloatStateOf(0f) }
     var videoPanY by remember { androidx.compose.runtime.mutableFloatStateOf(0f) }
+    var activeVideoCornerPx by remember { androidx.compose.runtime.mutableFloatStateOf(0f) }
     LaunchedEffect(isLandscape, fitMode, isMinimized) {
         videoZoom = 1f
         videoPanX = 0f
@@ -1184,8 +1192,8 @@ internal fun PlaybackScreen(
     }
 
     val currentVideoContent by rememberUpdatedState<@Composable () -> Unit> {
-        val pinchModifier = if (!isMinimized && !locked) {
-            Modifier.pointerInput(isMinimized, locked) {
+        val pinchModifier = if (isExpanded && !locked) {
+            Modifier.pointerInput(isExpanded, locked) {
                 awaitEachGesture {
                     while (true) {
                         val event = awaitPointerEvent()
@@ -1213,7 +1221,7 @@ internal fun PlaybackScreen(
             Modifier
         }
         Box(Modifier.fillMaxSize().onSizeChanged { videoHeightPx = it.height }.then(pinchModifier)) {
-            val videoTransformModifier = if (videoZoom > 1.001f && !isMinimized) {
+            val videoTransformModifier = if (videoZoom > 1.001f && isExpanded) {
                 Modifier.fillMaxSize().graphicsLayer {
                     scaleX = videoZoom
                     scaleY = videoZoom
@@ -1228,6 +1236,7 @@ internal fun PlaybackScreen(
                     MpvVideoSurface(
                         transport = mpvTransport,
                         modifier = videoTransformModifier,
+                        cornerRadiusPx = activeVideoCornerPx,
                     )
                 }
             } else {
@@ -1241,6 +1250,16 @@ internal fun PlaybackScreen(
                                 videoView = this
                                 this.player = media3Player
                                 this.resizeMode = resizeMode
+                                if (android.os.Build.VERSION.SDK_INT >= 31) {
+                                    tag = activeVideoCornerPx
+                                    outlineProvider = object : android.view.ViewOutlineProvider() {
+                                        override fun getOutline(view: android.view.View, outline: android.graphics.Outline) {
+                                            val r = (view.tag as? Float ?: 0f).coerceAtLeast(0f)
+                                            outline.setRoundRect(0, 0, view.width, view.height, r)
+                                        }
+                                    }
+                                    clipToOutline = activeVideoCornerPx > 0.5f
+                                }
                                 // Hide stock SubtitleView inside AspectRatioFrameLayout so video resize/crop/stretch
                                 // never transforms subtitle geometry.
                                 subtitleView?.visibility = android.view.View.GONE
@@ -1251,6 +1270,14 @@ internal fun PlaybackScreen(
                             if (it.player !== media3Player) it.player = media3Player
                             if (it.resizeMode != resizeMode) it.resizeMode = resizeMode
                             it.subtitleView?.visibility = android.view.View.GONE
+                            if (android.os.Build.VERSION.SDK_INT >= 31) {
+                                val prev = it.tag as? Float ?: -1f
+                                if (kotlin.math.abs(prev - activeVideoCornerPx) > 0.5f) {
+                                    it.tag = activeVideoCornerPx
+                                    it.clipToOutline = activeVideoCornerPx > 0.5f
+                                    it.invalidateOutline()
+                                }
+                            }
                         },
                         onRelease = {
                             it.player = null
@@ -1297,97 +1324,182 @@ internal fun PlaybackScreen(
         ?.let { "E$displayEpNum · $it" }
         ?: "Episode $displayEpNum of ${episodes.size}"
 
-    val expandedAlpha = if (miniPlayer == null) 1f else ((expandFraction - 0.28f) / 0.72f).coerceIn(0f, 1f)
-    val miniAlpha = if (miniPlayer == null) 0f else (1f - (expandFraction / 0.55f)).coerceIn(0f, 1f)
-    val expandedCorner = if (miniPlayer == null) 0.dp else {
+    val expandedChromeAlpha = if (miniPlayer == null) 1f else ((expandFraction - 0.25f) / 0.75f).coerceIn(0f, 1f)
+    val miniChromeAlpha = if (miniPlayer == null) 0f else (1f - (expandFraction / 0.55f)).coerceIn(0f, 1f)
+    val palette = LocalStillPalette.current
+
+    val expandedVideoCornerDp = if (isLandscape) 0.dp else 22.dp
+    val videoCornerDp = if (miniPlayer == null) {
+        expandedVideoCornerDp
+    } else {
         MiniPlayerPhysics.interpolateRadius(
-            mini = MiniPlayerCornerRadius,
-            expanded = 0.dp,
+            mini = MiniPlayerVideoCornerRadius,
+            expanded = expandedVideoCornerDp,
             fraction = expandFraction,
         )
     }
 
-    val dragDownToMinimizeModifier = if (miniPlayer != null && onMinimize != null && !locked && !playerModalOpen && !isMinimized) {
-        Modifier.pointerInput(motionEnabled, locked, playerModalOpen, isMinimized) {
-            val touchSlop = viewConfiguration.touchSlop
-            val tracker = androidx.compose.ui.input.pointer.util.VelocityTracker()
-            awaitEachGesture {
-                val down = awaitFirstDown(requireUnconsumed = false)
-                // Only initiate swipe-down-to-minimize from the upper drag zone so side volume/brightness gestures remain untouched.
-                val inTopZone = down.position.y < size.height * 0.22f
-                if (!inTopZone) return@awaitEachGesture
-                var dragging = false
-                var totalDx = 0f
-                var totalDy = 0f
-                while (true) {
-                    val event = awaitPointerEvent()
-                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                    if (!change.pressed) {
+    androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxSize()) {
+        val density = androidx.compose.ui.platform.LocalDensity.current
+        val layoutDirection = androidx.compose.ui.platform.LocalLayoutDirection.current
+        val rootWidthPx = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
+        val rootHeightPx = with(density) { maxHeight.toPx() }.coerceAtLeast(1f)
+
+        val safeInsets = WindowInsets.safeDrawing.asPaddingValues()
+        val bottomInsetPx = with(density) { safeInsets.calculateBottomPadding().toPx() }
+        val leftInsetPx = with(density) { safeInsets.calculateLeftPadding(layoutDirection).toPx() }
+        val rightInsetPx = with(density) { safeInsets.calculateRightPadding(layoutDirection).toPx() }
+        val topInsetPx = with(density) { safeInsets.calculateTopPadding().toPx() }
+
+        val miniCardHeightPx = with(density) { MiniPlayerCardHeight.toPx() }
+        val miniMarginPx = with(density) { MiniPlayerHorizontalMargin.toPx() }
+        val miniBottomClearancePx = bottomInsetPx + with(density) { 82.dp.toPx() }
+        val miniCardRect = MiniPlayerPhysics.resolveMiniCardBounds(
+            measured = miniPlayer?.measuredMiniCardBounds,
+            rootWidthPx = rootWidthPx,
+            rootHeightPx = rootHeightPx,
+            horizontalMarginPx = miniMarginPx,
+            cardHeightPx = miniCardHeightPx,
+            bottomClearancePx = miniBottomClearancePx,
+        )
+        val miniVideoRect = MiniPlayerPhysics.resolveMiniVideoBounds(
+            cardBounds = miniCardRect,
+            measuredVideo = miniPlayer?.measuredMiniVideoBounds,
+            insetPx = with(density) { MiniPlayerVideoInset.toPx() },
+            videoWidthPx = with(density) { MiniPlayerVideoWidth.toPx() },
+            videoHeightPx = with(density) { MiniPlayerVideoHeight.toPx() },
+        )
+
+        val measuredExpanded = miniPlayer?.measuredExpandedVideoBounds
+        val validExpanded = measuredExpanded != null &&
+            measuredExpanded.width >= 160f &&
+            measuredExpanded.height >= 90f &&
+            measuredExpanded.right <= rootWidthPx + 4f &&
+            measuredExpanded.bottom <= rootHeightPx + 4f &&
+            if (isLandscape) {
+                measuredExpanded.height >= rootHeightPx * 0.7f
+            } else {
+                measuredExpanded.height < rootHeightPx * 0.75f
+            }
+        val expandedVideoRect = if (validExpanded) {
+            measuredExpanded
+        } else if (isLandscape) {
+            androidx.compose.ui.geometry.Rect(0f, 0f, rootWidthPx, rootHeightPx)
+        } else {
+            MiniPlayerPhysics.computeDefaultPortraitVideoRect(
+                rootWidthPx = rootWidthPx,
+                leftInsetPx = leftInsetPx,
+                rightInsetPx = rightInsetPx,
+                topInsetPx = topInsetPx,
+                horizontalPaddingPx = with(density) { 12.dp.toPx() },
+                verticalPaddingPx = with(density) { 10.dp.toPx() },
+                headerHeightPx = with(density) { 52.dp.toPx() },
+                sectionSpacingPx = with(density) { 10.dp.toPx() },
+            )
+        }
+
+        val activeVideoRect = if (miniPlayer == null || expandFraction >= 0.999f) {
+            expandedVideoRect
+        } else {
+            MiniPlayerPhysics.interpolateRect(miniVideoRect, expandedVideoRect, expandFraction)
+        }
+        val dragTravelPx = (miniVideoRect.top - expandedVideoRect.top).let { kotlin.math.abs(it) }.coerceAtLeast(with(density) { 180.dp.toPx() })
+        val dismissFactor = if (miniPlayer == null) 0f else (1f - (expandFraction / 0.15f)).coerceIn(0f, 1f)
+        val dismissX = (miniPlayer?.effectiveDismissX ?: 0f) * dismissFactor
+        val dismissY = (miniPlayer?.effectiveDismissY ?: 0f) * dismissFactor
+        val dismissAlpha = if (miniPlayer == null) 1f else if (expandFraction < 0.25f) miniPlayer.effectiveDismissAlpha else 1f
+        val cornerPx = with(density) { videoCornerDp.toPx() }
+        SideEffect { activeVideoCornerPx = cornerPx }
+
+        val dragDownToMinimizeModifier = if (miniPlayer != null && onMinimize != null && !locked && !playerModalOpen && ownsFullScreen) {
+            Modifier.pointerInput(motionEnabled, locked, playerModalOpen, ownsFullScreen, dragTravelPx) {
+                val touchSlop = viewConfiguration.touchSlop
+                val tracker = androidx.compose.ui.input.pointer.util.VelocityTracker()
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val inTopZone = down.position.y < (if (isLandscape) size.height * 0.22f else expandedVideoRect.bottom)
+                    if (!inTopZone) return@awaitEachGesture
+                    var dragging = false
+                    var totalDx = 0f
+                    var totalDy = 0f
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == down.id }
+                        if (change == null) {
+                            if (dragging) miniPlayer.cancelDrag(scope, motionEnabled)
+                            break
+                        }
+                        if (!change.pressed) {
+                            if (dragging) {
+                                val velY = tracker.calculateVelocity().y
+                                miniPlayer.endExpandDrag(
+                                    scope = scope,
+                                    motionEnabled = motionEnabled,
+                                    velocityY = velY,
+                                    travelPx = dragTravelPx,
+                                    onMinimizeStart = {
+                                        activity?.let { act ->
+                                            if (isLandscape) act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                                        }
+                                    },
+                                    onExpandStart = { onExpand?.invoke() },
+                                )
+                            }
+                            break
+                        }
+                        totalDx = change.position.x - down.position.x
+                        totalDy = change.position.y - down.position.y
+                        if (!dragging) {
+                            if (kotlin.math.abs(totalDx) > touchSlop && kotlin.math.abs(totalDx) > kotlin.math.abs(totalDy)) break
+                            if (totalDy > touchSlop * 1.4f && totalDy > kotlin.math.abs(totalDx) * 1.4f) {
+                                dragging = true
+                                miniPlayer.beginDrag()
+                                tracker.resetTracking()
+                                tracker.addPosition(change.uptimeMillis, change.position)
+                            }
+                        }
                         if (dragging) {
-                            val velY = tracker.calculateVelocity().y
-                            miniPlayer.endExpandDrag(
-                                scope = scope,
-                                motionEnabled = motionEnabled,
-                                velocityY = velY,
-                                onMinimized = {
-                                    activity?.let { act ->
-                                        if (isLandscape) act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
-                                    }
-                                },
-                                onExpanded = { onExpand?.invoke() },
-                            )
-                        }
-                        break
-                    }
-                    totalDx = change.position.x - down.position.x
-                    totalDy = change.position.y - down.position.y
-                    if (!dragging) {
-                        if (kotlin.math.abs(totalDx) > touchSlop && kotlin.math.abs(totalDx) > kotlin.math.abs(totalDy)) break
-                        if (totalDy > touchSlop * 1.4f && totalDy > kotlin.math.abs(totalDx) * 1.4f) {
-                            dragging = true
-                            miniPlayer.beginDrag(scope)
-                            tracker.resetTracking()
+                            change.consume()
                             tracker.addPosition(change.uptimeMillis, change.position)
+                            val progress = MiniPlayerPhysics.computeExpandProgressAfterDrag(
+                                startProgress = 1f,
+                                deltaY = totalDy.coerceAtLeast(0f),
+                                dragRangePx = dragTravelPx,
+                            )
+                            miniPlayer.dragExpandProgressTo(progress)
                         }
-                    }
-                    if (dragging) {
-                        change.consume()
-                        tracker.addPosition(change.uptimeMillis, change.position)
-                        val progress = MiniPlayerPhysics.computeExpandProgressAfterDrag(
-                            startProgress = 1f,
-                            deltaY = totalDy.coerceAtLeast(0f),
-                            dragRangePx = (size.height * 0.65f).coerceAtLeast(280f),
-                        )
-                        miniPlayer.dragExpandProgressTo(scope, progress)
                     }
                 }
             }
+        } else {
+            Modifier
         }
-    } else {
-        Modifier
-    }
 
-    if (miniPlayer != null && isMinimized) {
-        // When settled in Mini mode, render only the MiniPlayerCardChrome docked directly above AlphaNavigation.
-        val miniBounds = miniPlayer.measuredMiniCardBounds
-        Box(Modifier.fillMaxSize()) {
-            val cardModifier = if (miniBounds != null) {
-                val density = androidx.compose.ui.platform.LocalDensity.current
+        // Layer 0: Fullscreen backdrop scrim; consumes touches immediately while expanding/expanded so Home never leaks input.
+        if (miniPlayer == null || expandFraction > 0.01f || ownsFullScreen) {
+            val blockHome = miniPlayer == null || ownsFullScreen || expandFraction > 0.12f
+            Box(
                 Modifier
-                    .graphicsLayer {
-                        translationX = miniBounds.left
-                        translationY = miniBounds.top
-                    }
+                    .fillMaxSize()
+                    .zIndex(0f)
+                    .graphicsLayer { alpha = if (miniPlayer == null) 1f else expandFraction.coerceIn(0f, 1f) }
+                    .background(if (isLandscape) Color.Black else palette.background)
                     .then(
-                        with(density) {
-                            Modifier.size(miniBounds.width.toDp(), miniBounds.height.toDp())
+                        if (blockHome) {
+                            Modifier.pointerInput(Unit) {
+                                awaitEachGesture {
+                                    awaitFirstDown(requireUnconsumed = false)
+                                }
+                            }
+                        } else {
+                            Modifier
                         },
-                    )
-            } else {
-                Modifier
-                    .align(androidx.compose.ui.Alignment.BottomCenter)
-                    .padding(horizontal = MiniPlayerHorizontalMargin, vertical = 88.dp)
-            }
+                    ),
+            )
+        }
+
+        // Layer 1: Floating mini-player card chrome (background, text, controls, progress bar) without duplicating video.
+        if (miniPlayer != null && miniChromeAlpha > 0.01f) {
             MiniPlayerCardChrome(
                 title = request.animeTitle,
                 episodeLabel = miniEpisodeLabel,
@@ -1400,55 +1512,78 @@ internal fun PlaybackScreen(
                 onExpand = { onExpand?.invoke() },
                 onTogglePlayback = ::togglePlayback,
                 onClose = close,
-                modifier = cardModifier,
-                alpha = 1f,
-                videoPlaceholder = { video() },
+                onVideoSlotPositioned = { bounds -> miniPlayer.measuredMiniVideoBounds = bounds },
+                dragTravelPx = dragTravelPx,
+                modifier = Modifier
+                    .zIndex(1f)
+                    .graphicsLayer {
+                        translationX = miniCardRect.left
+                        translationY = miniCardRect.top
+                    }
+                    .then(
+                        with(density) {
+                            Modifier.size(miniCardRect.width.toDp(), miniCardRect.height.toDp())
+                        },
+                    ),
+                alpha = miniChromeAlpha,
             )
         }
-    } else {
-        androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxSize()) {
-            val density = androidx.compose.ui.platform.LocalDensity.current
-            val rootWidthPx = with(density) { maxWidth.toPx() }
-            val rootHeightPx = with(density) { maxHeight.toPx() }
-            val miniBounds = miniPlayer?.measuredMiniCardBounds
-            val targetOffsetY = if (miniBounds != null) miniBounds.top * (1f - expandFraction) else (rootHeightPx * 0.78f * (1f - expandFraction))
-            val targetScaleX = if (miniBounds != null && rootWidthPx > 0f) {
-                1f + ((miniBounds.width / rootWidthPx) - 1f) * (1f - expandFraction)
-            } else {
-                1f - 0.14f * (1f - expandFraction)
-            }
-            val targetScaleY = if (miniBounds != null && rootHeightPx > 0f) {
-                1f + ((miniBounds.height / rootHeightPx) - 1f) * (1f - expandFraction)
-            } else {
-                1f - 0.35f * (1f - expandFraction)
-            }
-            val shape = if (expandFraction >= 0.999f) androidx.compose.ui.graphics.RectangleShape else androidx.compose.foundation.shape.RoundedCornerShape(expandedCorner)
 
-            // Scrim dims the catalog underneath continuously during minimize/expand drag.
-            if (miniPlayer != null && expandFraction < 0.999f) {
-                Box(
-                    Modifier
-                        .fillMaxSize()
-                        .graphicsLayer { alpha = (expandFraction * 0.92f).coerceIn(0f, 1f) }
-                        .background(Color.Black),
+        // Layer 2: SINGLE live video viewport placed directly at activeVideoRect (no whole-screen scaleX/scaleY, no duplicate SurfaceView).
+        val miniVideoTapModifier = if (miniPlayer != null && !ownsFullScreen && !miniPlayer.isDismissing && expandFraction < 0.2f) {
+            Modifier.pointerInput(onExpand) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val startPos = down.position
+                    val touchSlop = viewConfiguration.touchSlop
+                    var moved = false
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                        if (!change.pressed) {
+                            if (!moved) onExpand?.invoke()
+                            break
+                        }
+                        if ((change.position - startPos).getDistance() > touchSlop) moved = true
+                    }
+                }
+            }
+        } else {
+            Modifier
+        }
+        Box(
+            modifier = Modifier
+                .zIndex(2f)
+                .graphicsLayer {
+                    translationX = activeVideoRect.left + dismissX
+                    translationY = activeVideoRect.top + dismissY
+                    alpha = dismissAlpha
+                    if (cornerPx > 0.5f) {
+                        clip = true
+                        shape = androidx.compose.foundation.shape.RoundedCornerShape(videoCornerDp)
+                    }
+                }
+                .then(
+                    with(density) {
+                        Modifier.size(
+                            activeVideoRect.width.coerceAtLeast(1f).toDp(),
+                            activeVideoRect.height.coerceAtLeast(1f).toDp(),
+                        )
+                    },
                 )
-            }
+                .background(Color.Black)
+                .then(miniVideoTapModifier),
+        ) {
+            video()
+        }
 
+        // Layer 3: Expanded player chrome & portrait episode browser (transparent video slot so Layer 2 stays visible).
+        if (miniPlayer == null || expandFraction > 0.04f) {
             Box(
                 Modifier
                     .fillMaxSize()
-                    .graphicsLayer {
-                        if (miniPlayer != null && expandFraction < 0.999f) {
-                            transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0.5f, 0f)
-                            translationY = targetOffsetY
-                            scaleX = targetScaleX
-                            scaleY = targetScaleY
-                            alpha = expandedAlpha.coerceAtLeast(0.18f)
-                            clip = true
-                            this.shape = shape
-                        }
-                    }
-                    .background(Color.Black)
+                    .zIndex(3f)
+                    .graphicsLayer { alpha = expandedChromeAlpha }
                     .then(dragDownToMinimizeModifier),
             ) {
                 PlayerControlsOverlay(
@@ -1532,12 +1667,14 @@ internal fun PlaybackScreen(
                         controlsVisible = true
                         bumpInteraction()
                         if (activity != null) {
-                            activity.requestedOrientation = if (isLandscape) {
+                            val target = if (isLandscape) {
                                 ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
                             } else {
                                 ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                             }
-                            orientationOverride = activity.requestedOrientation
+                            activity.requestedOrientation = target
+                            orientationOverride = target
+                            miniPlayer?.setOrientationDestination(!isLandscape)
                             persist()
                         } else {
                             showFeedback("Rotate device for landscape")
@@ -1565,7 +1702,9 @@ internal fun PlaybackScreen(
                     onBuildDiagnostics = { buildDiagnosticsReport() },
                     onMinimize = onMinimize,
                     minimized = miniPlayer != null && expandFraction < 0.85f,
-                    video = video,
+                    externalVideoHost = true,
+                    onVideoBoundsChanged = { bounds -> miniPlayer?.measuredExpandedVideoBounds = bounds },
+                    video = {},
                 )
 
                 if (sourceSheetOpen) {
@@ -1584,35 +1723,6 @@ internal fun PlaybackScreen(
                         onDismiss = { sourceSheetOpen = false },
                     )
                 }
-            }
-
-            // Cross-fade the mini-player card chrome smoothly in at destination bounds during drag/minimize.
-            if (miniPlayer != null && miniAlpha > 0.01f && miniBounds != null) {
-                val cardModifier = Modifier
-                    .graphicsLayer {
-                        translationX = miniBounds.left
-                        translationY = miniBounds.top
-                    }
-                    .then(
-                        with(density) {
-                            Modifier.size(miniBounds.width.toDp(), miniBounds.height.toDp())
-                        },
-                    )
-                MiniPlayerCardChrome(
-                    title = request.animeTitle,
-                    episodeLabel = miniEpisodeLabel,
-                    isPlaying = activeTransport.snapshot.isPlaying,
-                    isBuffering = activeTransport.snapshot.state == PlayerPlaybackState.Buffering,
-                    positionMs = activeTransport.positionMs,
-                    bufferedPositionMs = activeTransport.bufferedPositionMs,
-                    durationMs = activeTransport.snapshot.durationMs,
-                    controller = miniPlayer,
-                    onExpand = { onExpand?.invoke() },
-                    onTogglePlayback = ::togglePlayback,
-                    onClose = close,
-                    modifier = cardModifier,
-                    alpha = miniAlpha,
-                )
             }
         }
     }

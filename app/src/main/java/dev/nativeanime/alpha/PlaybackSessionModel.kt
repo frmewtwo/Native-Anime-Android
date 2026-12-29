@@ -32,7 +32,7 @@ internal class PlaybackSessionModel(private val state: SavedStateHandle) : ViewM
             }
         }
         val active = session
-        if (active != null && miniPlayer.mode == PlayerPresentationMode.Expanded) {
+        if (active != null && miniPlayer.destination.isExpanded) {
             active.orientationOverride?.let { orientation ->
                 if (activity.requestedOrientation != orientation) activity.requestedOrientation = orientation
             }
@@ -48,7 +48,7 @@ internal class PlaybackSessionModel(private val state: SavedStateHandle) : ViewM
                 existing.request.episodes.getOrNull(existing.index)?.key ==
                 request.episodes.getOrNull(request.initialIndex)?.key
             if (sameEpisode) {
-                expandOrientation(activity)
+                expandToPortraitOrientation(activity)
                 return
             }
             existing.close()
@@ -74,20 +74,41 @@ internal class PlaybackSessionModel(private val state: SavedStateHandle) : ViewM
         }
     }
 
-    fun minimizeOrientation(activity: Activity) {
-        val active = session ?: return
-        if (activity.requestedOrientation != active.initialOrientation) {
-            activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+    fun initialDestinationFor(activity: Activity): PlayerDestination {
+        val active = session ?: return PlayerDestination.ExpandedPortrait
+        val override = active.orientationOverride
+        if (override == ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE ||
+            override == ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE ||
+            override == ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE
+        ) {
+            return PlayerDestination.ExpandedLandscape
         }
+        val isLandscapeNow = activity.resources.configuration.orientation ==
+            android.content.res.Configuration.ORIENTATION_LANDSCAPE
+        return if (isLandscapeNow) PlayerDestination.ExpandedLandscape else PlayerDestination.ExpandedPortrait
     }
 
-    fun expandOrientation(activity: Activity) {
+    fun minimizeOrientation(activity: Activity) {
         val active = session ?: return
         val isPhone = activity.resources.configuration.smallestScreenWidthDp < 600
         if (!isPhone || activity.isInMultiWindowMode) return
-        val target = active.orientationOverride ?: resolveActivityOrientationForDefault(
-            StillPreferencesStore.get(activity.applicationContext).playbackPreferences.value.defaultOrientation,
-        )
+        val target = ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+        if (activity.requestedOrientation != target && active.initialOrientation != ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE) {
+            activity.requestedOrientation = target
+        }
+    }
+
+    /**
+     * Expanding from the mini-player ALWAYS targets dedicated portrait playback.
+     * Fullscreen landscape is only entered when the user explicitly selects fullscreen.
+     */
+    fun expandToPortraitOrientation(activity: Activity) {
+        val active = session ?: return
+        val isPhone = activity.resources.configuration.smallestScreenWidthDp < 600
+        if (!isPhone || activity.isInMultiWindowMode) return
+        val target = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        active.orientationOverride = target
+        active.persist()
         if (activity.requestedOrientation != target) {
             activity.requestedOrientation = target
         }

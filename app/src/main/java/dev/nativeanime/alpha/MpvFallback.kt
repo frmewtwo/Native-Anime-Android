@@ -1336,11 +1336,24 @@ internal object MpvErrorPolicy {
 internal fun MpvVideoSurface(
     transport: MpvPlayerTransport,
     modifier: Modifier = Modifier,
+    cornerRadiusPx: Float = 0f,
 ) {
     AndroidView(
         modifier = modifier.fillMaxSize(),
         factory = { viewContext ->
             SurfaceView(viewContext).apply {
+                setZOrderOnTop(false)
+                setZOrderMediaOverlay(false)
+                if (Build.VERSION.SDK_INT >= 31) {
+                    tag = cornerRadiusPx
+                    outlineProvider = object : android.view.ViewOutlineProvider() {
+                        override fun getOutline(view: android.view.View, outline: android.graphics.Outline) {
+                            val r = (view.tag as? Float ?: 0f).coerceAtLeast(0f)
+                            outline.setRoundRect(0, 0, view.width, view.height, r)
+                        }
+                    }
+                    clipToOutline = cornerRadiusPx > 0.5f
+                }
                 holder.addCallback(object : SurfaceHolder.Callback {
                     override fun surfaceCreated(holder: SurfaceHolder) {
                         transport.attachSurface(holder, holder.surface, width, height)
@@ -1354,6 +1367,16 @@ internal fun MpvVideoSurface(
                         transport.detachSurface(holder)
                     }
                 })
+            }
+        },
+        update = { view ->
+            if (Build.VERSION.SDK_INT >= 31) {
+                val previous = view.tag as? Float ?: -1f
+                if (kotlin.math.abs(previous - cornerRadiusPx) > 0.5f) {
+                    view.tag = cornerRadiusPx
+                    view.clipToOutline = cornerRadiusPx > 0.5f
+                    view.invalidateOutline()
+                }
             }
         },
         onRelease = {

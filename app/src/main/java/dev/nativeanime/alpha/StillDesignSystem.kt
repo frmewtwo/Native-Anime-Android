@@ -1986,6 +1986,7 @@ internal fun StillConnectedDockButton(
     tonal: Boolean = false,
     accent: Boolean = false,
     active: Boolean = false,
+    fillSlotWidth: Boolean = false,
     contentDescriptionText: String = label,
     onClick: () -> Unit,
 ) {
@@ -2032,11 +2033,26 @@ internal fun StillConnectedDockButton(
         tonal -> palette.ink
         else -> Color(0xFFF2F4F1)
     }
-    // Fixed outer slot keeps neighboring items and group bounds completely stationary on press.
-    Box(
-        modifier = modifier
+    // Outer touch slot is strictly bounded (min 48dp touch height, content-aware min/max width when not weighted).
+    // Inner visible pill never calls fillMaxWidth() inside an unbounded Row so neighboring controls stay visible.
+    val outerSlotModifier = if (fillSlotWidth) {
+        modifier.heightIn(min = 48.dp)
+    } else {
+        modifier
             .heightIn(min = 48.dp)
-            .widthIn(min = 58.dp)
+            .widthIn(min = 58.dp, max = 96.dp)
+    }
+    val innerPillModifier = if (fillSlotWidth) {
+        Modifier
+            .fillMaxWidth()
+            .heightIn(min = 46.dp)
+    } else {
+        Modifier
+            .widthIn(min = 58.dp, max = 96.dp)
+            .height(46.dp)
+    }
+    Box(
+        modifier = outerSlotModifier
             .clickable(
                 interactionSource = interaction,
                 indication = null,
@@ -2053,9 +2069,7 @@ internal fun StillConnectedDockButton(
         contentAlignment = Alignment.Center,
     ) {
         Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 46.dp)
+            modifier = innerPillModifier
                 .stillSpringPress(interaction, pressedScale = 0.94f)
                 .clip(shape)
                 .background(bg)

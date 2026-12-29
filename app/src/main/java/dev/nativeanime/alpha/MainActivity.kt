@@ -118,7 +118,7 @@ class MainActivity : ComponentActivity() {
                     val isLandscape = androidx.compose.ui.platform.LocalConfiguration.current.orientation ==
                         android.content.res.Configuration.ORIENTATION_LANDSCAPE
                     val immersivePlayback = playback.session != null &&
-                        playback.miniPlayer.mode == PlayerPresentationMode.Expanded &&
+                        playback.miniPlayer.ownsFullScreen &&
                         isLandscape
                     androidx.compose.runtime.LaunchedEffect(isDark, bgArgb, immersivePlayback) {
                         if (!immersivePlayback) {
