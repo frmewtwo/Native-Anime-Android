@@ -105,6 +105,29 @@ pub enum ProviderHealthStatus {
     Broken,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, uniffi::Enum)]
+pub enum ExtensionLifecycleState {
+    Installing,
+    Validating,
+    #[default]
+    Registered,
+    Initializing,
+    Ready,
+    Disabled,
+    Updating,
+    Failed,
+    Untrusted,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, uniffi::Enum)]
+pub enum MatchConfidence {
+    Verified,
+    High,
+    Medium,
+    Low,
+    Rejected,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, uniffi::Enum)]
 pub enum TaskPriority {
     Critical,
@@ -287,6 +310,20 @@ pub struct InstalledExtensionRecord {
     pub health_status: ProviderHealthStatus,
     pub last_error: Option<String>,
     pub consecutive_failures: u32,
+    #[serde(default)]
+    pub lifecycle_state: ExtensionLifecycleState,
+    #[serde(default)]
+    pub cooldown_remaining_secs: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+pub struct AvailableExtensionRecord {
+    pub manifest: ExtensionManifest,
+    pub repository_id: String,
+    pub repository_name: String,
+    pub trust_state: ExtensionTrustState,
+    pub is_installed: bool,
+    pub is_update: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
@@ -309,6 +346,18 @@ pub struct AnimeMatch {
     pub season: Option<u32>,
     pub format: Option<String>,
     pub release_year: Option<u16>,
+    #[serde(default)]
+    pub confidence: Option<MatchConfidence>,
+    #[serde(default)]
+    pub is_pinned: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, uniffi::Record)]
+pub struct AnimeMatchCandidate {
+    pub matched: AnimeMatch,
+    pub confidence: MatchConfidence,
+    pub score: f64,
+    pub reason: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]

@@ -1,8 +1,9 @@
 pub mod cache;
 pub mod discovery;
-mod latency;
+pub mod latency;
 pub mod manager;
 pub mod manifest;
+pub mod matching;
 pub mod network_bridge;
 pub mod runtime;
 pub mod scheduler;
@@ -322,4 +323,62 @@ pub fn clear_extension_cache() {
 #[uniffi::export]
 pub fn compute_extension_sha256(script_source: String) -> String {
     security::sha256_hex(script_source.as_bytes())
+}
+
+#[uniffi::export]
+pub fn list_available_extension_entries() -> Vec<AvailableExtensionRecord> {
+    manager()
+        .map(|m| m.list_available_entries())
+        .unwrap_or_default()
+}
+
+#[uniffi::export]
+pub fn get_extension_registry_generation() -> u64 {
+    manager().map(|m| m.registry_generation()).unwrap_or(0)
+}
+
+#[uniffi::export]
+pub fn reset_extension_provider_health(provider_id: String) {
+    if let Ok(m) = manager() {
+        m.reset_provider_health(&provider_id);
+    }
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn search_extension_candidates(
+    provider_id: String,
+    query: AnimeQuery,
+    priority: TaskPriority,
+) -> Result<Vec<AnimeMatchCandidate>, ExtensionError> {
+    manager()?
+        .search_candidates(&provider_id, query, priority)
+        .await
+}
+
+#[uniffi::export]
+pub fn pin_extension_match(
+    provider_id: String,
+    anilist_id: u32,
+    season: Option<u32>,
+    matched: AnimeMatch,
+) -> Result<(), ExtensionError> {
+    manager()?.pin_match(&provider_id, anilist_id, season, matched)
+}
+
+#[uniffi::export]
+pub fn clear_extension_match_pin(
+    provider_id: String,
+    anilist_id: u32,
+    season: Option<u32>,
+) -> Result<(), ExtensionError> {
+    manager()?.clear_match_pin(&provider_id, anilist_id, season)
+}
+
+#[uniffi::export]
+pub fn get_pinned_extension_match(
+    provider_id: String,
+    anilist_id: u32,
+    season: Option<u32>,
+) -> Option<AnimeMatch> {
+    manager().ok()?.get_pinned_match(&provider_id, anilist_id, season)
 }

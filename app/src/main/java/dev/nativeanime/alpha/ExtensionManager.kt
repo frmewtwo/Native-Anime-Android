@@ -18,13 +18,17 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.withLock
+import uniffi.native_anime_core.AnimeMatch
+import uniffi.native_anime_core.AnimeMatchCandidate
 import uniffi.native_anime_core.AnimeQuery
 import uniffi.native_anime_core.AudioVariant
+import uniffi.native_anime_core.AvailableExtensionRecord
 import uniffi.native_anime_core.DiscoveryResult
 import uniffi.native_anime_core.DiscoveryUpdate
 import uniffi.native_anime_core.ExtensionDiscoveryListener
 import uniffi.native_anime_core.ExtensionDeviceConfig
 import uniffi.native_anime_core.ExtensionException
+import uniffi.native_anime_core.ExtensionLifecycleState
 import uniffi.native_anime_core.ExtensionManifest
 import uniffi.native_anime_core.ExtensionTrustState
 import uniffi.native_anime_core.InstalledExtensionRecord
@@ -38,21 +42,27 @@ import uniffi.native_anime_core.StreamTransport
 import uniffi.native_anime_core.TaskPriority
 import uniffi.native_anime_core.addExtensionRepository
 import uniffi.native_anime_core.clearExtensionCache
+import uniffi.native_anime_core.clearExtensionMatchPin
 import uniffi.native_anime_core.configureExtensionDevice
 import uniffi.native_anime_core.configureExtensions
 import uniffi.native_anime_core.discoverExtensionSources
 import uniffi.native_anime_core.discoverExtensionSourcesProgressively
 import uniffi.native_anime_core.extensionSdkVersion
 import uniffi.native_anime_core.getExtensionPoolStats
+import uniffi.native_anime_core.getExtensionRegistryGeneration
 import uniffi.native_anime_core.installExtensionFromRepository
+import uniffi.native_anime_core.listAvailableExtensionEntries
 import uniffi.native_anime_core.listAvailableExtensions
 import uniffi.native_anime_core.listExtensionRepositories
 import uniffi.native_anime_core.listInstalledExtensions
 import uniffi.native_anime_core.notifyExtensionMemoryPressure
+import uniffi.native_anime_core.pinExtensionMatch
 import uniffi.native_anime_core.refreshExtensionRepository
 import uniffi.native_anime_core.removeExtensionRepository
 import uniffi.native_anime_core.removeInstalledExtension
+import uniffi.native_anime_core.resetExtensionProviderHealth
 import uniffi.native_anime_core.rollbackInstalledExtension
+import uniffi.native_anime_core.searchExtensionCandidates
 import uniffi.native_anime_core.setExtensionActivePlayback
 import uniffi.native_anime_core.setExtensionRepositoryTrust
 import uniffi.native_anime_core.setInstalledExtensionEnabled
@@ -107,6 +117,9 @@ internal data class ExtensionInstalledUiItem(
     val lastError: String?,
     val settingsJson: String,
     val domains: List<String>,
+    val repositoryId: String? = null,
+    val lifecycleState: ExtensionLifecycleState = ExtensionLifecycleState.REGISTERED,
+    val cooldownRemainingSecs: Long = 0L,
 )
 
 @Immutable
@@ -224,6 +237,24 @@ internal object ExtensionSourcePolicy {
         lastError = record.lastError,
         settingsJson = record.settingsJson,
         domains = record.manifest.networkPermissions.domains,
+        repositoryId = record.repositoryId,
+        lifecycleState = record.lifecycleState,
+        cooldownRemainingSecs = record.cooldownRemainingSecs.toLong(),
+    )
+
+    fun mapAvailableEntry(record: AvailableExtensionRecord): ExtensionAvailableUiItem = ExtensionAvailableUiItem(
+        id = record.manifest.id,
+        name = record.manifest.name,
+        description = record.manifest.description,
+        version = record.manifest.version,
+        sdkVersion = record.manifest.sdkVersion,
+        author = record.manifest.author,
+        repoId = record.repositoryId,
+        repoName = record.repositoryName,
+        trustState = record.trustState,
+        domains = record.manifest.networkPermissions.domains,
+        isInstalled = record.isInstalled,
+        isUpdate = record.isUpdate,
     )
 
     fun mapPoolStats(stats: RuntimePoolStats): ExtensionPoolUiStats = ExtensionPoolUiStats(
@@ -298,6 +329,9 @@ internal object StillExtensionController {
     private val _available = MutableStateFlow<List<ExtensionManifest>>(emptyList())
     val available: StateFlow<List<ExtensionManifest>> = _available.asStateFlow()
 
+    private val _availableEntries = MutableStateFlow<List<ExtensionAvailableUiItem>>(emptyList())
+    val availableEntries: StateFlow<List<ExtensionAvailableUiItem>> = _availableEntries.asStateFlow()
+
     private val _poolStats = MutableStateFlow(ExtensionPoolUiStats())
     val poolStats: StateFlow<ExtensionPoolUiStats> = _poolStats.asStateFlow()
 
@@ -306,6 +340,9 @@ internal object StillExtensionController {
 
     private val _errorMessage = MutableStateFlow<String?>(null)
     val errorMessage: StateFlow<String?> = _errorMessage.asStateFlow()
+
+    @Volatile
+    private var lastRegistryGeneration: Long = -1L
 
     fun sdkVersion(): String = runCatching { extensionSdkVersion() }.getOrDefault("1.0.0")
 
@@ -399,17 +436,37 @@ internal object StillExtensionController {
 
     suspend fun refreshState(context: Context) = withContext(Dispatchers.IO) {
         ensureInitialized(context)
-        if (!initialized) return@withContext
-        runCatching {
-            _repositories.value = listExtensionRepositories().map(ExtensionSourcePolicy::mapRepository)
+        if (!initialized) {
+            _errorMessage.value = "Extension runtime failed to initialize"
+            return@withContext
+        }
+        try {
+            val registryGen = getExtensionRegistryGeneration().toLong()
+            val repos = listExtensionRepositories().map(ExtensionSourcePolicy::mapRepository)
             val previous = _installed.value
             val current = listInstalledExtensions().map(ExtensionSourcePolicy::mapInstalled)
+            val entries = listAvailableExtensionEntries().map(ExtensionSourcePolicy::mapAvailableEntry)
+            val manifests = listAvailableExtensions()
+            val stats = ExtensionSourcePolicy.mapPoolStats(getExtensionPoolStats())
+
+            _repositories.value = repos
             _installed.value = current
+            _availableEntries.value = entries
+            _available.value = manifests
+            _poolStats.value = stats
+
             fun version(item: ExtensionInstalledUiItem) =
                 listOf(item.id, item.version, item.settingsJson, item.priority, item.enabled, item.trustState)
-            if (previous.map(::version) != current.map(::version)) ProviderCatalog.invalidateAvailability()
-            _available.value = listAvailableExtensions()
-            _poolStats.value = ExtensionSourcePolicy.mapPoolStats(getExtensionPoolStats())
+            val generationChanged = lastRegistryGeneration >= 0L && lastRegistryGeneration != registryGen
+            lastRegistryGeneration = registryGen
+            if (generationChanged || previous.map(::version) != current.map(::version)) {
+                ProviderCatalog.invalidateAvailability()
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            android.util.Log.w("StillExtensions", "Failed refreshing extension state", error)
+            _errorMessage.value = ExtensionSourcePolicy.formatExtensionError(error)
         }
     }
 
@@ -472,7 +529,14 @@ internal object StillExtensionController {
         _statusMessage.value = "Installing $extensionId…"
         try {
             val installed = installExtensionFromRepository(repoId, extensionId)
-            _statusMessage.value = "Installed ${installed.manifest.name} v${installed.manifest.version}"
+            _statusMessage.value = if (installed.trustState != ExtensionTrustState.TRUSTED) {
+                "Installed ${installed.manifest.name} v${installed.manifest.version} (Untrusted — disabled). Trust its repository to enable."
+            } else if (!installed.enabled) {
+                "Installed ${installed.manifest.name} v${installed.manifest.version} (disabled)"
+            } else {
+                "Installed ${installed.manifest.name} v${installed.manifest.version}"
+            }
+            ProviderCatalog.invalidateAvailability()
         } catch (error: Throwable) {
             _errorMessage.value = ExtensionSourcePolicy.formatExtensionError(error)
             _statusMessage.value = null
@@ -744,6 +808,100 @@ internal object StillExtensionController {
                 requestKey = requestKey,
             )
             Result.success(episodes)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            Result.failure(error)
+        }
+    }
+
+    suspend fun resetProviderHealth(context: Context, providerId: String) = withContext(Dispatchers.IO) {
+        ensureInitialized(context)
+        if (!initialized) return@withContext
+        resetExtensionProviderHealth(providerId)
+        _statusMessage.value = "Cleared cooldown for $providerId"
+        refreshState(context)
+    }
+
+    suspend fun searchCandidates(
+        context: Context,
+        providerId: String,
+        anilistId: UInt?,
+        title: String,
+        titleHints: List<String>,
+        season: UInt?,
+        format: String?,
+        releaseYear: UShort?,
+    ): Result<List<AnimeMatchCandidate>> = withContext(Dispatchers.IO) {
+        ensureInitialized(context)
+        if (!initialized) {
+            return@withContext Result.failure(
+                ExtensionException.InitFailed("Extension runtime is not initialized"),
+            )
+        }
+        try {
+            val candidates = searchExtensionCandidates(
+                providerId = providerId,
+                query = AnimeQuery(
+                    anilistId = anilistId,
+                    title = title,
+                    titleHints = titleHints,
+                    season = season,
+                    format = format,
+                    releaseYear = releaseYear,
+                ),
+                priority = TaskPriority.HIGH,
+            )
+            Result.success(candidates)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            Result.failure(error)
+        }
+    }
+
+    suspend fun pinMatch(
+        context: Context,
+        providerId: String,
+        anilistId: UInt,
+        season: UInt?,
+        matched: AnimeMatch,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        ensureInitialized(context)
+        if (!initialized) {
+            return@withContext Result.failure(
+                ExtensionException.InitFailed("Extension runtime is not initialized"),
+            )
+        }
+        try {
+            pinExtensionMatch(providerId, anilistId, season, matched)
+            ProviderCatalog.invalidateAvailability()
+            StillDatabase.get(context).clearEpisodeCatalog()
+            Result.success(Unit)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            Result.failure(error)
+        }
+    }
+
+    suspend fun clearMatchPin(
+        context: Context,
+        providerId: String,
+        anilistId: UInt,
+        season: UInt?,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        ensureInitialized(context)
+        if (!initialized) {
+            return@withContext Result.failure(
+                ExtensionException.InitFailed("Extension runtime is not initialized"),
+            )
+        }
+        try {
+            clearExtensionMatchPin(providerId, anilistId, season)
+            ProviderCatalog.invalidateAvailability()
+            StillDatabase.get(context).clearEpisodeCatalog()
+            Result.success(Unit)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {

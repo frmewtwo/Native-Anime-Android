@@ -873,3 +873,166 @@ fn network_dependent_initialization_is_deferred_until_foreground() {
         std::io::ErrorKind::WouldBlock
     );
 }
+
+#[test]
+fn multi_repo_available_entries_target_owning_repo_and_untrusted_starts_disabled() {
+    let (storage, cache) = temp_dirs("multi-repo-owner");
+    let manager = ExtensionManager::new(true).unwrap();
+    manager.configure_dirs(storage.clone(), cache).unwrap();
+
+    let js_a = r#"export default { resolveAnime() { return null; }, getEpisodes() { return []; }, getStreams() { return []; } };"#;
+    let js_b = r#"export default { resolveAnime() { return null; }, getEpisodes() { return []; }, getStreams() { return []; } };"#;
+    let sha_a = sha256_hex(js_a.as_bytes());
+    let sha_b = sha256_hex(js_b.as_bytes());
+
+    let repo_a = format!(
+        r#"{{
+          "schema_version": 1,
+          "id": "repo.alpha",
+          "name": "Alpha Repo",
+          "extensions": [{{
+            "schema_version": 1,
+            "id": "alpha.one",
+            "name": "Alpha One",
+            "version": "1.0.0",
+            "sdk_version": "1.0.0",
+            "entry_point": "a.js",
+            "sha256": "{sha_a}"
+          }}]
+        }}"#
+    );
+    let repo_b = format!(
+        r#"{{
+          "schema_version": 1,
+          "id": "repo.beta",
+          "name": "Beta Repo",
+          "extensions": [{{
+            "schema_version": 1,
+            "id": "beta.two",
+            "name": "Beta Two",
+            "version": "1.0.0",
+            "sdk_version": "1.0.0",
+            "entry_point": "b.js",
+            "sha256": "{sha_b}"
+          }}]
+        }}"#
+    );
+
+    manager
+        .add_repository_from_json("https://alpha.example/index.json".to_owned(), &repo_a, true)
+        .unwrap();
+    manager
+        .add_repository_from_json("https://beta.example/index.json".to_owned(), &repo_b, false)
+        .unwrap();
+
+    let entries = manager.list_available_entries();
+    let alpha = entries.iter().find(|e| e.manifest.id == "alpha.one").unwrap();
+    let beta = entries.iter().find(|e| e.manifest.id == "beta.two").unwrap();
+    assert_eq!(alpha.repository_id, "repo.alpha");
+    assert_eq!(alpha.trust_state, ExtensionTrustState::Trusted);
+    assert_eq!(beta.repository_id, "repo.beta");
+    assert_eq!(beta.trust_state, ExtensionTrustState::Unverified);
+
+    // Installing from an untrusted repo starts disabled and reports Untrusted lifecycle state.
+    let rec = manager
+        .install_extension_bytes(
+            beta.manifest.clone(),
+            js_b.as_bytes(),
+            Some("repo.beta".to_owned()),
+            ExtensionTrustState::Unverified,
+            None,
+            false,
+        )
+        .unwrap();
+    assert!(!rec.enabled);
+    assert_eq!(
+        rec.lifecycle_state,
+        native_anime_core::extensions::types::ExtensionLifecycleState::Untrusted
+    );
+    assert!(manager.set_extension_enabled("beta.two", true).is_err());
+
+    let _ = fs::remove_dir_all(storage.parent().unwrap());
+}
+
+#[test]
+fn manual_pin_reset_and_update_invalidate_properly() {
+    let (storage, cache) = temp_dirs("manual-pin-lifecycle");
+    let manager = ExtensionManager::new(true).unwrap();
+    manager.configure_dirs(storage.clone(), cache).unwrap();
+
+    let js_v1 = r#"export default { resolveAnime() { return null; }, getEpisodes() { return []; }, getStreams() { return []; } };"#;
+    let js_v2 = r#"export default { resolveAnime() { return null; }, getEpisodes() { return []; }, getStreams() { return []; } }; // v2"#;
+    let gen0 = manager.registry_generation();
+    manager
+        .install_extension_bytes(
+            make_manifest("pin.ext", "1.0.0", js_v1, vec![], false),
+            js_v1.as_bytes(),
+            None,
+            ExtensionTrustState::Trusted,
+            None,
+            false,
+        )
+        .unwrap();
+    assert!(manager.registry_generation() > gen0);
+
+    let matched = native_anime_core::extensions::types::AnimeMatch {
+        provider_id: "pin.ext".to_owned(),
+        provider_anime_id: "custom-slug-42".to_owned(),
+        anilist_id: Some(21),
+        title: "One Piece".to_owned(),
+        season: Some(1),
+        format: Some("TV".to_owned()),
+        release_year: Some(1999),
+        confidence: None,
+        is_pinned: false,
+    };
+    manager.pin_match("pin.ext", 21, Some(1), matched.clone()).unwrap();
+    let pinned = manager.get_pinned_match("pin.ext", 21, Some(1)).unwrap();
+    assert!(pinned.is_pinned);
+    assert_eq!(pinned.provider_anime_id, "custom-slug-42");
+    // Scoped strictly to (extension_id, anilist_id, season).
+    assert!(manager.get_pinned_match("pin.ext", 21, Some(2)).is_none());
+
+    // Updating extension clears stale pins.
+    manager
+        .install_extension_bytes(
+            make_manifest("pin.ext", "1.1.0", js_v2, vec![], false),
+            js_v2.as_bytes(),
+            None,
+            ExtensionTrustState::Trusted,
+            None,
+            false,
+        )
+        .unwrap();
+    assert!(manager.get_pinned_match("pin.ext", 21, Some(1)).is_none());
+
+    // Explicit clear_match_pin also removes pin.
+    manager.pin_match("pin.ext", 21, Some(1), matched).unwrap();
+    manager.clear_match_pin("pin.ext", 21, Some(1)).unwrap();
+    assert!(manager.get_pinned_match("pin.ext", 21, Some(1)).is_none());
+
+    let _ = fs::remove_dir_all(storage.parent().unwrap());
+}
+
+#[test]
+fn unsigned_extension_rejected_when_repo_pins_publisher_key() {
+    let (storage, cache) = temp_dirs("ed25519-enforce");
+    let manager = ExtensionManager::new(true).unwrap();
+    manager.configure_dirs(storage.clone(), cache).unwrap();
+
+    let js = r#"export default { getStreams() { return []; } };"#;
+    let fake_pinned_pub_hex = "01".repeat(32);
+    let err = manager
+        .install_extension_bytes(
+            make_manifest("sig.ext", "1.0.0", js, vec![], false),
+            js.as_bytes(),
+            Some("signed.repo".to_owned()),
+            ExtensionTrustState::Trusted,
+            Some(&fake_pinned_pub_hex),
+            true,
+        )
+        .unwrap_err();
+    assert!(matches!(err, ExtensionError::Untrusted { .. }));
+
+    let _ = fs::remove_dir_all(storage.parent().unwrap());
+}

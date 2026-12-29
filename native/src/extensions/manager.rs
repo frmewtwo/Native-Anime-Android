@@ -16,10 +16,12 @@ use crate::extensions::runtime::{
 };
 use crate::extensions::scheduler::{CancelHandle, PriorityScheduler};
 use crate::extensions::security::compare_versions;
+use crate::extensions::matching::{build_bounded_search_queries, evaluate_candidate};
 use crate::extensions::types::{
-    AnimeMatch, AnimeQuery, DiscoveryResult, EpisodeLookupHint, ExtensionDeviceConfig,
-    ExtensionEpisode, ExtensionEpisodeCatalog, ExtensionError, ExtensionHealthSnapshot,
-    ExtensionManifest, ExtensionTrustState, InstalledExtensionRecord, NetworkPermissions,
+    AnimeMatch, AnimeMatchCandidate, AnimeQuery, AvailableExtensionRecord, DiscoveryResult,
+    EpisodeLookupHint, ExtensionDeviceConfig, ExtensionEpisode, ExtensionEpisodeCatalog,
+    ExtensionError, ExtensionHealthSnapshot, ExtensionLifecycleState, ExtensionManifest,
+    ExtensionTrustState, InstalledExtensionRecord, MatchConfidence, NetworkPermissions,
     PlaybackSource, RepositoryManifest, RepositoryRecord, RuntimePoolStats, RuntimeTestStats,
     StreamPreferences, TaskPriority,
 };
@@ -42,11 +44,18 @@ struct PersistedState {
     repo_manifests: HashMap<String, RepositoryManifest>,
     installed: HashMap<String, InstalledExtensionRecord>,
     previous_manifests: HashMap<String, ExtensionManifest>,
+    #[serde(default)]
+    pinned_matches: HashMap<String, AnimeMatch>,
+}
+
+fn pin_key(provider_id: &str, anilist_id: u32, season: Option<u32>) -> String {
+    format!("pin:{provider_id}:al={anilist_id}:s={}", season.unwrap_or(0))
 }
 
 pub struct ExtensionManager {
     storage_root: RwLock<Option<PathBuf>>,
     state: Mutex<PersistedState>,
+    lifecycle_states: Mutex<HashMap<String, ExtensionLifecycleState>>,
     cache: Arc<ExtensionCache>,
     provider_snapshot: RwLock<Option<Vec<EnabledExtension>>>,
     provider_generation: AtomicU64,
@@ -85,6 +94,7 @@ impl ExtensionManager {
         Ok(Self {
             storage_root: RwLock::new(None),
             state: Mutex::new(PersistedState::default()),
+            lifecycle_states: Mutex::new(HashMap::new()),
             cache: Arc::new(ExtensionCache::default()),
             provider_snapshot: RwLock::new(None),
             provider_generation: AtomicU64::new(0),
@@ -242,6 +252,37 @@ impl ExtensionManager {
         atomic_write_json(&root.join(STATE_FILE), &raw)
     }
 
+    pub fn registry_generation(&self) -> u64 {
+        self.provider_generation.load(Ordering::Acquire)
+    }
+
+    pub fn reset_provider_health(&self, provider_id: &str) {
+        self.network.reset_provider(provider_id);
+        self.set_lifecycle_state(provider_id, ExtensionLifecycleState::Registered);
+    }
+
+    fn set_lifecycle_state(&self, ext_id: &str, state: ExtensionLifecycleState) {
+        self.lifecycle_states
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(ext_id.to_owned(), state);
+    }
+
+    fn effective_lifecycle_state(&self, rec: &InstalledExtensionRecord) -> ExtensionLifecycleState {
+        if rec.trust_state != ExtensionTrustState::Trusted {
+            return ExtensionLifecycleState::Untrusted;
+        }
+        if !rec.enabled {
+            return ExtensionLifecycleState::Disabled;
+        }
+        self.lifecycle_states
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&rec.manifest.id)
+            .copied()
+            .unwrap_or(ExtensionLifecycleState::Registered)
+    }
+
     fn ensure_runtime(&self) -> Arc<ExtensionRuntimeHost> {
         let mut guard = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(rt) = guard.as_ref() {
@@ -253,6 +294,7 @@ impl ExtensionManager {
             Arc::clone(&self.storage),
             handle,
         ));
+        rt.set_bytecode_cache_dir(self.cache.root_dir().map(|d| d.join("bytecode")));
         self.configure_runtime_limits(&rt);
         *guard = Some(Arc::clone(&rt));
         rt
@@ -276,9 +318,11 @@ impl ExtensionManager {
                 let h = self.network.health_snapshot(&rec.manifest.id);
                 rec.health_status = h.status;
                 rec.consecutive_failures = h.consecutive_failures;
+                rec.cooldown_remaining_secs = h.cooldown_remaining_secs;
                 if rec.last_error.is_none() {
                     rec.last_error = h.last_error;
                 }
+                rec.lifecycle_state = self.effective_lifecycle_state(&rec);
                 rec
             })
             .collect();
@@ -291,6 +335,13 @@ impl ExtensionManager {
     }
 
     pub fn list_available(&self) -> Vec<ExtensionManifest> {
+        self.list_available_entries()
+            .into_iter()
+            .map(|entry| entry.manifest)
+            .collect()
+    }
+
+    pub fn list_available_entries(&self) -> Vec<AvailableExtensionRecord> {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
         for repo in &guard.repositories {
@@ -299,12 +350,25 @@ impl ExtensionManager {
             }
             if let Some(manifest) = guard.repo_manifests.get(&repo.id) {
                 for ext in &manifest.extensions {
-                    if !out
+                    if out
                         .iter()
-                        .any(|existing: &ExtensionManifest| existing.id == ext.id)
+                        .any(|existing: &AvailableExtensionRecord| existing.manifest.id == ext.id)
                     {
-                        out.push(ext.clone());
+                        continue;
                     }
+                    let installed = guard.installed.get(&ext.id);
+                    let is_update = installed.is_some_and(|inst| {
+                        compare_versions(&ext.version, &inst.manifest.version)
+                            .is_ok_and(|o| o == std::cmp::Ordering::Greater)
+                    });
+                    out.push(AvailableExtensionRecord {
+                        manifest: ext.clone(),
+                        repository_id: repo.id.clone(),
+                        repository_name: repo.name.clone(),
+                        trust_state: repo.trust_state,
+                        is_installed: installed.is_some(),
+                        is_update,
+                    });
                 }
             }
         }
@@ -532,12 +596,21 @@ impl ExtensionManager {
         pinned_key_hex: Option<&str>,
         require_signature: bool,
     ) -> Result<InstalledExtensionRecord, ExtensionError> {
+        let ext_id = manifest.id.clone();
+        self.set_lifecycle_state(&ext_id, ExtensionLifecycleState::Installing);
         if trust_state == ExtensionTrustState::Revoked {
+            self.set_lifecycle_state(&ext_id, ExtensionLifecycleState::Untrusted);
             return Err(ExtensionError::Untrusted {
                 detail: "Extension publisher/repository is revoked".to_owned(),
             });
         }
-        verify_extension_package(&manifest, script_bytes, pinned_key_hex, require_signature)?;
+        self.set_lifecycle_state(&ext_id, ExtensionLifecycleState::Validating);
+        if let Err(err) =
+            verify_extension_package(&manifest, script_bytes, pinned_key_hex, require_signature)
+        {
+            self.set_lifecycle_state(&ext_id, ExtensionLifecycleState::Failed);
+            return Err(err);
+        }
 
         let root = self.require_root()?;
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -547,6 +620,7 @@ impl ExtensionManager {
         let mut enabled = trust_state == ExtensionTrustState::Trusted;
 
         if let Some(existing) = guard.installed.get(&manifest.id) {
+            self.set_lifecycle_state(&ext_id, ExtensionLifecycleState::Updating);
             let old_key = existing
                 .manifest
                 .signature
@@ -573,6 +647,13 @@ impl ExtensionManager {
         }
 
         atomic_install_script(&root, &manifest.id, script_bytes)?;
+        let lifecycle_state = if trust_state != ExtensionTrustState::Trusted {
+            ExtensionLifecycleState::Untrusted
+        } else if !enabled {
+            ExtensionLifecycleState::Disabled
+        } else {
+            ExtensionLifecycleState::Registered
+        };
         let rec = InstalledExtensionRecord {
             manifest: manifest.clone(),
             repository_id,
@@ -587,11 +668,17 @@ impl ExtensionManager {
             health_status: crate::extensions::types::ProviderHealthStatus::Healthy,
             last_error: None,
             consecutive_failures: 0,
+            lifecycle_state,
+            cooldown_remaining_secs: 0,
         };
         guard.installed.insert(manifest.id.clone(), rec.clone());
+        // Invalidate stale manual pins for this extension when updated so incompatible IDs aren't reused.
+        let pin_prefix = format!("pin:{}:", manifest.id);
+        guard.pinned_matches.retain(|k, _| !k.starts_with(&pin_prefix));
         self.persist_state_locked(&guard)?;
         drop(guard);
 
+        self.set_lifecycle_state(&ext_id, lifecycle_state);
         // Invalidate caches and evict warm runtime so updates take effect cleanly.
         self.cache.invalidate_extension(&manifest.id);
         self.network.reset_provider(&manifest.id);
@@ -705,6 +792,15 @@ impl ExtensionManager {
         drop(guard);
 
         self.cache.invalidate_extension(extension_id);
+        self.network.reset_provider(extension_id);
+        self.set_lifecycle_state(
+            extension_id,
+            if out.enabled {
+                ExtensionLifecycleState::Registered
+            } else {
+                ExtensionLifecycleState::Disabled
+            },
+        );
         if let Some(rt) = self
             .runtime
             .lock()
@@ -721,6 +817,8 @@ impl ExtensionManager {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.installed.remove(extension_id);
         guard.previous_manifests.remove(extension_id);
+        let pin_prefix = format!("pin:{extension_id}:");
+        guard.pinned_matches.retain(|k, _| !k.starts_with(&pin_prefix));
         self.persist_state_locked(&guard)?;
         drop(guard);
 
@@ -728,6 +826,10 @@ impl ExtensionManager {
         self.storage.clear_extension(extension_id);
         self.cache.invalidate_extension(extension_id);
         self.network.reset_provider(extension_id);
+        self.lifecycle_states
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(extension_id);
         if let Some(rt) = self
             .runtime
             .lock()
@@ -758,6 +860,15 @@ impl ExtensionManager {
         rec.enabled = enabled;
         self.persist_state_locked(&guard)?;
         drop(guard);
+        self.cache.invalidate_extension(extension_id);
+        self.set_lifecycle_state(
+            extension_id,
+            if enabled {
+                ExtensionLifecycleState::Registered
+            } else {
+                ExtensionLifecycleState::Disabled
+            },
+        );
         if !enabled
             && let Some(rt) = self
                 .runtime
@@ -1061,11 +1172,44 @@ impl ExtensionManager {
                             handle: cancel.clone(),
                         }
                     });
+                    let pinned = query
+                        .anilist_id
+                        .and_then(|al_id| self.get_pinned_match(provider_id, al_id, query.season));
+                    if let Some(ref p) = pinned
+                        && let Some(al_id) = query.anilist_id
+                        && al_id > 0
+                    {
+                        let map_key = crate::extensions::cache::ExtensionCacheKey::mapping(
+                            &provider.manifest.id,
+                            &provider.manifest.version,
+                            al_id,
+                            query.season,
+                            &provider.settings_json,
+                        );
+                        self.cache.put(
+                            crate::extensions::cache::CacheNamespace::Mappings,
+                            &map_key,
+                            &provider.manifest.id,
+                            &provider.manifest.version,
+                            p,
+                            crate::extensions::cache::MAPPING_TTL,
+                        );
+                    }
                     let permit = self
                         .scheduler
                         .acquire_for(Some(provider_id), priority, cancel.clone())
                         .await?;
-                    load_provider_episodes(
+                    let prev_state = self
+                        .lifecycle_states
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(provider_id)
+                        .copied()
+                        .unwrap_or(ExtensionLifecycleState::Registered);
+                    if prev_state == ExtensionLifecycleState::Registered {
+                        self.set_lifecycle_state(provider_id, ExtensionLifecycleState::Initializing);
+                    }
+                    let load_res = load_provider_episodes(
                         &provider,
                         &query,
                         &self.ensure_runtime(),
@@ -1073,9 +1217,32 @@ impl ExtensionManager {
                         &permit,
                         cancel,
                         DEFAULT_EXEC_TIMEOUT,
-                        force_refresh,
+                        force_refresh && pinned.is_none(),
                     )
-                    .await?
+                    .await;
+                    match &load_res {
+                        Ok(_) => {
+                            self.set_lifecycle_state(provider_id, ExtensionLifecycleState::Ready);
+                        }
+                        Err(
+                            ExtensionError::InitFailed { .. }
+                            | ExtensionError::IncompatibleSdk { .. }
+                            | ExtensionError::InvalidManifest { .. }
+                            | ExtensionError::MemoryLimit { .. }
+                            | ExtensionError::IntegrityMismatch { .. },
+                        ) => {
+                            self.set_lifecycle_state(provider_id, ExtensionLifecycleState::Failed);
+                        }
+                        Err(_) => {
+                            if prev_state == ExtensionLifecycleState::Registered {
+                                self.set_lifecycle_state(
+                                    provider_id,
+                                    ExtensionLifecycleState::Registered,
+                                );
+                            }
+                        }
+                    }
+                    load_res?
                 };
                 let reference = self
                     .cache
@@ -1311,6 +1478,144 @@ impl ExtensionManager {
             cached_episode_us,
             source_count: sources.len() as u32,
         })
+    }
+
+    pub fn pin_match(
+        &self,
+        provider_id: &str,
+        anilist_id: u32,
+        season: Option<u32>,
+        mut matched: AnimeMatch,
+    ) -> Result<(), ExtensionError> {
+        if anilist_id == 0 || matched.provider_anime_id.trim().is_empty() {
+            return Err(ExtensionError::InvalidManifest {
+                detail: "Valid anilist_id and provider_anime_id are required to pin a match"
+                    .to_owned(),
+            });
+        }
+        matched.provider_id = provider_id.to_owned();
+        matched.anilist_id = Some(anilist_id);
+        matched.is_pinned = true;
+        matched.confidence = Some(MatchConfidence::Verified);
+        let key = pin_key(provider_id, anilist_id, season);
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pinned_matches.insert(key, matched);
+        self.persist_state_locked(&guard)?;
+        drop(guard);
+        self.cache.invalidate_episode_references(provider_id, Some(anilist_id));
+        self.cache.invalidate_extension(provider_id);
+        Ok(())
+    }
+
+    pub fn clear_match_pin(
+        &self,
+        provider_id: &str,
+        anilist_id: u32,
+        season: Option<u32>,
+    ) -> Result<(), ExtensionError> {
+        let key = pin_key(provider_id, anilist_id, season);
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pinned_matches.remove(&key);
+        self.persist_state_locked(&guard)?;
+        drop(guard);
+        self.cache.invalidate_episode_references(provider_id, Some(anilist_id));
+        self.cache.invalidate_extension(provider_id);
+        Ok(())
+    }
+
+    pub fn get_pinned_match(
+        &self,
+        provider_id: &str,
+        anilist_id: u32,
+        season: Option<u32>,
+    ) -> Option<AnimeMatch> {
+        if anilist_id == 0 {
+            return None;
+        }
+        let key = pin_key(provider_id, anilist_id, season);
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pinned_matches
+            .get(&key)
+            .cloned()
+    }
+
+    pub async fn search_candidates(
+        &self,
+        provider_id: &str,
+        query: AnimeQuery,
+        priority: TaskPriority,
+    ) -> Result<Vec<AnimeMatchCandidate>, ExtensionError> {
+        let provider = self
+            .load_enabled_providers(Some(provider_id))?
+            .into_iter()
+            .next()
+            .ok_or_else(|| ExtensionError::ProviderUnavailable {
+                detail: format!("Extension '{provider_id}' is not enabled or trusted"),
+            })?;
+        let cancel = CancelHandle::new();
+        let permit = self
+            .scheduler
+            .acquire_for(Some(provider_id), priority, cancel.clone())
+            .await?;
+        let runtime = self.ensure_runtime();
+        let queries = build_bounded_search_queries(&query, 3);
+        let mut seen_ids = std::collections::HashSet::new();
+        let mut candidates = Vec::new();
+        for q_text in queries {
+            if cancel.is_cancelled() {
+                break;
+            }
+            let arg = serde_json::to_string(&q_text).unwrap_or_else(|_| "\"\"".to_owned());
+            let Ok((raw, _)) = runtime
+                .call_json(
+                    &permit,
+                    provider.manifest.clone(),
+                    provider.script.clone(),
+                    provider.settings_json.clone(),
+                    "searchAnime",
+                    arg,
+                    None,
+                    Duration::from_secs(8),
+                    cancel.clone(),
+                )
+                .await
+            else {
+                continue;
+            };
+            let _parse = latency::span(Metric::Parse);
+            let parsed: Vec<AnimeMatch> = serde_json::from_str(&raw).unwrap_or_default();
+            for mut matched in parsed {
+                if !seen_ids.insert(matched.provider_anime_id.clone()) {
+                    continue;
+                }
+                matched.provider_id = provider.manifest.id.clone();
+                let scored = evaluate_candidate(&query, &matched);
+                matched.confidence = Some(scored.confidence);
+                candidates.push(AnimeMatchCandidate {
+                    matched,
+                    confidence: scored.confidence,
+                    score: scored.score,
+                    reason: scored.reason,
+                });
+            }
+            if candidates.iter().any(|c| {
+                matches!(
+                    c.confidence,
+                    MatchConfidence::Verified | MatchConfidence::High
+                )
+            }) {
+                break;
+            }
+        }
+        candidates.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        candidates.truncate(20);
+        Ok(candidates)
     }
 
     pub fn clear_cache(&self) {

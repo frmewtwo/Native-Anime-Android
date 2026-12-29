@@ -796,6 +796,8 @@ mod tests {
             season: Some(1),
             format: Some("TV".to_owned()),
             release_year: Some(1999),
+            confidence: None,
+            is_pinned: false,
         };
         assert!(!anime_match_is_compatible(&query, &wrong_id));
         let wrong_fmt = AnimeMatch {

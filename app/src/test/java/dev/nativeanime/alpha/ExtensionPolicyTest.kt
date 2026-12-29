@@ -238,4 +238,52 @@ class ExtensionPolicyTest {
         assertEquals(true, availability.hasEnabledExtensions)
         assertEquals("Timed out", availability.statusMessage)
     }
+
+    @Test
+    fun initFailedDisplaysTypedErrorInsteadOfNoMatch() = kotlinx.coroutines.runBlocking {
+        val gateway = object : ProviderCatalog.ExtensionGateway {
+            override suspend fun listEnabledProviders() = listOf("ext.bad" to "Broken Provider")
+            override suspend fun loadEpisodes(providerId: String, anime: uniffi.native_anime_core.Details) =
+                Result.failure<List<uniffi.native_anime_core.ExtensionEpisode>>(
+                    ExtensionException.InitFailed("SyntaxError: unexpected token"),
+                )
+        }
+        val availability = ProviderCatalog.loadAnimeAvailability(sampleAnime(), gateway)
+        assertEquals(PlaybackAvailabilityStatus.Unavailable, availability.status)
+        assertEquals("InitFailed", availability.errorKind)
+        assertEquals("Extension failed to initialize", availability.errorTitle)
+        assertEquals(false, availability.canRetry)
+        assertEquals(true, availability.openExtensionsSettings)
+        assertTrue(availability.statusMessage.contains("Broken Provider"))
+        assertTrue(!availability.statusMessage.contains("No enabled extension matched"))
+    }
+
+    @Test
+    fun inferCanonicalSeasonHandlesExplicitAndUnknownSeasons() {
+        assertEquals(2u, ProviderCatalog.inferCanonicalSeason("The Apothecary Diaries Season 2"))
+        assertEquals(2u, ProviderCatalog.inferCanonicalSeason("Solo Leveling S2"))
+        assertEquals(3u, ProviderCatalog.inferCanonicalSeason("Overlord III"))
+        assertEquals(4u, ProviderCatalog.inferCanonicalSeason("Attack on Titan 4th Season"))
+        assertNull(ProviderCatalog.inferCanonicalSeason("Blue Box", format = "TV"))
+        assertNull(ProviderCatalog.inferCanonicalSeason("Suzume", format = "MOVIE"))
+    }
+
+    @Test
+    fun aniZipParserIgnoresSeasonZeroAndPreservesAbsoluteEpisodeNumber() {
+        val json = """
+            {
+              "mappings": { "mal_id": 5114, "thetvdb_id": 85249, "themoviedb_id": 31911 },
+              "episodes": {
+                "0": { "seasonNumber": 0, "title": { "en": "Special" } },
+                "1": { "seasonNumber": 1, "absoluteEpisodeNumber": 13, "title": { "en": "Pilot" }, "image": "https://cdn.example/1.jpg", "runtime": 24 },
+                "2": { "seasonNumber": 0, "title": { "en": "Recap" } }
+              }
+            }
+        """.trimIndent()
+        val parsed = AniZipClient.parseMappingJson(5114L, json)!!
+        assertEquals(5114, parsed.malId)
+        assertEquals(1, parsed.episodes.size)
+        assertEquals(13, parsed.episodes[1]?.absoluteEpisodeNumber)
+        assertEquals("Pilot", parsed.episodes[1]?.title)
+    }
 }

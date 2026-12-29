@@ -170,6 +170,14 @@ impl ExtensionCache {
         *self.root.write().unwrap_or_else(|e| e.into_inner()) = Some(root);
     }
 
+    pub fn root_dir(&self) -> Option<PathBuf> {
+        self.root.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
     pub async fn track_generation<T>(&self, work: impl std::future::Future<Output = T>) -> T {
         WRITE_GENERATION
             .scope(self.generation.load(Ordering::Acquire), work)
@@ -670,6 +678,8 @@ mod tests {
             season: Some(1),
             format: Some("TV".to_owned()),
             release_year: Some(2020),
+            confidence: None,
+            is_pinned: false,
         };
         let m2 = AnimeMatch {
             provider_id: "ext.b".to_owned(),

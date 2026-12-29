@@ -28,9 +28,14 @@ pub enum Metric {
     PersistentCacheRead,
     HttpHeaders,
     HttpBody,
+    ModuleCacheHit,
+    ModuleCacheMiss,
+    Match,
+    Parse,
+    UniffiCallback,
 }
 
-const LABELS: [&str; 20] = [
+const LABELS: [&str; 25] = [
     "queueUs",
     "quickJsColdUs",
     "quickJsWarmUs",
@@ -51,6 +56,11 @@ const LABELS: [&str; 20] = [
     "persistentCacheReadUs",
     "httpToHeadersUs",
     "httpBodyUs",
+    "moduleCacheHit",
+    "moduleCacheMiss",
+    "matchUs",
+    "parseUs",
+    "uniffiCallbackUs",
 ];
 
 pub struct ProviderTrace {
@@ -147,7 +157,8 @@ pub fn report() -> String {
                 })
                 .collect();
             format!(
-                "nativeTrace={} operation={} {}",
+                "request_id={} nativeTrace={} operation={} {}",
+                trace.id,
                 trace.id,
                 trace.operation,
                 values.join(" ")

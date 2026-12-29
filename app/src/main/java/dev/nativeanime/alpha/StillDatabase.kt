@@ -187,7 +187,7 @@ internal object StillProgressPolicy {
             .take(maxRows)
     }
 
-    const val SCHEMA_VERSION = 3
+    const val SCHEMA_VERSION = 4
 
     val WATCHLIST_TABLE_SQL = """
         CREATE TABLE IF NOT EXISTS watchlist (
@@ -211,6 +211,14 @@ internal object StillProgressPolicy {
         )
     """
 
+    const val ANIZIP_CACHE_SQL = """
+        CREATE TABLE IF NOT EXISTS anizip_metadata (
+            anilist_id INTEGER PRIMARY KEY NOT NULL,
+            saved_at_ms INTEGER NOT NULL,
+            payload TEXT NOT NULL
+        )
+    """
+
     fun upgradeStatementsFor(oldVersion: Int, newVersion: Int): List<String> {
         val statements = ArrayList<String>()
         if (oldVersion < 2 && newVersion >= 2) {
@@ -218,6 +226,7 @@ internal object StillProgressPolicy {
             statements += WATCHLIST_INDEX_SQL
         }
         if (oldVersion < 3 && newVersion >= 3) statements += EPISODE_CACHE_SQL
+        if (oldVersion < 4 && newVersion >= 4) statements += ANIZIP_CACHE_SQL
         return statements
     }
 }
@@ -277,6 +286,7 @@ internal class StillDatabase private constructor(context: Context) :
         db.execSQL(StillProgressPolicy.WATCHLIST_TABLE_SQL)
         db.execSQL(StillProgressPolicy.WATCHLIST_INDEX_SQL)
         db.execSQL(StillProgressPolicy.EPISODE_CACHE_SQL)
+        db.execSQL(StillProgressPolicy.ANIZIP_CACHE_SQL)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -335,6 +345,41 @@ internal class StillDatabase private constructor(context: Context) :
 
     fun clearEpisodeCatalog() {
         synchronized(dbWriteLock) { writableDatabase.delete("episode_catalog_cache", null, null) }
+    }
+
+    fun readAniZipMetadata(anilistId: Long, earliestSavedAtMs: Long): String? =
+        runCatching {
+            readableDatabase.query(
+                "anizip_metadata", arrayOf("payload"),
+                "anilist_id = ? AND saved_at_ms >= ?", arrayOf(anilistId.toString(), earliestSavedAtMs.toString()),
+                null, null, null,
+            ).use { if (it.moveToFirst()) it.getString(0) else null }
+        }.getOrNull()
+
+    fun writeAniZipMetadata(anilistId: Long, savedAtMs: Long, payload: String) {
+        if (anilistId <= 0L || payload.isBlank()) return
+        runCatching {
+            synchronized(dbWriteLock) {
+                val db = writableDatabase
+                db.beginTransactionNonExclusive()
+                try {
+                    db.insertWithOnConflict(
+                        "anizip_metadata", null, ContentValues().apply {
+                            put("anilist_id", anilistId)
+                            put("saved_at_ms", savedAtMs)
+                            put("payload", payload)
+                        }, SQLiteDatabase.CONFLICT_REPLACE,
+                    )
+                    db.execSQL(
+                        "DELETE FROM anizip_metadata WHERE anilist_id IN " +
+                            "(SELECT anilist_id FROM anizip_metadata ORDER BY saved_at_ms DESC, anilist_id LIMIT -1 OFFSET 256)",
+                    )
+                    db.setTransactionSuccessful()
+                } finally {
+                    db.endTransaction()
+                }
+            }
+        }
     }
 
     fun migrateLegacyPreferences(context: Context) {

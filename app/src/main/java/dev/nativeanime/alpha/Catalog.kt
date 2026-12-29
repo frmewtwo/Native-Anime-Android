@@ -3113,10 +3113,14 @@ private fun DetailsScreen(
                             item("episodes-unavailable", contentType = "status") {
                                 Box(Modifier.padding(horizontal = 20.dp)) {
                                     StillStatusCard(
-                                        title = "Episodes unavailable",
+                                        title = availability.errorTitle ?: when {
+                                            !availability.hasEnabledExtensions -> "No extensions enabled"
+                                            else -> "Episodes unavailable"
+                                        },
                                         subtitle = availability.statusMessage,
-                                        actionLabel = "Retry",
-                                        onAction = { providerRetry++ },
+                                        actionLabel = if (availability.canRetry) "Retry" else null,
+                                        onAction = if (availability.canRetry) ({ providerRetry++ }) else null,
+                                        isError = availability.errorKind != null,
                                     )
                                 }
                             }

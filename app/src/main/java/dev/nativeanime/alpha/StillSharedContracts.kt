@@ -308,6 +308,11 @@ internal data class ProviderAnimeAvailability(
     val activeProviderName: String? = null,
     val hasEnabledExtensions: Boolean = false,
     val availableProviders: List<String> = emptyList(),
+    val errorTitle: String? = null,
+    val errorKind: String? = null,
+    val canRetry: Boolean = true,
+    val openExtensionsSettings: Boolean = false,
+    val isInitializing: Boolean = false,
 )
 
 @Immutable
@@ -321,6 +326,7 @@ internal data class PlaybackSessionRequest(
     val titleHints: List<String> = emptyList(),
     val format: String? = null,
     val releaseYear: UShort? = null,
+    val season: UInt? = null,
 )
 
 @Immutable

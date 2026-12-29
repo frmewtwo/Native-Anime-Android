@@ -153,6 +153,10 @@ const TRUSTED_BOOTSTRAP_JS: &str = r#"
     settings: JSON.parse(host.settingsJson() || "{}"),
     console: globalThis.console,
   };
+  globalThis.__hasMethod = function(method) {
+    const ext = globalThis.__extension;
+    return Boolean(ext && typeof ext[method] === "function");
+  };
   globalThis.__invoke = function(method, argJson, arg2Json) {
     const ext = globalThis.__extension;
     if (!ext || typeof ext[method] !== "function") {
@@ -343,6 +347,7 @@ pub struct ExtensionRuntimeHost {
     tokio_handle: tokio::runtime::Handle,
     memory_limit: Arc<AtomicUsize>,
     idle_seconds: Arc<AtomicUsize>,
+    bytecode_cache_dir: Arc<Mutex<Option<std::path::PathBuf>>>,
 }
 
 struct WorkerThread {
@@ -400,7 +405,12 @@ impl ExtensionRuntimeHost {
             tokio_handle,
             memory_limit: Arc::new(AtomicUsize::new(DEFAULT_MEMORY_LIMIT_BYTES)),
             idle_seconds: Arc::new(AtomicUsize::new(DEFAULT_IDLE_SECS)),
+            bytecode_cache_dir: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn set_bytecode_cache_dir(&self, dir: Option<std::path::PathBuf>) {
+        *self.bytecode_cache_dir.lock().unwrap_or_else(|e| e.into_inner()) = dir;
     }
 
     fn worker(&self, index: usize) -> Result<mpsc::SyncSender<WorkerCommand>, ExtensionError> {
@@ -416,6 +426,7 @@ impl ExtensionRuntimeHost {
         let tokio_handle = self.tokio_handle.clone();
         let memory_limit = Arc::clone(&self.memory_limit);
         let idle_seconds = Arc::clone(&self.idle_seconds);
+        let bytecode_cache_dir = Arc::clone(&self.bytecode_cache_dir);
         std::thread::Builder::new()
             .name(format!("still-qjs-{index}"))
             .stack_size(2 * 1024 * 1024)
@@ -425,6 +436,7 @@ impl ExtensionRuntimeHost {
                     state,
                     memory_limit,
                     idle_seconds,
+                    bytecode_cache_dir,
                     network,
                     storage,
                     tokio_handle,
@@ -558,11 +570,13 @@ impl ExtensionRuntimeHost {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_worker_loop(
     rx: mpsc::Receiver<WorkerCommand>,
     shared: Arc<WorkerShared>,
     memory_limit: Arc<AtomicUsize>,
     idle_seconds: Arc<AtomicUsize>,
+    bytecode_cache_dir: Arc<Mutex<Option<std::path::PathBuf>>>,
     network: Arc<ExtensionNetworkBridge>,
     storage: Arc<ExtensionStorage>,
     tokio_handle: tokio::runtime::Handle,
@@ -630,6 +644,10 @@ fn run_worker_loop(
                     {
                         slots.remove(&oldest_key);
                     }
+                    let bc_dir = bytecode_cache_dir
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
                     match latency::with_worker(call.trace.clone(), || {
                         let _init = latency::span(Metric::ColdInit);
                         let blocked_fetch = call
@@ -641,6 +659,7 @@ fn run_worker_loop(
                             &call,
                             &settings_hash,
                             limit,
+                            bc_dir.as_deref(),
                             &network,
                             &storage,
                             &tokio_handle,
@@ -725,10 +744,68 @@ struct FetchErrPayload {
     message: String,
 }
 
+const BYTECODE_CACHE_MAGIC: &[u8; 8] = b"STILBC01";
+const QUICKJS_NG_CACHE_TAG: &str = "rquickjs-0.15.0";
+const MAX_BYTECODE_CACHE_BYTES: usize = 2 * 1024 * 1024;
+
+pub fn bytecode_cache_key(ext_id: &str, version: &str, sha256: &str) -> String {
+    sha256_hex(format!("{ext_id}\n{version}\n{sha256}\n{QUICKJS_NG_CACHE_TAG}").as_bytes())
+}
+
+pub fn bytecode_cache_path(dir: &std::path::Path, key: &str) -> std::path::PathBuf {
+    dir.join(format!("{}.qjsbc", &key[..32.min(key.len())]))
+}
+
+fn read_verified_bytecode(path: &std::path::Path, key: &str) -> Option<Vec<u8>> {
+    let raw = std::fs::read(path).ok()?;
+    // Envelope: 8-byte magic + 64-byte hex key + 64-byte hex payload sha256 + payload
+    let header_len = 8 + 64 + 64;
+    if raw.len() <= header_len || raw.len() > MAX_BYTECODE_CACHE_BYTES {
+        let _ = std::fs::remove_file(path);
+        return None;
+    }
+    if &raw[..8] != BYTECODE_CACHE_MAGIC {
+        let _ = std::fs::remove_file(path);
+        return None;
+    }
+    let stored_key = std::str::from_utf8(&raw[8..72]).ok()?;
+    let stored_hash = std::str::from_utf8(&raw[72..136]).ok()?;
+    let payload = &raw[header_len..];
+    if stored_key != key || sha256_hex(payload) != stored_hash {
+        let _ = std::fs::remove_file(path);
+        return None;
+    }
+    Some(payload.to_vec())
+}
+
+fn write_verified_bytecode(dir: &std::path::Path, key: &str, payload: &[u8]) {
+    if payload.is_empty() || payload.len() + 136 > MAX_BYTECODE_CACHE_BYTES || key.len() != 64 {
+        return;
+    }
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let payload_hash = sha256_hex(payload);
+    let mut envelope = Vec::with_capacity(136 + payload.len());
+    envelope.extend_from_slice(BYTECODE_CACHE_MAGIC);
+    envelope.extend_from_slice(key.as_bytes());
+    envelope.extend_from_slice(payload_hash.as_bytes());
+    envelope.extend_from_slice(payload);
+    let target = bytecode_cache_path(dir, key);
+    let tmp = target.with_extension("qjsbc.tmp");
+    if std::fs::write(&tmp, &envelope).is_ok() {
+        let _ = std::fs::rename(&tmp, &target);
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn create_and_init_slot(
     call: &WorkerCall,
     settings_hash: &str,
     memory_limit: usize,
+    bytecode_cache_dir: Option<&std::path::Path>,
     network: &Arc<ExtensionNetworkBridge>,
     storage: &Arc<ExtensionStorage>,
     tokio_handle: &tokio::runtime::Handle,
@@ -781,10 +858,42 @@ fn create_and_init_slot(
         ctx.eval::<(), _>(TRUSTED_BOOTSTRAP_JS)
             .map_err(|e| classify_qjs_error(&ctx, e, &slot.interrupt_state, true))?;
 
-        // Load extension as an ES module (preferred) and also support CJS/default exports cleanly.
+        // Load extension as an ES module (preferred) using verified bytecode cache when available.
         let mod_name = format!("{}.mjs", call.manifest.id);
-        let module = Module::declare(ctx.clone(), mod_name, call.script.as_bytes())
-            .map_err(|e| classify_qjs_error(&ctx, e, &slot.interrupt_state, true))?;
+        let bc_key = bytecode_cache_key(&call.manifest.id, &call.manifest.version, &call.manifest.sha256);
+        let bc_path = bytecode_cache_dir.map(|dir| bytecode_cache_path(dir, &bc_key));
+        let cached_module = bc_path
+            .as_deref()
+            .and_then(|path| read_verified_bytecode(path, &bc_key))
+            .and_then(|bytes| {
+                // SAFETY: `bytes` passed magic, key, and SHA-256 verification and matches `QUICKJS_NG_CACHE_TAG`.
+                match unsafe { Module::load(ctx.clone(), &bytes) } {
+                    Ok(m) => {
+                        latency::add(Metric::ModuleCacheHit, 1);
+                        Some(m)
+                    }
+                    Err(_) => {
+                        if let Some(path) = bc_path.as_deref() {
+                            let _ = std::fs::remove_file(path);
+                        }
+                        None
+                    }
+                }
+            });
+        let module = match cached_module {
+            Some(m) => m,
+            None => {
+                latency::add(Metric::ModuleCacheMiss, 1);
+                let compiled = Module::declare(ctx.clone(), mod_name, call.script.as_bytes())
+                    .map_err(|e| classify_qjs_error(&ctx, e, &slot.interrupt_state, true))?;
+                if let Some(dir) = bytecode_cache_dir
+                    && let Ok(bytes) = compiled.write(rquickjs::module::WriteOptions::default())
+                {
+                    write_verified_bytecode(dir, &bc_key, &bytes);
+                }
+                compiled
+            }
+        };
         let (module, eval_promise) = module
             .eval()
             .map_err(|e| classify_qjs_error(&ctx, e, &slot.interrupt_state, true))?;
@@ -1389,5 +1498,40 @@ fn classify_qjs_error(
         ExtensionError::InitFailed { detail }
     } else {
         ExtensionError::ProviderUnavailable { detail }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bytecode_cache_validates_envelope_and_removes_corrupt_entries() {
+        let dir = std::env::temp_dir().join(format!("still-bc-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let key = bytecode_cache_key("still.demo", "1.0.0", &"a".repeat(64));
+        let other_key = bytecode_cache_key("still.demo", "1.0.1", &"a".repeat(64));
+        assert_ne!(key, other_key);
+
+        let payload = b"fake-bytecode-payload-bytes";
+        write_verified_bytecode(&dir, &key, payload);
+        let path = bytecode_cache_path(&dir, &key);
+        assert!(path.exists());
+        assert_eq!(read_verified_bytecode(&path, &key).as_deref(), Some(payload.as_slice()));
+
+        // Wrong key should reject and delete the file.
+        assert!(read_verified_bytecode(&path, &other_key).is_none());
+        assert!(!path.exists());
+
+        // Corrupt bytes should reject and delete the file.
+        write_verified_bytecode(&dir, &key, payload);
+        let mut raw = std::fs::read(&path).unwrap();
+        let last = raw.len() - 1;
+        raw[last] ^= 0xFF;
+        std::fs::write(&path, raw).unwrap();
+        assert!(read_verified_bytecode(&path, &key).is_none());
+        assert!(!path.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

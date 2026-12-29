@@ -417,7 +417,12 @@ impl ExtensionNetworkBridge {
                 }
             }
             Err(err) => {
-                if !matches!(err, ExtensionError::PermissionViolation { .. }) {
+                if !matches!(
+                    err,
+                    ExtensionError::PermissionViolation { .. }
+                        | ExtensionError::Cancelled { .. }
+                        | ExtensionError::QueueFull { .. }
+                ) {
                     self.record_outcome(provider_id, false, elapsed, Some(err.to_string()));
                 }
             }

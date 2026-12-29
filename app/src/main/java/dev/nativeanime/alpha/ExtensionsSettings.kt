@@ -51,7 +51,7 @@ internal fun ExtensionsSheetContent(highlightedKey: String?) {
 
     val repositories by StillExtensionController.repositories.collectAsState()
     val installed by StillExtensionController.installed.collectAsState()
-    val available by StillExtensionController.available.collectAsState()
+    val availableEntries by StillExtensionController.availableEntries.collectAsState()
     val poolStats by StillExtensionController.poolStats.collectAsState()
     val statusMsg by StillExtensionController.statusMessage.collectAsState()
     val errorMsg by StillExtensionController.errorMessage.collectAsState()
@@ -66,9 +66,9 @@ internal fun ExtensionsSheetContent(highlightedKey: String?) {
     var pendingRemoveRepo by remember { mutableStateOf<Pair<String, String>?>(null) }
     var pendingRemoveExt by remember { mutableStateOf<Pair<String, String>?>(null) }
 
-    val notInstalled = remember(available, installed) {
+    val notInstalled = remember(availableEntries, installed) {
         val ids = installed.map { it.id }.toSet()
-        available.filter { it.id !in ids }
+        availableEntries.filter { it.id !in ids }
     }
 
     LaunchedEffect(Unit) {
@@ -162,6 +162,17 @@ internal fun ExtensionsSheetContent(highlightedKey: String?) {
                             onToggleEnabled = { enabled ->
                                 scope.launch { StillExtensionController.setEnabled(context, item.id, enabled) }
                             },
+                            onTrustAndEnable = item.repositoryId?.let { repoId ->
+                                {
+                                    scope.launch {
+                                        StillExtensionController.setRepositoryTrust(context, repoId, true)
+                                        StillExtensionController.setEnabled(context, item.id, true)
+                                    }
+                                }
+                            },
+                            onResetCooldown = {
+                                scope.launch { StillExtensionController.resetProviderHealth(context, item.id) }
+                            },
                             onMoveUp = {
                                 val prev = installed[index - 1]
                                 scope.launch {
@@ -223,9 +234,6 @@ internal fun ExtensionsSheetContent(highlightedKey: String?) {
             )
             Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 notInstalled.forEachIndexed { index, ext ->
-                    val repo = repositories.firstOrNull { r ->
-                        r.trustState != ExtensionTrustState.REVOKED
-                    }
                     Row(
                         Modifier
                             .fillMaxWidth()
@@ -242,24 +250,24 @@ internal fun ExtensionsSheetContent(highlightedKey: String?) {
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
+                            val repoLabel = "${ext.repoName} (${ext.trustState.name.lowercase()})"
                             BasicText(
-                                ext.description.ifBlank { "SDK ${ext.sdkVersion} · ${ext.networkPermissions.domains.joinToString(", ").ifBlank { "no network" }}" },
+                                if (ext.description.isNotBlank()) "$repoLabel · ${ext.description}"
+                                else "$repoLabel · SDK ${ext.sdkVersion} · ${ext.domains.joinToString(", ").ifBlank { "no network" }}",
                                 style = StillTextStyles.description.copy(color = palette.muted, fontSize = 11.5.sp),
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
-                        if (repo != null) {
-                            StillChip(
-                                label = "Install",
-                                selected = true,
-                                onClick = {
-                                    scope.launch {
-                                        StillExtensionController.installExtension(context, repo.id, ext.id)
-                                    }
-                                },
-                            )
-                        }
+                        StillChip(
+                            label = if (ext.trustState == ExtensionTrustState.TRUSTED) "Install" else "Install (untrusted)",
+                            selected = ext.trustState == ExtensionTrustState.TRUSTED,
+                            onClick = {
+                                scope.launch {
+                                    StillExtensionController.installExtension(context, ext.repoId, ext.id)
+                                }
+                            },
+                        )
                     }
                 }
             }
@@ -406,6 +414,7 @@ internal fun ExtensionsSheetContent(highlightedKey: String?) {
                     )
                     BasicText(
                         "Workers ${poolStats.activeWorkers}/${poolStats.effectiveWorkers} (cap ${poolStats.maxWorkers})" +
+                            " · Warm ${poolStats.warmRuntimes} · Queued ${poolStats.queuedTasks}" +
                             if (poolStats.throttledForPlayback) " · Throttled" else "",
                         style = TextStyle(color = palette.muted, fontSize = 11.5.sp),
                     )
@@ -563,6 +572,8 @@ private fun InstalledExtensionRow(
     canMoveUp: Boolean,
     canMoveDown: Boolean,
     onToggleEnabled: (Boolean) -> Unit,
+    onTrustAndEnable: (() -> Unit)? = null,
+    onResetCooldown: () -> Unit = {},
     onMoveUp: () -> Unit,
     onMoveDown: () -> Unit,
     onRollback: () -> Unit,
@@ -595,24 +606,48 @@ private fun InstalledExtensionRow(
     ) {
         StillSwitchRow(
             label = "${item.name} · v${item.version}",
-            subtitle = "${item.trustState.name.lowercase()}" +
+            subtitle = "${item.trustState.name.lowercase()} · ${item.lifecycleState.name.lowercase()}" +
                 if (item.hasUpdate && item.availableVersion != null) " · Update v${item.availableVersion}" else "",
             checked = item.enabled,
             grouped = true,
             onCheckedChange = onToggleEnabled,
         )
         Row(
-            Modifier
-                .clip(CircleShape)
-                .background(healthBg)
-                .padding(horizontal = 9.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
         ) {
-            StillIcon(healthIcon, healthColor, Modifier.size(13.dp))
+            Row(
+                Modifier
+                    .clip(CircleShape)
+                    .background(healthBg)
+                    .padding(horizontal = 9.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                StillIcon(healthIcon, healthColor, Modifier.size(13.dp))
+                val healthLabel = if (item.healthStatus == ProviderHealthStatus.COOLDOWN && item.cooldownRemainingSecs > 0L) {
+                    "Cooldown (${item.cooldownRemainingSecs}s)"
+                } else {
+                    item.healthStatus.name.lowercase().replaceFirstChar { it.uppercase() }
+                }
+                BasicText(
+                    healthLabel,
+                    style = TextStyle(fontFamily = StillTitleFont, color = healthColor, fontSize = 11.sp, fontWeight = FontWeight.Bold),
+                )
+            }
+            if (item.healthStatus == ProviderHealthStatus.COOLDOWN || item.healthStatus == ProviderHealthStatus.BROKEN) {
+                StillChip(label = "Clear cooldown", selected = false, onClick = onResetCooldown)
+            }
+            if (item.trustState != ExtensionTrustState.TRUSTED && onTrustAndEnable != null) {
+                StillChip(label = "Trust & Enable", selected = true, onClick = onTrustAndEnable)
+            }
+        }
+        if (item.domains.isNotEmpty()) {
             BasicText(
-                item.healthStatus.name.lowercase().replaceFirstChar { it.uppercase() },
-                style = TextStyle(fontFamily = StillTitleFont, color = healthColor, fontSize = 11.sp, fontWeight = FontWeight.Bold),
+                "Domains: ${item.domains.joinToString(", ")}",
+                style = StillTextStyles.description.copy(color = palette.muted, fontSize = 11.sp),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
             )
         }
         if (!item.lastError.isNullOrBlank()) {

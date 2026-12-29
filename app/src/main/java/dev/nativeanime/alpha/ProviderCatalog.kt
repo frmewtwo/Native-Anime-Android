@@ -71,7 +71,7 @@ internal object ProviderCatalog {
                 ?: anime.title.native?.trim()?.takeIf { it.isNotEmpty() }
                 ?: "Untitled",
             titleHints = buildTitleHints(anime),
-            season = null,
+            season = inferCanonicalSeason(anime),
             format = anime.format,
             releaseYear = anime.seasonYear ?: anime.startDate.year,
             priority = if (work.foreground) TaskPriority.HIGH else TaskPriority.LOW,
@@ -253,7 +253,12 @@ internal object ProviderCatalog {
                                     work.result.complete(result)
                                     return
                                 }
-                                if (result.status != PlaybackAvailabilityStatus.RetryableError) {
+                                val cacheable = result.status != PlaybackAvailabilityStatus.RetryableError &&
+                                    result.status != PlaybackAvailabilityStatus.Loading &&
+                                    !result.isInitializing &&
+                                    result.hasEnabledExtensions &&
+                                    result.errorKind == null
+                                if (cacheable) {
                                     val now = SystemClock.elapsedRealtime()
                                     val hasEpisodes = result.episodes.isNotEmpty()
                                     availabilityCache[key] = AvailabilityEntry(
@@ -267,7 +272,7 @@ internal object ProviderCatalog {
                                 }
                                 val persist = result.episodes.isNotEmpty()
                                 if (work.result.complete(result) && (
-                                        persist || (refresh && result.status != PlaybackAvailabilityStatus.RetryableError)
+                                        persist || (refresh && cacheable)
                                     )
                                 ) {
                                     episodeWriter
@@ -371,6 +376,7 @@ internal object ProviderCatalog {
 
         val providerNames = enabledProviders.map { it.second }
         var retryableError: String? = null
+        var nonRetryableError: ClassifiedExtensionError? = null
         var matchedProviderWithoutEpisodes: String? = null
 
         val available = coroutineScope {
@@ -420,6 +426,10 @@ internal object ProviderCatalog {
                         val error = result.exceptionOrNull()
                         if (isRetryableExtensionError(error)) {
                             retryableError = ExtensionSourcePolicy.formatExtensionError(error ?: Exception("Network error"))
+                        } else {
+                            classifyNonRetryableError(providerName, error)?.let { classified ->
+                                if (nonRetryableError == null) nonRetryableError = classified
+                            }
                         }
                     }
                 }
@@ -438,6 +448,22 @@ internal object ProviderCatalog {
                 isMovieOrSingle = singleFormat,
                 hasEnabledExtensions = true,
                 availableProviders = providerNames,
+                errorTitle = "Temporary provider error",
+                canRetry = true,
+            )
+        }
+
+        nonRetryableError?.let { classified ->
+            return ProviderAnimeAvailability(
+                status = PlaybackAvailabilityStatus.Unavailable,
+                statusMessage = classified.message,
+                isMovieOrSingle = singleFormat,
+                hasEnabledExtensions = true,
+                availableProviders = providerNames,
+                errorTitle = classified.title,
+                errorKind = classified.kind,
+                canRetry = classified.canRetry,
+                openExtensionsSettings = classified.openSettings,
             )
         }
 
@@ -518,6 +544,86 @@ internal object ProviderCatalog {
         )
     }
 
+    private data class ClassifiedExtensionError(
+        val kind: String,
+        val title: String,
+        val message: String,
+        val canRetry: Boolean,
+        val openSettings: Boolean,
+    )
+
+    private fun classifyNonRetryableError(providerName: String, error: Throwable?): ClassifiedExtensionError? =
+        when (error) {
+            is ExtensionException.InitFailed -> ClassifiedExtensionError(
+                kind = "InitFailed",
+                title = "Extension failed to initialize",
+                message = "$providerName failed to start: ${error.detail}. Update or reinstall it in Settings → Extensions.",
+                canRetry = false,
+                openSettings = true,
+            )
+            is ExtensionException.PermissionViolation -> ClassifiedExtensionError(
+                kind = "PermissionViolation",
+                title = "Permission denied",
+                message = "$providerName attempted an unauthorized request: ${error.detail}.",
+                canRetry = false,
+                openSettings = true,
+            )
+            is ExtensionException.InvalidManifest -> ClassifiedExtensionError(
+                kind = "InvalidManifest",
+                title = "Invalid extension manifest",
+                message = "$providerName has an invalid manifest: ${error.detail}.",
+                canRetry = false,
+                openSettings = true,
+            )
+            is ExtensionException.IncompatibleSdk -> ClassifiedExtensionError(
+                kind = "IncompatibleSdk",
+                title = "Incompatible extension SDK",
+                message = "$providerName requires a different SDK version: ${error.detail}.",
+                canRetry = false,
+                openSettings = true,
+            )
+            is ExtensionException.Untrusted -> ClassifiedExtensionError(
+                kind = "Untrusted",
+                title = "Extension not trusted",
+                message = "$providerName is untrusted and disabled. Trust its repository in Settings → Extensions.",
+                canRetry = false,
+                openSettings = true,
+            )
+            is ExtensionException.MemoryLimit -> ClassifiedExtensionError(
+                kind = "MemoryLimit",
+                title = "Extension memory limit exceeded",
+                message = "$providerName exceeded the runtime memory limit.",
+                canRetry = true,
+                openSettings = true,
+            )
+            is ExtensionException.IntegrityMismatch -> ClassifiedExtensionError(
+                kind = "IntegrityMismatch",
+                title = "Extension integrity check failed",
+                message = "$providerName failed checksum verification: ${error.detail}. Reinstall it in Settings → Extensions.",
+                canRetry = false,
+                openSettings = true,
+            )
+            is ExtensionException.Internal -> ClassifiedExtensionError(
+                kind = "Internal",
+                title = "Internal extension error",
+                message = "$providerName hit an internal error: ${error.detail}.",
+                canRetry = true,
+                openSettings = false,
+            )
+            is ExtensionException.AnimeNotFound,
+            is ExtensionException.EpisodeUnavailable,
+            is ExtensionException.AudioUnavailable,
+            is ExtensionException.Cancelled,
+            null -> null
+            else -> ClassifiedExtensionError(
+                kind = error::class.simpleName ?: "Unknown",
+                title = "Extension error",
+                message = ExtensionSourcePolicy.formatExtensionError(error),
+                canRetry = true,
+                openSettings = false,
+            )
+        }
+
     private fun isRetryableExtensionError(error: Throwable?): Boolean = when (error) {
         is ExtensionException.NetworkTimeout,
         is ExtensionException.Timeout,
@@ -589,7 +695,7 @@ internal object ProviderCatalog {
             anilistId = episode.animeId?.takeIf { it > 0L }?.toUInt(),
             title = request.animeTitle,
             titleHints = request.titleHints,
-            season = null,
+            season = request.season ?: inferCanonicalSeason(request.animeTitle, request.titleHints, request.format),
             format = request.format,
             releaseYear = request.releaseYear,
             episodeNumber = episode.number.coerceAtLeast(1).toUInt(),
@@ -673,6 +779,49 @@ internal object ProviderCatalog {
                 if (trimmed.isNotEmpty()) seen.add(trimmed)
             }
         return seen.toList()
+    }
+
+    private val explicitSeasonRegex = Regex(
+        """(?:\bseason\s*(\d{1,2})\b|\bs(\d{1,2})\b|\b(\d{1,2})(?:st|nd|rd|th)\s+season\b|\b(ii|iii|iv|vi|vii|viii|ix)\b)""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    internal fun inferCanonicalSeason(anime: Details): UInt? {
+        val primary = anime.title.english ?: anime.title.romaji ?: anime.title.native.orEmpty()
+        return inferCanonicalSeason(primary, buildTitleHints(anime), anime.format)
+    }
+
+    internal fun inferCanonicalSeason(
+        title: String,
+        titleHints: List<String> = emptyList(),
+        format: String? = null,
+    ): UInt? {
+        val fmt = format?.trim()?.uppercase()
+        if (fmt == "MOVIE") return null
+        val candidates = sequenceOf(title) + titleHints.asSequence()
+        for (raw in candidates) {
+            val match = explicitSeasonRegex.find(raw) ?: continue
+            val numeric = match.groupValues[1].ifEmpty {
+                match.groupValues[2].ifEmpty { match.groupValues[3] }
+            }
+            if (numeric.isNotEmpty()) {
+                val parsed = numeric.toUIntOrNull()
+                if (parsed != null && parsed in 1u..30u) return parsed
+            }
+            val roman = match.groupValues[4].lowercase()
+            val mapped = when (roman) {
+                "ii" -> 2u
+                "iii" -> 3u
+                "iv" -> 4u
+                "vi" -> 6u
+                "vii" -> 7u
+                "viii" -> 8u
+                "ix" -> 9u
+                else -> null
+            }
+            if (mapped != null) return mapped
+        }
+        return null
     }
 
     internal fun isMovieOrSingleFormat(anime: Details): Boolean {
