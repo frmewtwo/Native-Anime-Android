@@ -392,7 +392,7 @@ class FunctionalityRegressionTest {
 
     @Test
     fun stillDatabaseV1ToV2MigrationWatchlistAndHistoryPoliciesEnforced() {
-        assertEquals(3, StillProgressPolicy.SCHEMA_VERSION)
+        assertEquals(4, StillProgressPolicy.SCHEMA_VERSION)
         val upgradeSql = StillProgressPolicy.upgradeStatementsFor(oldVersion = 1, newVersion = 2)
         assertEquals(2, upgradeSql.size)
         assertTrue(upgradeSql[0].contains("CREATE TABLE IF NOT EXISTS watchlist"))
@@ -402,7 +402,9 @@ class FunctionalityRegressionTest {
         val episodeCacheSql = StillProgressPolicy.upgradeStatementsFor(oldVersion = 2, newVersion = 3)
         assertEquals(listOf(StillProgressPolicy.EPISODE_CACHE_SQL), episodeCacheSql)
         assertEquals(upgradeSql + episodeCacheSql, StillProgressPolicy.upgradeStatementsFor(oldVersion = 1, newVersion = 3))
-        assertTrue(StillProgressPolicy.upgradeStatementsFor(oldVersion = 3, newVersion = 3).isEmpty())
+        val aniZipSql = StillProgressPolicy.upgradeStatementsFor(oldVersion = 3, newVersion = 4)
+        assertEquals(listOf(StillProgressPolicy.ANIZIP_CACHE_SQL), aniZipSql)
+        assertTrue(StillProgressPolicy.upgradeStatementsFor(oldVersion = 4, newVersion = 4).isEmpty())
 
         val rows = listOf(
             EpisodeProgress("fixture-1", 10L, "Synthetic", 40_000L, 60_000L, false, 99_000L),
