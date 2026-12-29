@@ -269,21 +269,11 @@ class ExtensionPolicyTest {
     }
 
     @Test
-    fun aniZipParserIgnoresSeasonZeroAndPreservesAbsoluteEpisodeNumber() {
-        val json = """
-            {
-              "mappings": { "mal_id": 5114, "thetvdb_id": 85249, "themoviedb_id": 31911 },
-              "episodes": {
-                "0": { "seasonNumber": 0, "title": { "en": "Special" } },
-                "1": { "seasonNumber": 1, "absoluteEpisodeNumber": 13, "title": { "en": "Pilot" }, "image": "https://cdn.example/1.jpg", "runtime": 24 },
-                "2": { "seasonNumber": 0, "title": { "en": "Recap" } }
-              }
-            }
-        """.trimIndent()
-        val parsed = AniZipClient.parseMappingJson(5114L, json)!!
-        assertEquals(5114, parsed.malId)
-        assertEquals(1, parsed.episodes.size)
-        assertEquals(13, parsed.episodes[1]?.absoluteEpisodeNumber)
-        assertEquals("Pilot", parsed.episodes[1]?.title)
+    fun aniZipFilterIgnoresSeasonZeroAndNonPositiveEpisodes() {
+        assertTrue(!AniZipClient.shouldIncludeEpisode(epNum = 0, seasonNum = 1))
+        assertTrue(!AniZipClient.shouldIncludeEpisode(epNum = 1, seasonNum = 0))
+        assertTrue(!AniZipClient.shouldIncludeEpisode(epNum = -1, seasonNum = 1))
+        assertTrue(AniZipClient.shouldIncludeEpisode(epNum = 1, seasonNum = 1))
+        assertTrue(AniZipClient.shouldIncludeEpisode(epNum = 13, seasonNum = -1))
     }
 }

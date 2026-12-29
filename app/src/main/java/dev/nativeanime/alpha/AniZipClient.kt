@@ -78,6 +78,9 @@ internal object AniZipClient {
         }
     }
 
+    internal fun shouldIncludeEpisode(epNum: Int, seasonNum: Int): Boolean =
+        epNum > 0 && seasonNum != 0
+
     internal fun parseMappingJson(anilistId: Long, rawJson: String): AniZipMapping? = runCatching {
         val root = JSONObject(rawJson)
         val mappings = root.optJSONObject("mappings")
@@ -92,10 +95,9 @@ internal object AniZipClient {
             while (keys.hasNext()) {
                 val key = keys.next()
                 val epNum = key.toIntOrNull() ?: continue
-                if (epNum <= 0) continue // Always ignore specials / season 0.
                 val row = episodesObj.optJSONObject(key) ?: continue
                 val seasonNum = row.optInt("seasonNumber", -1)
-                if (seasonNum == 0) continue // Ignore season 0 explicitly.
+                if (!shouldIncludeEpisode(epNum, seasonNum)) continue // Ignore specials / season 0.
 
                 val titleObj = row.optJSONObject("title")
                 val title = titleObj?.optString("en")?.takeIf(String::isNotBlank)
