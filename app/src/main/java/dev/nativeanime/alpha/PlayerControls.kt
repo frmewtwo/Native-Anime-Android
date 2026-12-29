@@ -210,6 +210,8 @@ internal fun PlayerControlsOverlay(
     onSubtitleClearanceChanged: (Int) -> Unit,
     onOpenSources: () -> Unit,
     onBuildDiagnostics: (() -> String)? = null,
+    onMinimize: (() -> Unit)? = null,
+    minimized: Boolean = false,
     video: @Composable () -> Unit,
 ) {
     val context = LocalContext.current
@@ -419,10 +421,14 @@ internal fun PlayerControlsOverlay(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     RoundIconButton(
-                        description = "Back",
-                        onClick = onBack,
+                        description = if (onMinimize != null) "Minimize player" else "Back",
+                        onClick = { onMinimize?.invoke() ?: onBack() },
                     ) {
-                        StillIcon(AlphaIcon.Back, PlayerInk, Modifier.size(20.dp))
+                        StillIcon(
+                            icon = if (onMinimize != null) AlphaIcon.ChevronDown else AlphaIcon.Back,
+                            tint = PlayerInk,
+                            modifier = Modifier.size(22.dp),
+                        )
                     }
 
                     val displayEpNum = episode.number.takeIf { it > 0 } ?: (currentIndex + 1)
@@ -437,8 +443,9 @@ internal fun PlayerControlsOverlay(
                         HeroTitle(
                             title = primaryHeading,
                             animeId = animeId,
-                            logoModifier = Modifier.width(180.dp).height(28.dp),
+                            logoModifier = Modifier.width(172.dp).height(26.dp),
                             surface = TitleArtworkSurface.Featured,
+                            contentAlignment = Alignment.CenterStart,
                         ) { title ->
                             BasicText(
                                 text = title,
@@ -447,14 +454,15 @@ internal fun PlayerControlsOverlay(
                                 style = TextStyle(
                                     fontFamily = StillTitleFont,
                                     color = if (isFullscreen) PlayerInk else palette.ink,
-                                    fontSize = 16.sp,
+                                    fontSize = 15.5.sp,
                                     fontWeight = FontWeight.Bold,
+                                    letterSpacing = (-0.3).sp,
                                 ),
                             )
                         }
                         BasicText(
                             text = if (compact && currentSource != null) {
-                                "Episode $displayEpNum · ${currentSource.providerName}"
+                                "E$displayEpNum · ${currentSource.providerName}"
                             } else secondarySub,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -467,27 +475,10 @@ internal fun PlayerControlsOverlay(
                         )
                     }
 
-                    if (hasSources && !compact && currentSource != null) {
-                        TopPillButton(
-                            icon = AlphaIcon.Layers,
-                            label = currentSource.providerName,
-                            description = "Sources",
-                            onClick = onOpenSources,
-                        )
-                    } else if (hasSources) {
+                    if (portrait && hasSources && currentSource != null) {
                         RoundIconButton(description = "Sources", onClick = onOpenSources) {
-                            StillIcon(AlphaIcon.Layers, PlayerInk, Modifier.size(20.dp))
+                            StillIcon(AlphaIcon.Layers, PlayerInk, Modifier.size(19.dp))
                         }
-                    }
-
-                    if (isFullscreen) RoundIconButton(
-                        description = "Options",
-                        onClick = {
-                            onUserInteraction()
-                            activeSheet = PlayerSheetRoute.Options
-                        },
-                    ) {
-                        StillIcon(AlphaIcon.Tune, PlayerInk, Modifier.size(20.dp))
                     }
                 }
             }
@@ -797,8 +788,8 @@ internal fun PlayerControlsOverlay(
                     bufferedPositionMs = transport.bufferedPositionMs,
                     durationMs = snapshot.durationMs,
                     seekable = snapshot.seekable,
-                    isPlaying = snapshot.isPlaying && snapshot.state == PlayerPlaybackState.Ready,
-                    controlsVisible = !locked && !modalOpen && (portrait || chromeVisible),
+                    isPlaying = snapshot.isPlaying && snapshot.state == PlayerPlaybackState.Ready && !minimized,
+                    controlsVisible = !minimized && !locked && !modalOpen && (portrait || chromeVisible),
                     tonal = portrait,
                     onScrubbingChanged = onScrubbingChanged,
                     onSeek = { target ->
@@ -810,35 +801,14 @@ internal fun PlayerControlsOverlay(
             }
         }
 
-        val dock: @Composable () -> Unit = {
-            PlayerToolDock(Modifier.fillMaxWidth(), tonal = portrait) {
-                CompactToolButton("Audio and subtitles", AlphaIcon.Captions, Modifier.weight(1f), tonal = portrait) {
-                    tracksKind = PlayerTrackKind.Audio
-                    open(PlayerSheetRoute.Tracks)
-                }
-                CompactToolButton("Subtitle appearance", AlphaIcon.Palette, Modifier.weight(1f), tonal = portrait) {
-                    styleReturnRoute = null
-                    open(PlayerSheetRoute.SubtitleStyle)
-                }
-                if (snapshot.qualityOptions.isNotEmpty() || snapshot.activeQualityLabel != null) {
-                    CompactToolButton("Quality", AlphaIcon.HighQuality, Modifier.weight(1f), tonal = portrait) {
-                        open(PlayerSheetRoute.Quality)
-                    }
-                }
-                if (portrait) {
-                    CompactToolButton("Options", AlphaIcon.Tune, Modifier.weight(1f), tonal = true) {
-                        open(PlayerSheetRoute.Options)
-                    }
-                } else {
-                    CompactToolButton("Speed", AlphaIcon.Speed, Modifier.weight(1f)) { open(PlayerSheetRoute.Speed) }
-                    CompactToolButton("Screen fit", AlphaIcon.FitScreen, Modifier.weight(1f)) { open(PlayerSheetRoute.Fit) }
-                }
-                if (hasNext) {
-                    CompactToolButton("Next", AlphaIcon.Next, Modifier.weight(1f), accent = true) {
-                        onSelectEpisode(currentIndex + 1)
-                    }
-                }
-            }
+        val infoBadgePrefs = LocalStillPlaybackPreferences.current.playerInfoBadges
+        val qualityBadge = snapshot.activeQualityLabel
+            ?: snapshot.videoHeightPx.takeIf { it > 0 }?.let { "${it}p" }
+        val audioBadge = snapshot.audioTracks.firstOrNull { it.selected }?.language?.uppercase(java.util.Locale.US)
+            ?: if (episode.hasSub) "SUB" else if (episode.hasDub) "DUB" else null
+        val engineBadge = when (snapshot.engine) {
+            PlayerEngineKind.Media3 -> "Media3"
+            PlayerEngineKind.LibMpv -> "MPV"
         }
 
         val unlock: @Composable () -> Unit = {
@@ -856,7 +826,7 @@ internal fun PlayerControlsOverlay(
                     .padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                // Top bar outside video: Back, compact title, Fullscreen icon.
+                // Top bar outside video: Back/Minimize, compact title, Fullscreen icon.
                 if (locked) {
                     Box(Modifier.fillMaxWidth().heightIn(min = 52.dp), contentAlignment = Alignment.CenterStart) {
                         unlock()
@@ -933,7 +903,7 @@ internal fun PlayerControlsOverlay(
                             },
                     )
                     androidx.compose.animation.AnimatedVisibility(
-                        visible = chromeVisible,
+                        visible = chromeVisible && !minimized,
                         modifier = Modifier.matchParentSize(),
                         enter = hudEnter,
                         exit = hudExit,
@@ -976,8 +946,8 @@ internal fun PlayerControlsOverlay(
                                         bufferedPositionMs = transport.bufferedPositionMs,
                                         durationMs = snapshot.durationMs,
                                         seekable = snapshot.seekable,
-                                        isPlaying = snapshot.isPlaying && snapshot.state == PlayerPlaybackState.Ready,
-                                        controlsVisible = !locked && !modalOpen && chromeVisible,
+                                        isPlaying = snapshot.isPlaying && snapshot.state == PlayerPlaybackState.Ready && !minimized,
+                                        controlsVisible = !minimized && !locked && !modalOpen && chromeVisible,
                                         tonal = false,
                                         onScrubbingChanged = onScrubbingChanged,
                                         onSeek = { target ->
@@ -1017,15 +987,6 @@ internal fun PlayerControlsOverlay(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        val infoBadgePrefs = LocalStillPlaybackPreferences.current.playerInfoBadges
-                        val qualityBadge = snapshot.activeQualityLabel
-                            ?: snapshot.videoHeightPx.takeIf { it > 0 }?.let { "${it}p" }
-                        val audioBadge = snapshot.audioTracks.firstOrNull { it.selected }?.language?.uppercase(java.util.Locale.US)
-                            ?: if (episode.hasSub) "SUB" else if (episode.hasDub) "DUB" else null
-                        val engineBadge = when (snapshot.engine) {
-                            PlayerEngineKind.Media3 -> "Media3"
-                            PlayerEngineKind.LibMpv -> "MPV"
-                        }
                         StillPlayerInfoBadgeGroup(
                             qualityLabel = qualityBadge,
                             codecLabel = snapshot.videoCodec,
@@ -1055,33 +1016,15 @@ internal fun PlayerControlsOverlay(
                             Triple("More", AlphaIcon.Tune) { open(PlayerSheetRoute.Options) },
                         )
                         portraitActions.forEachIndexed { idx, (label, icon, onClick) ->
-                            val shape = stillConnectedButtonShape(idx, portraitActions.size, selected = false)
-                            val interaction = remember { MutableInteractionSource() }
-                            Column(
-                                Modifier
-                                    .weight(1f)
-                                    .heightIn(min = 52.dp)
-                                    .stillSpringPress(interaction, pressedScale = 0.94f)
-                                    .clip(shape)
-                                    .background(palette.surfaceHigh)
-                                    .clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = onClick)
-                                    .padding(horizontal = 4.dp, vertical = 6.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterVertically),
-                            ) {
-                                StillIcon(icon, palette.ink, Modifier.size(20.dp))
-                                BasicText(
-                                    text = label,
-                                    style = TextStyle(
-                                        fontFamily = StillTitleFont,
-                                        color = palette.ink,
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Bold,
-                                    ),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
+                            StillConnectedDockButton(
+                                label = label,
+                                icon = icon,
+                                index = idx,
+                                count = portraitActions.size,
+                                modifier = Modifier.weight(1f),
+                                tonal = true,
+                                onClick = onClick,
+                            )
                         }
                     }
                     // Inline scrollable episode list.
@@ -1124,7 +1067,7 @@ internal fun PlayerControlsOverlay(
             Box(Modifier.width(stageWidth).fillMaxHeight()) { video() }
             Box(Modifier.matchParentSize().then(videoGestures))
             AnimatedVisibility(
-                visible = chromeVisible,
+                visible = chromeVisible && !minimized,
                 enter = hudEnter,
                 exit = hudExit,
             ) {
@@ -1132,16 +1075,16 @@ internal fun PlayerControlsOverlay(
                     Modifier.fillMaxSize().background(
                         Brush.verticalGradient(
                             0f to Color(0xB8000000), 0.25f to Color.Transparent,
-                            0.58f to Color.Transparent, 1f to Color(0xD0000000),
+                            0.55f to Color.Transparent, 1f to Color(0xD4000000),
                         ),
                     ),
                 )
             }
-            // Use the same viewport bounds as the video, including when a side panel narrows it.
+            // Center transport controls using actual video & safe viewport geometry.
             Box(Modifier.width(stageWidth).fillMaxHeight()) {
                 centerStatus()
                 if (centerState.showsTransport) AnimatedVisibility(
-                    visible = chromeVisible,
+                    visible = chromeVisible && !minimized,
                     modifier = Modifier.align(Alignment.Center).graphicsLayer { alpha = transportFade.value },
                     enter = hudEnter,
                     exit = hudExit,
@@ -1150,9 +1093,9 @@ internal fun PlayerControlsOverlay(
             Box(Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal = edgePadding)) {
                 frameOverlays()
                 if (locked) Box(Modifier.align(Alignment.BottomStart).padding(bottom = 8.dp)) { unlock() }
-                // Top bar: Back + title left, clean Episodes pill right.
+                // Upper header: Minimize + title artwork + episode info at left; Source & Episodes kept separate at right.
                 AnimatedVisibility(
-                    visible = headerVisible,
+                    visible = headerVisible && !minimized,
                     modifier = Modifier.fillMaxWidth().align(Alignment.TopCenter).padding(top = 7.dp),
                     enter = hudEnter,
                     exit = hudExit,
@@ -1160,26 +1103,15 @@ internal fun PlayerControlsOverlay(
                     Row(
                         Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         Box(Modifier.weight(1f)) { header() }
-                        if (stageWidth >= 560.dp) {
-                            val infoBadgePrefs = LocalStillPlaybackPreferences.current.playerInfoBadges
-                            val qualityBadge = snapshot.activeQualityLabel
-                                ?: snapshot.videoHeightPx.takeIf { it > 0 }?.let { "${it}p" }
-                            val audioBadge = snapshot.audioTracks.firstOrNull { it.selected }?.language?.uppercase(java.util.Locale.US)
-                                ?: if (episode.hasSub) "SUB" else if (episode.hasDub) "DUB" else null
-                            val engineBadge = when (snapshot.engine) {
-                                PlayerEngineKind.Media3 -> "Media3"
-                                PlayerEngineKind.LibMpv -> "MPV"
-                            }
-                            StillPlayerInfoBadgeGroup(
-                                qualityLabel = qualityBadge,
-                                codecLabel = snapshot.videoCodec,
-                                audioLabel = audioBadge,
-                                engineLabel = engineBadge,
-                                providerName = episode.providerName,
-                                prefs = infoBadgePrefs,
+                        if (hasSources && currentSource != null) {
+                            TopPillButton(
+                                icon = AlphaIcon.Layers,
+                                label = currentSource.providerName,
+                                description = "Sources",
+                                onClick = onOpenSources,
                             )
                         }
                         TopPillButton(
@@ -1190,45 +1122,101 @@ internal fun PlayerControlsOverlay(
                         )
                     }
                 }
-                // Bottom: full-width wavy timeline + two independent split floating docks.
+                // Bottom: playback metadata badges independently above the wavy seekbar + two balanced floating control groups.
                 AnimatedVisibility(
-                    visible = chromeVisible,
+                    visible = chromeVisible && !minimized,
                     modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(bottom = footerInset),
                     enter = hudEnter,
                     exit = hudExit,
                 ) {
                     Column(
                         Modifier.fillMaxWidth().onSizeChanged { footerHeightPx = it.height },
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
+                        // Independent metadata badge strip above the timeline.
+                        StillPlayerInfoBadgeGroup(
+                            qualityLabel = qualityBadge,
+                            codecLabel = snapshot.videoCodec,
+                            audioLabel = audioBadge,
+                            engineLabel = engineBadge,
+                            providerName = episode.providerName,
+                            prefs = infoBadgePrefs,
+                            modifier = Modifier.padding(start = 2.dp),
+                        )
                         timeline()
                         Row(
                             Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            // Bottom-left independent capsule: Lock, Tracks, Quality (when available).
-                            PlayerToolDock(Modifier, tonal = false) {
-                                CompactToolButton("Lock", AlphaIcon.Lock) {
+                            // Bottom-left balanced group: Lock | Audio | Subtitles (stationary group bounds).
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                StillConnectedDockButton(
+                                    label = "Lock",
+                                    icon = AlphaIcon.Lock,
+                                    index = 0,
+                                    count = 3,
+                                    contentDescriptionText = "Lock player",
+                                ) {
                                     onToggleLock()
                                     onFeedback("Player locked")
                                 }
-                                CompactToolButton("Tracks", AlphaIcon.Captions) {
+                                StillConnectedDockButton(
+                                    label = "Audio",
+                                    icon = AlphaIcon.VolumeUp,
+                                    index = 1,
+                                    count = 3,
+                                    contentDescriptionText = "Audio tracks",
+                                ) {
+                                    tracksKind = PlayerTrackKind.Audio
+                                    open(PlayerSheetRoute.Tracks)
+                                }
+                                StillConnectedDockButton(
+                                    label = "Subtitles",
+                                    icon = AlphaIcon.Captions,
+                                    index = 2,
+                                    count = 3,
+                                    contentDescriptionText = "Subtitle tracks",
+                                ) {
                                     tracksKind = PlayerTrackKind.Text
                                     open(PlayerSheetRoute.Tracks)
                                 }
-                                if (snapshot.qualityOptions.isNotEmpty() || snapshot.activeQualityLabel != null) {
-                                    CompactToolButton("Quality", AlphaIcon.HighQuality) {
-                                        open(PlayerSheetRoute.Quality)
-                                    }
-                                }
                             }
-                            // Bottom-right independent capsule: More (Speed/Fit/Engine/Style), Exit, Next (accent).
-                            PlayerToolDock(Modifier, tonal = false) {
-                                CompactToolButton("More", AlphaIcon.Tune) { open(PlayerSheetRoute.Options) }
-                                CompactToolButton("Exit fullscreen", AlphaIcon.FullscreenExit) { onToggleFullscreen() }
+                            // Bottom-right balanced group: More | Exit | Next (primary mint).
+                            val rightCount = if (hasNext) 3 else 2
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                StillConnectedDockButton(
+                                    label = "More",
+                                    icon = AlphaIcon.Tune,
+                                    index = 0,
+                                    count = rightCount,
+                                    contentDescriptionText = "More options",
+                                ) {
+                                    open(PlayerSheetRoute.Options)
+                                }
+                                StillConnectedDockButton(
+                                    label = "Exit",
+                                    icon = AlphaIcon.FullscreenExit,
+                                    index = 1,
+                                    count = rightCount,
+                                    contentDescriptionText = "Exit fullscreen",
+                                    onClick = onToggleFullscreen,
+                                )
                                 if (hasNext) {
-                                    CompactToolButton("Next", AlphaIcon.Next, accent = true) {
+                                    StillConnectedDockButton(
+                                        label = "Next",
+                                        icon = AlphaIcon.Next,
+                                        index = 2,
+                                        count = rightCount,
+                                        accent = true,
+                                        contentDescriptionText = "Next episode",
+                                    ) {
                                         onSelectEpisode(currentIndex + 1)
                                     }
                                 }
@@ -1844,105 +1832,6 @@ private fun SeekStepButton(
     }
 }
 
-@Composable
-private fun PlayerToolDock(modifier: Modifier, tonal: Boolean = false, content: @Composable RowScope.() -> Unit) {
-    Row(
-        modifier
-            .wrapContentWidth()
-            .clip(CircleShape)
-            .background(if (tonal) LocalStillPalette.current.surfaceHigh else PlayerCenterFill)
-            .padding(horizontal = 6.dp, vertical = 4.dp),
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        content = content,
-    )
-}
-
-@Composable
-private fun CompactToolButton(
-    label: String,
-    icon: AlphaIcon,
-    modifier: Modifier = Modifier,
-    tonal: Boolean = false,
-    accent: Boolean = false,
-    onClick: () -> Unit,
-) {
-    val palette = LocalStillPalette.current
-    val tint = when { accent -> palette.onAccent; tonal -> palette.ink; else -> PlayerInk }
-    val interaction = remember { MutableInteractionSource() }
-    Box(
-        modifier = modifier
-            .widthIn(min = 56.dp)
-            .heightIn(min = 48.dp)
-            .stillSpringPress(interaction, pressedScale = 0.92f)
-            .clip(CircleShape)
-            .background(if (accent) palette.accent else Color.Transparent)
-            .clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = onClick)
-            .semantics {
-                contentDescription = label
-                text = androidx.compose.ui.text.AnnotatedString(label)
-            }
-            .padding(horizontal = 10.dp, vertical = 4.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            StillIcon(icon, tint, Modifier.size(20.dp))
-            val shortLabel = when (label) {
-                "Audio and subtitles" -> "Tracks"
-                "Subtitle appearance" -> "Style"
-                "Screen fit" -> "Fit"
-                "Exit fullscreen" -> "Exit"
-                else -> label
-            }
-            BasicText(
-                shortLabel,
-                style = TextStyle(fontFamily = StillTitleFont, color = tint, fontSize = 10.sp, fontWeight = FontWeight.SemiBold),
-                maxLines = 1,
-                softWrap = false,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-    }
-}
-
-@Composable
-private fun ToolButton(
-    label: String,
-    compact: Boolean,
-    description: String? = null,
-    onClick: () -> Unit,
-    icon: (@Composable () -> Unit)? = null,
-) {
-    val interaction = remember { MutableInteractionSource() }
-    Row(
-        modifier = Modifier
-            .widthIn(min = 48.dp)
-            .heightIn(min = 48.dp)
-            .stillSpringPress(interaction, pressedScale = 0.94f)
-            .clip(RoundedCornerShape(14.dp))
-            .clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = onClick)
-            .then(
-                if (description != null) Modifier.semantics { contentDescription = description }
-                else Modifier,
-            )
-            .padding(horizontal = if (compact) 6.dp else 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
-    ) {
-        icon?.invoke()
-        BasicText(
-            text = label,
-            maxLines = 1,
-            softWrap = false,
-            style = TextStyle(
-                fontFamily = StillTitleFont,
-                color = PlayerInk,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.SemiBold,
-            ),
-        )
-    }
-}
 
 @Composable
 private fun SeekFeedbackPill(icon: AlphaIcon, label: String) {
@@ -2164,6 +2053,7 @@ internal fun PlayerOptionsSheet(
 @Composable
 private fun PlayerSubtitleStyleSheet(
     style: SubtitleStyleConfig,
+    engineState: SubtitleEngineAppliedState? = null,
     onChange: (SubtitleStyleConfig) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -2173,7 +2063,7 @@ private fun PlayerSubtitleStyleSheet(
         Column(
             Modifier.fillMaxWidth().weight(1f, fill = false).verticalScroll(rememberScrollState()),
         ) {
-            SubtitleStudioControls(style, onChange)
+            SubtitleStudioControls(style, onChange, engineState)
         }
     }
 }
@@ -2204,16 +2094,44 @@ private fun StudioPanel(index: Int, count: Int, content: @Composable () -> Unit)
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun SubtitleStudioControls(style: SubtitleStyleConfig, onChange: (SubtitleStyleConfig) -> Unit) {
+internal fun SubtitleStudioControls(
+    style: SubtitleStyleConfig,
+    onChange: (SubtitleStyleConfig) -> Unit,
+    engineState: SubtitleEngineAppliedState? = null,
+) {
     val palette = LocalStillPalette.current
     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        if (engineState != null) {
+            val tone = if (engineState.verified) StillStatusTone.Positive else StillStatusTone.Error
+            val statusDetail = buildString {
+                append(engineState.engine.label)
+                append(" · sub-ass-override=")
+                append(engineState.overrideMode)
+                append(" · ")
+                append(engineState.fontFamily)
+                if (engineState.rejectedProperties.isNotEmpty()) {
+                    append(" · rejected: ")
+                    append(engineState.rejectedProperties.joinToString(", "))
+                }
+            }
+            StillBanner(
+                title = if (engineState.verified) "Engine styling verified" else "Engine style mismatch",
+                subtitle = statusDetail,
+                icon = if (engineState.verified) AlphaIcon.CheckCircle else AlphaIcon.Error,
+                tone = tone,
+            )
+        }
+
         StudioSection("Style presets") {
             StudioPanel(0, 1) {
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     SubtitleStudioPreset.entries.forEach { preset ->
+                        // Preserve track-selection & override toggles independently of visual presets.
                         val applied = preset.style.copy(
+                            font = style.font,
                             autoPairForcedSigns = style.autoPairForcedSigns,
                             autoSelectAssSubtitles = style.autoSelectAssSubtitles,
+                            overrideAssStyles = style.overrideAssStyles,
                             delayMs = style.delayMs,
                         )
                         SheetPillButton(preset.label, selected = style == applied) { onChange(applied) }
@@ -2224,16 +2142,25 @@ internal fun SubtitleStudioControls(style: SubtitleStyleConfig, onChange: (Subti
 
         StudioSection("Typography & placement") {
             Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                StudioPanel(0, 5) {
+                StudioPanel(0, 6) {
+                    BasicText("Font family", style = TextStyle(fontFamily = StillTitleFont, color = palette.ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold))
+                    StillSegmentedGroup(
+                        options = SubtitleFontPreset.entries,
+                        selected = style.font,
+                        labelOf = { it.label },
+                        onSelect = { onChange(style.copy(font = it)) },
+                    )
+                }
+                StudioPanel(1, 6) {
                     SubtitleStudioSlider("Font size", style.fontScale, 0.7f..1.6f) { onChange(style.copy(fontScale = it)) }
                 }
-                StudioPanel(1, 5) {
+                StudioPanel(2, 6) {
                     SubtitleStudioSlider("Background opacity", style.boxOpacity, 0f..1f) { onChange(style.copy(boxOpacity = it)) }
                 }
-                StudioPanel(2, 5) {
+                StudioPanel(3, 6) {
                     SubtitleStudioSlider("Bottom margin", style.bottomMargin, 0f..0.25f) { onChange(style.copy(bottomMargin = it)) }
                 }
-                StudioPanel(3, 5) {
+                StudioPanel(4, 6) {
                     BasicText("Text color", style = TextStyle(fontFamily = StillTitleFont, color = palette.ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold))
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         SubtitleColorPreset.entries.forEach { color ->
@@ -2257,7 +2184,7 @@ internal fun SubtitleStudioControls(style: SubtitleStyleConfig, onChange: (Subti
                         }
                     }
                 }
-                StudioPanel(4, 5) {
+                StudioPanel(5, 6) {
                     BasicText("Edge treatment", style = TextStyle(fontFamily = StillTitleFont, color = palette.ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold))
                     StillSegmentedGroup(
                         options = SubtitleEdgePreset.entries.filter { it != SubtitleEdgePreset.BackgroundBox },
@@ -2275,7 +2202,7 @@ internal fun SubtitleStudioControls(style: SubtitleStyleConfig, onChange: (Subti
                     StillSwitchRow(
                         "Auto-select ASS subtitles",
                         checked = style.autoSelectAssSubtitles,
-                        subtitle = "Automatically select ASS/SSA subtitle tracks when available.",
+                        subtitle = "Off by default. Manual ASS/SSA selection stays available.",
                         grouped = true,
                         onCheckedChange = { onChange(style.copy(autoSelectAssSubtitles = it)) },
                     )
@@ -2284,7 +2211,7 @@ internal fun SubtitleStudioControls(style: SubtitleStyleConfig, onChange: (Subti
                     StillSwitchRow(
                         "Override ASS styles",
                         checked = style.overrideAssStyles,
-                        subtitle = "Apply Subtitle Studio styling over authored ASS styles.",
+                        subtitle = "On by default. Applies Studio font, size, color, outline, box & margin while keeping signs.",
                         grouped = true,
                         onCheckedChange = { onChange(style.copy(overrideAssStyles = it)) },
                     )
