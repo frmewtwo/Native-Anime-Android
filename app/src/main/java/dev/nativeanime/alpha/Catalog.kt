@@ -112,8 +112,14 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.animation.core.Animatable
+import kotlinx.coroutines.CoroutineStart
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -181,6 +187,7 @@ import uniffi.native_anime_core.searchAnimeFiltered
 import uniffi.native_anime_core.setTmdbArtworkScope
 
 internal val LocalCatalogBottomPadding = staticCompositionLocalOf { 0.dp }
+internal const val HOME_HERO_FEATURED_LIMIT = 8
 
 private enum class DetailsSegment(val label: String) {
     Overview("Overview"),
@@ -363,8 +370,19 @@ internal fun CatalogApp(playback: PlaybackSessionModel) {
         }
     }
 
+    val miniPlayer = playback.miniPlayer
+    val playbackExpanded = activePlayback != null && miniPlayer.mode == PlayerPresentationMode.Expanded
+    val miniPlayerReservesSpace = activePlayback != null && miniPlayer.mode.reservesCatalogSpace
+    LaunchedEffect(activePlayback) {
+        if (activePlayback != null) {
+            miniPlayer.onSessionOpened(scope, effectiveMotion)
+        } else {
+            miniPlayer.onSessionClosedExternally(scope)
+        }
+    }
+
     var predictiveProgress by remember { mutableFloatStateOf(0f) }
-    PredictiveBackHandler(enabled = activePlayback == null && (animeId != null || tabHistory.size > 1)) { progress ->
+    PredictiveBackHandler(enabled = !playbackExpanded && (animeId != null || tabHistory.size > 1)) { progress ->
         try {
             progress.collect { event ->
                 predictiveProgress = event.progress.coerceIn(0f, 1f)
@@ -385,7 +403,9 @@ internal fun CatalogApp(playback: PlaybackSessionModel) {
     ) {
         CatalogFrameRate {
             CatalogBody(
-                playbackActive = activePlayback != null,
+                playbackExpanded = playbackExpanded,
+                miniPlayerReservesSpace = miniPlayerReservesSpace,
+                miniPlayerController = miniPlayer,
                 motion = themeConfig.expressiveMotion,
                 blur = themeConfig.blurEnabled,
                 animeId = animeId,
@@ -543,33 +563,31 @@ internal fun CatalogApp(playback: PlaybackSessionModel) {
             }
         }
 
-        AnimatedVisibility(
-            visible = activePlayback != null,
-            enter = if (effectiveMotion) {
-                fadeIn(tween(220)) + scaleIn(
-                    initialScale = 0.98f,
-                    animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = 420f),
-                )
-            } else {
-                EnterTransition.None
-            },
-            exit = if (effectiveMotion) {
-                fadeOut(tween(190)) + scaleOut(targetScale = 0.98f, animationSpec = tween(190))
-            } else {
-                ExitTransition.None
-            },
-        ) {
-            val session = activePlayback
-            if (session != null) {
-                PlaybackScreen(
-                    session = session,
-                    close = {
-                        activity?.let(playback::close)
-                        watchFromHome = false
-                        watchEpisodeFromHome = null
-                    },
-                )
-            }
+        val session = activePlayback
+        if (session != null) {
+            PlaybackScreen(
+                session = session,
+                miniPlayer = miniPlayer,
+                onMinimize = {
+                    miniPlayer.minimize(
+                        scope = scope,
+                        motionEnabled = effectiveMotion,
+                        onMinimized = { activity?.let(playback::minimizeOrientation) },
+                    )
+                },
+                onExpand = {
+                    activity?.let(playback::expandOrientation)
+                    miniPlayer.expand(
+                        scope = scope,
+                        motionEnabled = effectiveMotion,
+                    )
+                },
+                close = {
+                    activity?.let(playback::close)
+                    watchFromHome = false
+                    watchEpisodeFromHome = null
+                },
+            )
         }
     }
     }
@@ -578,7 +596,9 @@ internal fun CatalogApp(playback: PlaybackSessionModel) {
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
 private fun CatalogBody(
-    playbackActive: Boolean,
+    playbackExpanded: Boolean,
+    miniPlayerReservesSpace: Boolean,
+    miniPlayerController: MiniPlayerController,
     motion: Boolean,
     blur: Boolean,
     animeId: Long?,
@@ -600,7 +620,7 @@ private fun CatalogBody(
             modalDepth = (modalDepth + if (suppressed) 1 else -1).coerceAtLeast(0)
         }
     }
-    val dockShown = animeId == null && !playbackActive && !imeVisible && modalDepth == 0
+    val dockShown = animeId == null && !playbackExpanded && !imeVisible && modalDepth == 0
     val dockProgress by animateFloatAsState(
         targetValue = if (dockShown) 1f else 0f,
         animationSpec = if (effectiveMotion) tween(durationMillis = if (dockShown) 220 else 160) else tween(0),
@@ -608,10 +628,11 @@ private fun CatalogBody(
     )
     var navHeightPx by remember { mutableIntStateOf(with(density) { 64.dp.roundToPx() }) }
     val navInsetBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val miniPlayerClearance = if (miniPlayerReservesSpace) MiniPlayerCardHeight + MiniPlayerVerticalGap else 0.dp
     val stableBottomPadding = if (animeId == null) {
-        with(density) { navHeightPx.toDp() } + 10.dp + navInsetBottom + 16.dp
+        with(density) { navHeightPx.toDp() } + 10.dp + navInsetBottom + 16.dp + miniPlayerClearance
     } else {
-        navInsetBottom + 16.dp
+        navInsetBottom + 16.dp + miniPlayerClearance
     }
     val dockSlidePx = with(density) { 28.dp.toPx() }
     Box(
@@ -632,7 +653,27 @@ private fun CatalogBody(
                 content = content,
             )
         }
-        if (animeId == null && !playbackActive) {
+        // Measured destination anchor positioned directly above AlphaNavigation (or above nav bar on Details).
+        val miniBottomOffset = if (dockShown) {
+            with(density) { navHeightPx.toDp() } + 10.dp + MiniPlayerVerticalGap
+        } else {
+            MiniPlayerVerticalGap
+        }
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .displayCutoutPadding()
+                .padding(horizontal = MiniPlayerHorizontalMargin)
+                .padding(bottom = miniBottomOffset)
+                .fillMaxWidth()
+                .height(MiniPlayerCardHeight)
+                .onGloballyPositioned { coords ->
+                    miniPlayerController.measuredMiniCardBounds = coords.boundsInRoot()
+                    miniPlayerController.measuredMiniHeightPx = coords.size.height
+                },
+        )
+        if (animeId == null && !playbackExpanded) {
             AlphaNavigation(
                 selected = tab,
                 select = { if (dockShown) select(it) },
@@ -853,9 +894,10 @@ private fun HomeScreen(
         }
     }
 
+    // Verified from upstream NuvioMedia/NuvioMobile (HomeRepository.kt:500): HOME_HERO_ITEM_LIMIT = 8.
     val featuredList = remember(home) {
         val pool = home?.trending?.media.orEmpty().ifEmpty { home?.seasonal?.media.orEmpty() }
-        pool.distinctBy { it.id }.take(5)
+        pool.distinctBy { it.id }.take(HOME_HERO_FEATURED_LIMIT)
     }
 
     HintDuringScroll(state)
@@ -1091,48 +1133,83 @@ private fun HomeHeroShowcase(
         }
     }
 
+    val dragOffsetX = remember { Animatable(0f) }
+    val heroScope = rememberCoroutineScope()
+    var heroWidthPx by remember { mutableFloatStateOf(1f) }
+
     val swipeModifier = if (featuredList.size > 1) {
-        Modifier.pointerInput(featuredList.size, safeIndex) {
-            val touchSlop = viewConfiguration.touchSlop
-            awaitEachGesture {
-                val down = awaitFirstDown(requireUnconsumed = false)
-                var totalDx = 0f
-                var totalDy = 0f
-                var horizontalLocked = false
-                while (true) {
-                    val event = awaitPointerEvent()
-                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                    if (!change.pressed) {
-                        if (horizontalLocked && abs(totalDx) > 48.dp.toPx()) {
-                            stepFeatured(if (totalDx < 0f) 1 else -1)
-                        }
-                        break
-                    }
-                    totalDx = change.position.x - down.position.x
-                    totalDy = change.position.y - down.position.y
-                    if (!horizontalLocked) {
-                        if (abs(totalDy) > touchSlop && abs(totalDy) >= abs(totalDx)) {
-                            // Yield immediately to vertical Home LazyColumn scrolling.
+        Modifier
+            .onSizeChanged { heroWidthPx = it.width.toFloat().coerceAtLeast(1f) }
+            .pointerInput(featuredList.size, safeIndex, effectiveMotion) {
+                val touchSlop = viewConfiguration.touchSlop
+                val tracker = VelocityTracker()
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    var totalDx = 0f
+                    var totalDy = 0f
+                    var horizontalLocked = false
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                        if (!change.pressed) {
+                            if (horizontalLocked) {
+                                val vx = tracker.calculateVelocity().x
+                                val threshold = minOf(72.dp.toPx(), heroWidthPx * 0.18f)
+                                val delta = when {
+                                    vx < -650f || totalDx < -threshold -> 1
+                                    vx > 650f || totalDx > threshold -> -1
+                                    else -> 0
+                                }
+                                if (delta != 0) stepFeatured(delta)
+                                heroScope.launch(start = CoroutineStart.UNDISPATCHED) {
+                                    if (effectiveMotion) {
+                                        dragOffsetX.animateTo(
+                                            targetValue = 0f,
+                                            animationSpec = StillMotion.heroSettleSpring,
+                                            initialVelocity = vx * 0.25f,
+                                        )
+                                    } else {
+                                        dragOffsetX.snapTo(0f)
+                                    }
+                                }
+                            }
                             break
                         }
-                        if (abs(totalDx) > touchSlop && abs(totalDx) > abs(totalDy) * 1.25f) {
-                            horizontalLocked = true
+                        val move = change.positionChange()
+                        totalDx = change.position.x - down.position.x
+                        totalDy = change.position.y - down.position.y
+                        if (!horizontalLocked) {
+                            if (abs(totalDy) > touchSlop && abs(totalDy) >= abs(totalDx)) {
+                                // Yield immediately to vertical Home LazyColumn scrolling.
+                                break
+                            }
+                            if (abs(totalDx) > touchSlop && abs(totalDx) > abs(totalDy) * 1.25f) {
+                                horizontalLocked = true
+                                tracker.resetTracking()
+                                tracker.addPosition(change.uptimeMillis, change.position)
+                                heroScope.launch(start = CoroutineStart.UNDISPATCHED) { dragOffsetX.stop() }
+                            }
                         }
-                    }
-                    if (horizontalLocked) {
-                        change.consume()
+                        if (horizontalLocked) {
+                            change.consume()
+                            tracker.addPosition(change.uptimeMillis, change.position)
+                            val clamped = (dragOffsetX.value + move.x).coerceIn(-heroWidthPx * 0.45f, heroWidthPx * 0.45f)
+                            heroScope.launch(start = CoroutineStart.UNDISPATCHED) { dragOffsetX.snapTo(clamped) }
+                        }
                     }
                 }
             }
-        }
     } else {
         Modifier
     }
+
+    val dragFraction = (dragOffsetX.value / heroWidthPx.coerceAtLeast(1f)).coerceIn(-0.45f, 0.45f)
 
     Box(
         modifier = Modifier
             .fillMaxWidth()
             .height(heroHeight)
+            .clipToBounds()
             .then(swipeModifier),
     ) {
         val artworkHeightFraction = if (isLandscape) 0.90f else 0.84f
@@ -1140,7 +1217,14 @@ private fun HomeHeroShowcase(
             modifier = Modifier
                 .fillMaxWidth()
                 .fillMaxHeight(artworkHeightFraction)
-                .align(Alignment.TopCenter),
+                .align(Alignment.TopCenter)
+                .graphicsLayer {
+                    // Subtle parallax tracks finger movement continuously without jitter.
+                    translationX = dragOffsetX.value * 0.36f
+                    val s = 1f + abs(dragFraction) * 0.04f
+                    scaleX = s
+                    scaleY = s
+                },
         ) {
             AnimatedContent(
                 targetState = activeFeatured,
@@ -1199,7 +1283,11 @@ private fun HomeHeroShowcase(
             modifier = Modifier
                 .fillMaxWidth()
                 .align(Alignment.BottomStart)
-                .padding(start = 20.dp, end = 20.dp, bottom = 15.dp),
+                .padding(start = 20.dp, end = 20.dp, bottom = 15.dp)
+                .graphicsLayer {
+                    translationX = dragOffsetX.value * 0.22f
+                    alpha = (1f - abs(dragFraction) * 0.55f).coerceIn(0.62f, 1f)
+                },
             horizontalAlignment = Alignment.Start,
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
