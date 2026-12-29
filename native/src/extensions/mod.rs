@@ -223,8 +223,15 @@ pub async fn get_extension_episodes(
     priority: TaskPriority,
     force_refresh: bool,
     trace_id: u64,
+    request_key: Option<String>,
 ) -> Result<ExtensionEpisodeCatalog, ExtensionError> {
-    let work = manager()?.get_episode_catalog(&provider_id, query, priority, force_refresh);
+    let work = manager()?.get_episode_catalog(
+        &provider_id,
+        query,
+        priority,
+        force_refresh,
+        request_key.as_deref(),
+    );
     latency::measure(trace_id, "episodes", work)
         .await
         .map(|(_, catalog)| catalog)

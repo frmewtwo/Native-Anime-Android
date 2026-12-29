@@ -135,7 +135,7 @@ struct SeasonPreview {
     poster_path: Option<String>,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Clone, Deserialize, Serialize, Default)]
 struct ImagesResponse {
     #[serde(default)]
     backdrops: Vec<ImageAsset>,
@@ -143,7 +143,7 @@ struct ImagesResponse {
     logos: Vec<ImageAsset>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct ImageAsset {
     file_path: String,
     iso_639_1: Option<String>,
@@ -504,17 +504,13 @@ enum VerifiedLocator {
     },
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn find_artwork(
+async fn verified_locator(
     api_base: &str,
     custom: Option<(&reqwest::Client, &network::Budget)>,
     anime: &Details,
     token: &str,
-    full: bool,
-    include_stills: bool,
     scope: &str,
-    poster_key: &str,
-) -> Result<Option<Artwork>, CatalogError> {
+) -> Result<Option<(String, VerifiedLocator)>, CatalogError> {
     let base = api_base.trim_end_matches('/');
     let key = format!(
         "tmdb:identity:3:{base}:{scope}:{}:{:016x}",
@@ -532,7 +528,8 @@ async fn find_artwork(
             anime.has_prequel,
         )),
     );
-    let selected = if custom.is_none()
+    let _request = cache::request(&key).await;
+    let locator = if custom.is_none()
         && let Some((locator, _)) = cache::get::<VerifiedLocator>(&key).await
     {
         locator
@@ -544,6 +541,180 @@ async fn find_artwork(
             cache::put(&key, locator.clone(), Duration::from_secs(30 * 24 * 3600)).await;
         }
         locator
+    };
+    Ok(Some((key, locator)))
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, uniffi::Enum)]
+pub enum TitleLogoResult {
+    Available { url: String },
+    Unmatched,
+    Missing,
+    UnsupportedFormat,
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn load_title_logo(
+    anilist_id: u32,
+    read_token: String,
+    credential_scope: String,
+) -> Result<TitleLogoResult, CatalogError> {
+    let token = read_token.trim();
+    if token.is_empty() {
+        return Ok(TitleLogoResult::Missing);
+    }
+    let scope = credential_scope;
+    if scope.is_empty()
+        || scope.len() > 64
+        || !scope
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+    {
+        return Err(CatalogError::InvalidResponse);
+    }
+    let key = format!("{}:title-logo:v1", artwork_key(API, &scope, anilist_id));
+    let _request = cache::request(&key).await;
+    if let Some((hit, _)) = cache::get::<TitleLogoResult>(&key).await {
+        return Ok(hit);
+    }
+    let details = crate::anilist::load_anime(anilist_id).await?;
+    let result = find_title_logo(API, None, &details, token, &scope).await?;
+    let ttl = match &result {
+        TitleLogoResult::Available { .. } => Duration::from_secs(7 * 24 * 3600),
+        _ => Duration::from_secs(1800),
+    };
+    cache::put(&key, result.clone(), ttl).await;
+    Ok(result)
+}
+
+async fn find_title_logo(
+    base: &str,
+    custom: Option<(&reqwest::Client, &network::Budget)>,
+    details: &Details,
+    token: &str,
+    scope: &str,
+) -> Result<TitleLogoResult, CatalogError> {
+    let reviewed = REVIEWED_ENTRIES
+        .as_ref()
+        .map_err(|()| CatalogError::InvalidResponse)?;
+    let (kind, id) =
+        if let Some(entry) = reviewed.iter().find(|entry| entry.anilist_id == details.id) {
+            let Some(id) = entry.tmdb_id else {
+                return Ok(TitleLogoResult::Unmatched);
+            };
+            if let Some(url) = entry.logo.as_deref().and_then(logo_url) {
+                return Ok(TitleLogoResult::Available { url });
+            }
+            (
+                if entry.season.is_some() {
+                    "tv"
+                } else {
+                    "movie"
+                },
+                id,
+            )
+        } else {
+            match verified_locator(base, custom, details, token, scope).await? {
+                Some((_, VerifiedLocator::Movie { id, .. })) => ("movie", id),
+                Some((_, VerifiedLocator::Season { id, .. })) => ("tv", id),
+                None => return Ok(TitleLogoResult::Unmatched),
+            }
+        };
+    let assets = media_images(base, custom, kind, id, token, scope).await?;
+    Ok(preferred_title_logo(&assets.logos))
+}
+
+async fn media_images(
+    base: &str,
+    custom: Option<(&reqwest::Client, &network::Budget)>,
+    kind: &str,
+    id: u32,
+    token: &str,
+    scope: &str,
+) -> Result<ImagesResponse, CatalogError> {
+    let key = format!("tmdb:images:1:{base}:{scope}:{kind}:{id}");
+    let _request = cache::request(&key).await;
+    if custom.is_none()
+        && let Some((hit, _)) = cache::get(&key).await
+    {
+        return Ok(hit);
+    }
+    let result: ImagesResponse = tmdb_with(
+        &format!("{base}/{kind}/{id}/images"),
+        token,
+        &[("include_image_language", "null,en,ja")],
+        custom,
+    )
+    .await?;
+    if custom.is_none() {
+        cache::put(&key, result.clone(), Duration::from_secs(1800)).await;
+    }
+    Ok(result)
+}
+
+fn logo_url(path: &str) -> Option<String> {
+    let name = path.strip_prefix('/')?;
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        return None;
+    }
+    let size = if name.ends_with(".svg") {
+        "original"
+    } else if name.ends_with(".png") {
+        "w500"
+    } else {
+        return None;
+    };
+    Some(format!("{CDN}{size}/{name}"))
+}
+
+fn preferred_title_logo(assets: &[ImageAsset]) -> TitleLogoResult {
+    let preferred = assets
+        .iter()
+        .filter_map(|asset| {
+            let language = match asset.iso_639_1.as_deref() {
+                Some("en") => 0,
+                Some("ja") => 1,
+                None | Some("") => 2,
+                _ => return None,
+            };
+            Some((language, asset, logo_url(&asset.file_path)?))
+        })
+        .min_by(|(a_lang, a, _), (b_lang, b, _)| {
+            a_lang
+                .cmp(b_lang)
+                .then_with(|| b.vote_average.total_cmp(&a.vote_average))
+                .then_with(|| b.width.cmp(&a.width))
+        });
+    match preferred {
+        Some((_, _, url)) => TitleLogoResult::Available { url },
+        None if assets
+            .iter()
+            .any(|asset| logo_url(&asset.file_path).is_some())
+            || assets.is_empty() =>
+        {
+            TitleLogoResult::Missing
+        }
+        None => TitleLogoResult::UnsupportedFormat,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn find_artwork(
+    api_base: &str,
+    custom: Option<(&reqwest::Client, &network::Budget)>,
+    anime: &Details,
+    token: &str,
+    full: bool,
+    include_stills: bool,
+    scope: &str,
+    poster_key: &str,
+) -> Result<Option<Artwork>, CatalogError> {
+    let base = api_base.trim_end_matches('/');
+    let Some((key, selected)) = verified_locator(base, custom, anime, token, scope).await? else {
+        return Ok(None);
     };
     let (kind, media_id, poster, fallback_backdrop, stills) = match selected {
         VerifiedLocator::Movie {
@@ -602,13 +773,7 @@ async fn find_artwork(
     };
 
     let (backdrop_path, logo_path) = if full {
-        let images = tmdb_with::<ImagesResponse>(
-            &format!("{base}/{kind}/{media_id}/images"),
-            token,
-            &[("include_image_language", "null,en,ja")],
-            custom,
-        )
-        .await;
+        let images = media_images(base, custom, kind, media_id, token, scope).await;
         match images {
             Ok(assets) => {
                 let backdrop = select_backdrop(&assets.backdrops).or(fallback_backdrop);
@@ -1027,6 +1192,31 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
+
+    #[test]
+    fn title_logo_prefers_language_supports_svg_and_distinguishes_missing() {
+        let assets: ImagesResponse = serde_json::from_str(
+            r#"{"logos":[
+            {"file_path":"/ja_logo.png","iso_639_1":"ja","width":1000},
+            {"file_path":"/en_logo.svg","iso_639_1":"en","width":500}
+        ]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            preferred_title_logo(&assets.logos),
+            TitleLogoResult::Available {
+                url: "https://image.tmdb.org/t/p/original/en_logo.svg".into(),
+            }
+        );
+        assert_eq!(preferred_title_logo(&[]), TitleLogoResult::Missing);
+        let invalid: ImagesResponse =
+            serde_json::from_str(r#"{"logos":[{"file_path":"/x.jpg","iso_639_1":"en"}]}"#).unwrap();
+        assert_eq!(
+            preferred_title_logo(&invalid.logos),
+            TitleLogoResult::UnsupportedFormat
+        );
+        assert!(logo_url("/../x.png").is_none());
+    }
 
     #[test]
     fn details_without_poster_do_not_suppress_poster_recheck() {

@@ -91,6 +91,7 @@ dependencies {
     implementation(libs.coroutines.android)
     implementation(libs.coil.compose)
     implementation(libs.coil.network)
+    implementation(libs.coil.svg)
     implementation(libs.haze)
     implementation(libs.haze.blur)
     implementation(libs.jna) {

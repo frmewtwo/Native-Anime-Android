@@ -689,10 +689,22 @@ fn explicit_refresh_replaces_verified_episodes_and_rejects_an_old_reference() {
     };
     let rt = test_rt();
     let (_, old) = rt
-        .block_on(manager.get_episode_catalog(provider, query.clone(), TaskPriority::High, false))
+        .block_on(manager.get_episode_catalog(
+            provider,
+            query.clone(),
+            TaskPriority::High,
+            false,
+            None,
+        ))
         .unwrap();
     let (_, cached) = rt
-        .block_on(manager.get_episode_catalog(provider, query.clone(), TaskPriority::High, false))
+        .block_on(manager.get_episode_catalog(
+            provider,
+            query.clone(),
+            TaskPriority::High,
+            false,
+            None,
+        ))
         .unwrap();
     assert_eq!(old.episodes, cached.episodes);
     assert_eq!(requests.load(Ordering::Relaxed), 1);
@@ -723,7 +735,13 @@ fn explicit_refresh_replaces_verified_episodes_and_rejects_an_old_reference() {
         "https://example.org/old.m3u8"
     );
     let (_, fresh) = rt
-        .block_on(manager.get_episode_catalog(provider, query.clone(), TaskPriority::High, true))
+        .block_on(manager.get_episode_catalog(
+            provider,
+            query.clone(),
+            TaskPriority::High,
+            true,
+            None,
+        ))
         .unwrap();
     assert_eq!(fresh.episodes[0].id, "fresh");
     assert_eq!(

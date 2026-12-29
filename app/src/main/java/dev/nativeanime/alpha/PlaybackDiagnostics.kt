@@ -189,6 +189,20 @@ internal object PlaybackHeaderPolicy {
     }
 }
 
+internal fun isPrefetchedSourceFresh(
+    expiresAtMs: ULong?,
+    ageMs: Long,
+    requiredValidityMs: Long = 0,
+    wallNowMs: Long = System.currentTimeMillis(),
+): Boolean {
+    if (ageMs < 0L || ageMs >= 120_000L) return false
+    return if (expiresAtMs == null) {
+        ageMs + requiredValidityMs.coerceIn(0L, 120_000L) < 15_000L
+    } else {
+        !PlaybackHeaderPolicy.isSourceExpired(expiresAtMs, wallNowMs, requiredValidityMs)
+    }
+}
+
 internal data class PlaybackDiagnosticEvent(
     val timestampMs: Long,
     val stage: String,

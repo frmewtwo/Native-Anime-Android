@@ -139,8 +139,21 @@ impl ExtensionManager {
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
         {
-            rt.set_memory_limit(self.worker_memory_limit());
+            self.configure_runtime_limits(rt);
         }
+    }
+
+    fn configure_runtime_limits(&self, runtime: &ExtensionRuntimeHost) {
+        runtime.set_memory_limit(self.worker_memory_limit());
+        let constrained = self.low_ram_device.load(Ordering::Acquire);
+        let pressure = self.scheduler.stats().memory_pressure_level;
+        runtime.set_idle_retention(if pressure >= 10 {
+            15
+        } else if constrained {
+            45
+        } else {
+            300
+        });
     }
 
     fn worker_memory_limit(&self) -> usize {
@@ -180,7 +193,7 @@ impl ExtensionManager {
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
         {
-            rt.set_memory_limit(self.worker_memory_limit());
+            self.configure_runtime_limits(rt);
             if level >= 10 {
                 rt.trim_idle(level >= 15);
             }
@@ -240,7 +253,7 @@ impl ExtensionManager {
             Arc::clone(&self.storage),
             handle,
         ));
-        rt.set_memory_limit(self.worker_memory_limit());
+        self.configure_runtime_limits(&rt);
         *guard = Some(Arc::clone(&rt));
         rt
     }
@@ -1005,7 +1018,7 @@ impl ExtensionManager {
         query: AnimeQuery,
         priority: TaskPriority,
     ) -> Result<(AnimeMatch, Vec<ExtensionEpisode>), ExtensionError> {
-        self.get_episode_catalog(provider_id, query, priority, false)
+        self.get_episode_catalog(provider_id, query, priority, false, None)
             .await
             .map(|(matched, catalog)| (matched, catalog.episodes))
     }
@@ -1016,6 +1029,7 @@ impl ExtensionManager {
         query: AnimeQuery,
         priority: TaskPriority,
         force_refresh: bool,
+        request_key: Option<&str>,
     ) -> Result<(AnimeMatch, ExtensionEpisodeCatalog), ExtensionError> {
         tokio::time::timeout(
             DEFAULT_EXEC_TIMEOUT,
@@ -1036,6 +1050,17 @@ impl ExtensionManager {
                     cached
                 } else {
                     let cancel = CancelHandle::new();
+                    let _registration = request_key.map(|key| {
+                        self.active_cancels
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(key.to_owned(), cancel.clone());
+                        DiscoveryCancellation {
+                            requests: &self.active_cancels,
+                            key,
+                            handle: cancel.clone(),
+                        }
+                    });
                     let permit = self
                         .scheduler
                         .acquire_for(Some(provider_id), priority, cancel.clone())

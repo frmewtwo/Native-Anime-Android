@@ -28,6 +28,8 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -328,8 +330,8 @@ internal object StillSettingsIndex {
         SettingsSearchEntry(
             prefKey = "appearance.title_artwork",
             category = SettingsPage.Appearance,
-            title = "Title artwork",
-            subtitle = "Display title logos from TMDB enhancement when available",
+            title = "Title logos",
+            subtitle = "Display verified TMDB title logos when a credential is configured",
             keywords = "title logo artwork text tmdb featured hero details",
         ),
         SettingsSearchEntry(
@@ -1552,12 +1554,21 @@ private fun AppearanceSheetContent(
     }
 
     SettingRowBlock("appearance.title_artwork", highlightedKey, index = 8, count = 13) {
-        SettingsText("Title artwork", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
+        SettingsText("Title logos", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
         StillSegmentedGroup(
             options = TitleArtworkMode.entries,
             selected = config.titleArtworkMode,
             labelOf = { it.label },
             onSelect = { store.setTitleArtworkMode(it) },
+        )
+        SettingsText(
+            when (config.titleArtworkMode) {
+                TitleArtworkMode.TextOnly -> "Always display the anime title as text."
+                TitleArtworkMode.WhereverAppropriate -> "Display title logos wherever supported."
+                TitleArtworkMode.HomeAndDetails -> "Display title logos only in Home and Details heroes."
+            },
+            size = 13,
+            color = palette.muted,
         )
     }
 
@@ -1569,7 +1580,7 @@ private fun AppearanceSheetContent(
             color = palette.muted,
         )
         Row(
-            Modifier.fillMaxWidth().padding(top = 2.dp),
+            Modifier.fillMaxWidth().padding(top = 2.dp).height(IntrinsicSize.Min).selectableGroup(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             PosterLayoutMode.entries.forEach { mode ->
@@ -1577,26 +1588,29 @@ private fun AppearanceSheetContent(
                 Column(
                     Modifier
                         .weight(1f)
+                        .fillMaxHeight()
+                        .heightIn(min = 48.dp)
                         .clip(RoundedCornerShape(if (selected) 20.dp else 14.dp))
                         .background(if (selected) palette.accentDim else palette.surfaceHigh)
                         .border(1.5.dp, if (selected) palette.accent else palette.border, RoundedCornerShape(if (selected) 20.dp else 14.dp))
-                        .clickable(role = Role.RadioButton) { store.setPosterLayout(mode) }
+                        .selectable(selected = selected, role = Role.RadioButton) { store.setPosterLayout(mode) }
                         .padding(10.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     Row(
+                        modifier = Modifier.height(36.dp),
                         horizontalArrangement = Arrangement.spacedBy(5.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         val cardBg = if (selected) palette.accent.copy(alpha = 0.35f) else palette.surfaceHighest
                         if (mode == PosterLayoutMode.Portrait) {
-                            repeat(3) {
+                            repeat(2) {
                                 Box(Modifier.size(width = 20.dp, height = 28.dp).clip(RoundedCornerShape(5.dp)).background(cardBg))
                             }
                         } else {
-                            Box(Modifier.size(width = 36.dp, height = 20.dp).clip(RoundedCornerShape(5.dp)).background(cardBg))
-                            Box(Modifier.size(width = 28.dp, height = 20.dp).clip(RoundedCornerShape(5.dp)).background(cardBg))
+                            Box(Modifier.size(width = 32.dp, height = 18.dp).clip(RoundedCornerShape(5.dp)).background(cardBg))
+                            Box(Modifier.size(width = 32.dp, height = 18.dp).clip(RoundedCornerShape(5.dp)).background(cardBg))
                         }
                     }
                     BasicText(
@@ -1605,7 +1619,7 @@ private fun AppearanceSheetContent(
                             fontFamily = StillTitleFont,
                             color = if (selected) palette.accent else palette.ink,
                             fontSize = 12.5.sp,
-                            fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
+                            fontWeight = FontWeight.SemiBold,
                         ),
                     )
                 }

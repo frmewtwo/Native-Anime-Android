@@ -81,6 +81,7 @@ internal class PlaybackSession(
         lateinit var result: Deferred<PlayableEpisode>
     }
     private var prefetch: Prefetch? = null
+    private var recentResolutionMs = 4_000L
     private var startupTrace: StartupLatency.Trace? = null
     var prefetchedEpisodeKey by mutableStateOf<String?>(null)
         private set
@@ -187,11 +188,21 @@ internal class PlaybackSession(
     private fun maybePrefetchNextEpisode() {
         if (!playbackPrefs.autoNext) return
         val active = activeTransport
-        val duration = active.snapshot.durationMs
+        val snapshot = active.snapshot
+        if (snapshot.state != PlayerPlaybackState.Ready) {
+            if (prefetch?.result?.isActive == true) clearPrefetch()
+            return
+        }
+        val duration = snapshot.durationMs
         val position = active.positionMs.longValue
-        if (duration <= 0 || position < duration * 0.85) return
+        if (duration <= 0) return
         val remaining = ((duration - position).coerceAtLeast(0) / speed.coerceAtLeast(0.25f)).toLong()
-        if (remaining > 45_000) return
+        val maxLead = if (cachedEpisode?.expiresAtMs == null) 12_000L else 35_000L
+        val lead = (recentResolutionMs * 3 + 3_000).coerceIn(8_000L, maxLead)
+        if (position < duration * 0.85 || remaining > lead) {
+            if (prefetch?.result?.isActive == true) clearPrefetch()
+            return
+        }
         val next = request.episodes.getOrNull(index + 1) ?: return
         if (!next.requiresExtensionResolution) return
         val preferred = next.requiredExtensionEpisodeId?.let { next.extensionProviderId }
@@ -206,7 +217,7 @@ internal class PlaybackSession(
                             if (next.requiredExtensionEpisodeId != null && source.providerId != next.extensionProviderId) {
                                 false
                             } else {
-                                !PlaybackHeaderPolicy.isSourceExpired(source.expiresAtMs, skewMs = remaining + 5_000)
+                                isPrefetchedSourceFresh(source.expiresAtMs, now - existing.started, remaining + 2_000)
                             }
                         }
                     })
@@ -216,6 +227,7 @@ internal class PlaybackSession(
         val pending = Prefetch(key, now, StartupLatency.begin().id.toULong())
         val prefs = playbackPrefs
         pending.result = scope.async(start = CoroutineStart.LAZY) {
+            if (!withContext(Dispatchers.IO) { allowsSpeculativeProviderNetwork(context) }) return@async next
             val result = ProviderCatalog.resolveExtensionEpisode(
                 context = context,
                 request = request,
@@ -230,7 +242,7 @@ internal class PlaybackSession(
                 },
             )
             if (prefetch === pending && result.availableSources.any {
-                    !PlaybackHeaderPolicy.isSourceExpired(it.expiresAtMs, skewMs = remaining + 5_000)
+                    isPrefetchedSourceFresh(it.expiresAtMs, SystemClock.elapsedRealtime() - pending.started, remaining + 2_000)
                 }
             ) prefetchedEpisodeKey = next.key
             result
@@ -284,6 +296,7 @@ internal class PlaybackSession(
             checkpoint()
         }
         isInForeground = value
+        if (!value) clearPrefetch()
         if (value && userPlayIntent && activeTransport.snapshot.state != PlayerPlaybackState.Ended) {
             activeTransport.play()
         } else if (!value) {
@@ -491,6 +504,7 @@ internal class PlaybackSession(
 
     private suspend fun resolveProgressively(episode: PlayableEpisode, generation: Int): PlayableEpisode {
         val first = CompletableDeferred<PlayableEpisode>()
+        val resolutionStarted = SystemClock.elapsedRealtime()
         val preferred = providerPreference ?: episode.extensionProviderId
         val requiredProvider = episode.requiredExtensionEpisodeId?.let { episode.extensionProviderId } ?: explicitProviderId
         val refresh = forceSourceRefresh
@@ -536,13 +550,16 @@ internal class PlaybackSession(
                         ProviderCatalog.resolutionRequestKey(episode.key, TaskPriority.NORMAL, pending.traceId),
                     )
                     startupTrace?.adoptPrefetch(pending.traceId)
+                    fun fresh(sources: List<ExtensionSourceOption>) = sources.filter {
+                        isPrefetchedSourceFresh(it.expiresAtMs, SystemClock.elapsedRealtime() - pending.started, 2_000)
+                    }
                     val updates = launch(start = CoroutineStart.UNDISPATCHED) {
                         pending.updates.collect { batches ->
-                            batches.values.forEach { (outcome, sources) -> deliver(outcome, sources) }
+                            batches.values.forEach { (outcome, sources) -> deliver(outcome, fresh(sources)) }
                         }
                     }
                     try {
-                        accept(pending.result.await().availableSources)
+                        accept(fresh(pending.result.await().availableSources))
                     } catch (error: CancellationException) {
                         if (!isActive) throw error
                     } catch (_: Exception) {
@@ -551,7 +568,7 @@ internal class PlaybackSession(
                         updates.cancel()
                         pending.result.cancel()
                     }
-                    pending.updates.value.values.forEach { (outcome, sources) -> deliver(outcome, sources) }
+                    pending.updates.value.values.forEach { (outcome, sources) -> deliver(outcome, fresh(sources)) }
                     if (first.isCompleted) return@launch
                 }
                 val resolved = ProviderCatalog.resolveExtensionEpisode(
@@ -586,7 +603,10 @@ internal class PlaybackSession(
                 if (loadGeneration == generation) findingSources = false
             }
         }
-        return first.await()
+        return first.await().also {
+            val elapsed = (SystemClock.elapsedRealtime() - resolutionStarted).coerceIn(750L, 15_000L)
+            recentResolutionMs = (recentResolutionMs * 2 + elapsed) / 3
+        }
     }
 
     private fun tracePlayback(stage: String) {

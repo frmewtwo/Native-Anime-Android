@@ -82,7 +82,7 @@ class ColdStartMediaRegressionTest {
         val art = uniffi.native_anime_core.Artwork(
             "https://example.org/poster", "https://example.org/backdrop", null, emptyList(),
         )
-        first.cacheHero(42u, "Fixture", art)
+        first.cacheHero(42u, art)
         assertEquals(art, first.hero(42u))
         assertEquals(null, next.hero(42u))
         first.clear()

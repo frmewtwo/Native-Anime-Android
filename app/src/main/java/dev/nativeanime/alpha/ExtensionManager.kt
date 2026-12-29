@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.withLock
 import uniffi.native_anime_core.AnimeQuery
 import uniffi.native_anime_core.AudioVariant
 import uniffi.native_anime_core.DiscoveryResult
@@ -383,6 +384,19 @@ internal object StillExtensionController {
         lifecycleScope.launch { runCatching { notifyExtensionMemoryPressure(level.coerceAtLeast(0).toUInt()) } }
     }
 
+    fun onAppForeground(context: Context) {
+        if (startupMemoryPressure < 10) return
+        val app = context.applicationContext
+        lifecycleScope.launch {
+            val manager = app.getSystemService(ActivityManager::class.java) ?: return@launch
+            val memory = ActivityManager.MemoryInfo().also(manager::getMemoryInfo)
+            if (!memory.lowMemory) {
+                startupMemoryPressure = 0
+                if (initialized) notifyExtensionMemoryPressure(0u)
+            }
+        }
+    }
+
     suspend fun refreshState(context: Context) = withContext(Dispatchers.IO) {
         ensureInitialized(context)
         if (!initialized) return@withContext
@@ -663,23 +677,32 @@ internal object StillExtensionController {
     suspend fun getEnabledExtensionSummaries(context: Context): List<Pair<String, String>> =
         getEpisodeProviderSnapshot(context).providers
 
-    suspend fun getEpisodeProviderSnapshot(context: Context): EpisodeProviderSnapshot =
+    private data class VersionedEpisodeSnapshot(val generation: Long, val snapshot: EpisodeProviderSnapshot)
+    @Volatile private var episodeSnapshot: VersionedEpisodeSnapshot? = null
+    private val episodeSnapshotMutex = kotlinx.coroutines.sync.Mutex()
+
+    suspend fun getEpisodeProviderSnapshot(context: Context, foreground: Boolean = true): EpisodeProviderSnapshot =
         withContext(Dispatchers.IO) {
-            promoteStartupWarmup()
-        ensureInitialized(context)
-        promoteStartupWarmup()
-            val installed = if (initialized) runCatching { listInstalledExtensions() }.getOrDefault(emptyList())
-                else emptyList()
-            val providers = installed.filter { it.enabled && it.trustState == ExtensionTrustState.TRUSTED }
-                .sortedWith(compareBy({ it.priority }, { it.manifest.id }))
-            val digest = java.security.MessageDigest.getInstance("SHA-256")
-            val fingerprint = org.json.JSONArray(providers.map {
-                org.json.JSONArray(listOf(it.manifest.id, it.manifest.version, it.settingsJson))
-            }).toString()
-            EpisodeProviderSnapshot(
-                providers.map { it.manifest.id to it.manifest.name },
-                digest.digest(fingerprint.toByteArray()).joinToString("") { "%02x".format(it) },
-            )
+            if (foreground) promoteStartupWarmup()
+            ensureInitialized(context)
+            if (foreground) promoteStartupWarmup()
+            episodeSnapshotMutex.withLock {
+                val generation = ProviderCatalog.currentAvailabilityGeneration()
+                episodeSnapshot?.takeIf { it.generation == generation }?.snapshot?.let { return@withLock it }
+                val installed = if (initialized) runCatching { listInstalledExtensions() }.getOrNull() else null
+                val providers = installed.orEmpty().filter { it.enabled && it.trustState == ExtensionTrustState.TRUSTED }
+                    .sortedWith(compareBy({ it.priority }, { it.manifest.id }))
+                val digest = java.security.MessageDigest.getInstance("SHA-256")
+                val fingerprint = org.json.JSONArray(providers.map {
+                    org.json.JSONArray(listOf(it.manifest.id, it.manifest.version, it.settingsJson))
+                }).toString()
+                val snapshot = EpisodeProviderSnapshot(
+                    providers.map { it.manifest.id to it.manifest.name },
+                    digest.digest(fingerprint.toByteArray()).joinToString("") { "%02x".format(it) },
+                )
+                if (installed != null) episodeSnapshot = VersionedEpisodeSnapshot(generation, snapshot)
+                snapshot
+            }
         }
 
     suspend fun loadEpisodesForProvider(
@@ -692,12 +715,13 @@ internal object StillExtensionController {
         format: String?,
         releaseYear: UShort?,
         priority: TaskPriority = TaskPriority.HIGH,
+        requestKey: String? = null,
         forceRefresh: Boolean = false,
         traceId: ULong = 0uL,
     ): Result<uniffi.native_anime_core.ExtensionEpisodeCatalog> = withContext(Dispatchers.IO) {
-        promoteStartupWarmup()
+        if (priority != TaskPriority.LOW) promoteStartupWarmup()
         ensureInitialized(context)
-        promoteStartupWarmup()
+        if (priority != TaskPriority.LOW) promoteStartupWarmup()
         if (!initialized) {
             return@withContext Result.failure(
                 ExtensionException.InitFailed("Extension runtime is not initialized"),
@@ -717,6 +741,7 @@ internal object StillExtensionController {
                 priority = priority,
                 forceRefresh = forceRefresh,
                 traceId = traceId,
+                requestKey = requestKey,
             )
             Result.success(episodes)
         } catch (cancelled: CancellationException) {

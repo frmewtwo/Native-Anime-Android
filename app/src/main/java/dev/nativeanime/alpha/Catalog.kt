@@ -1,6 +1,7 @@
 package dev.nativeanime.alpha
 
 import android.content.Context
+import androidx.lifecycle.repeatOnLifecycle
 import android.text.Html
 import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.PredictiveBackHandler
@@ -81,6 +82,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -96,6 +98,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
@@ -239,6 +242,7 @@ internal fun CatalogApp(playback: PlaybackSessionModel) {
     var validated by remember { mutableStateOf(false) }
     var savingCredential by remember { mutableStateOf(false) }
     var artworkRetry by remember { mutableIntStateOf(0) }
+    var logoCredentialScope by remember { mutableStateOf("") }
     val artworkToken = token.takeIf { enhancement && validated }.orEmpty()
     val reportArtworkError: (CatalogException) -> Unit = { error ->
         if (artworkToken.isNotEmpty() && token == artworkToken && enhancement) {
@@ -253,6 +257,20 @@ internal fun CatalogApp(playback: PlaybackSessionModel) {
         onDispose { posters.clear() }
     }
 
+    val titleLogos = remember(token, validated, logoCredentialScope, cacheClearEpoch) {
+        token.takeIf { it.isNotBlank() && validated && logoCredentialScope.isNotEmpty() }?.let {
+            TitleLogoRepository(it, logoCredentialScope, scope) {
+                if (token == it) {
+                    connection = ArtworkConnection.Rejected
+                    validated = false
+                }
+            }
+        }
+    }
+    androidx.compose.runtime.DisposableEffect(titleLogos) {
+        onDispose { titleLogos?.close() }
+    }
+
     var home by remember { mutableStateOf<Discovery?>(null) }
     var homeError by remember { mutableStateOf(false) }
     var homeLoading by remember { mutableStateOf(false) }
@@ -262,16 +280,19 @@ internal fun CatalogApp(playback: PlaybackSessionModel) {
         withContext(Dispatchers.IO) { configureCatalogCache(context.cacheDir.absolutePath) }
         catalogReady = true
         val stored = withContext(Dispatchers.IO) {
-            setTmdbArtworkScope(credential.scope())
+            val credentialScope = credential.scope()
+            setTmdbArtworkScope(credentialScope)
             val value = runCatching { credential.read() }.getOrDefault("")
-            value to preferences.getBoolean("tmdb_enhanced", value.isNotEmpty())
+            Triple(value, preferences.getBoolean("tmdb_enhanced", value.isNotEmpty()), credentialScope)
         }
         token = stored.first
         enhancement = stored.second
+        logoCredentialScope = stored.third
     }
 
-    LaunchedEffect(token, enhancement, artworkRetry) {
-        if (token.isBlank() || !enhancement) {
+    val usesTmdb = enhancement || themeConfig.titleArtworkMode != TitleArtworkMode.TextOnly
+    LaunchedEffect(token, artworkRetry, usesTmdb) {
+        if (token.isBlank() || !usesTmdb) {
             connection = ArtworkConnection.Off
             return@LaunchedEffect
         }
@@ -339,6 +360,7 @@ internal fun CatalogApp(playback: PlaybackSessionModel) {
         }
     }
 
+    CompositionLocalProvider(LocalTitleLogos provides titleLogos) {
     Box(
         Modifier
             .fillMaxSize()
@@ -407,7 +429,7 @@ internal fun CatalogApp(playback: PlaybackSessionModel) {
                                     activity?.let { playback.open(it, request) }
                                 },
                                 rememberArtwork = { anime, artwork ->
-                                    posters.cacheHero(anime.id, anime.title.display(), artwork)
+                                    posters.cacheHero(anime.id, artwork)
                                 },
                             )
                         } else tabState.SaveableStateProvider(activeTab.name) {
@@ -420,6 +442,7 @@ internal fun CatalogApp(playback: PlaybackSessionModel) {
                                     token = artworkToken,
                                     posters = posters,
                                     state = homeListState,
+                                    predictiveEnabled = homeFrameEligible,
                                     onSearch = { selectTab(CatalogTab.Search) },
                                     watch = { id, episodeKey ->
                                         watchFromHome = true
@@ -456,10 +479,6 @@ internal fun CatalogApp(playback: PlaybackSessionModel) {
                                     onRetry = { artworkRetry++ },
                                     setEnhancement = { enabled ->
                                         enhancement = enabled
-                                        if (!enabled) {
-                                            connection = ArtworkConnection.Off
-                                            validated = false
-                                        }
                                         preferences.edit().putBoolean("tmdb_enhanced", enabled).apply()
                                     },
                                     blur = themeConfig.blurEnabled,
@@ -474,15 +493,15 @@ internal fun CatalogApp(playback: PlaybackSessionModel) {
                                             try {
                                                 val status = if (value.isEmpty()) ArtworkConnection.Off else checkArtworkCredential(value)
                                                 if (value.isEmpty() || status == ArtworkConnection.Connected) {
-                                                    withContext(Dispatchers.IO) {
+                                                    logoCredentialScope = withContext(Dispatchers.IO) {
                                                         credential.save(value)
-                                                        setTmdbArtworkScope(credential.scope())
+                                                        credential.scope().also(::setTmdbArtworkScope)
                                                     }
                                                     enhancement = value.isNotEmpty() && (token.isEmpty() || enhancement)
                                                     token = value
                                                     validated = value.isNotEmpty()
                                                     preferences.edit().putBoolean("tmdb_enhanced", enhancement).apply()
-                                                    connection = if (enhancement) status else ArtworkConnection.Off
+                                                    connection = status
                                                 } else {
                                                     connection = previous
                                                 }
@@ -525,7 +544,6 @@ internal fun CatalogApp(playback: PlaybackSessionModel) {
             if (session != null) {
                 PlaybackScreen(
                     session = session,
-                    titleLogo = posters.cachedTitle(session.request.animeId)?.url,
                     close = {
                         activity?.let(playback::close)
                         watchFromHome = false
@@ -534,6 +552,7 @@ internal fun CatalogApp(playback: PlaybackSessionModel) {
                 )
             }
         }
+    }
     }
 }
 
@@ -625,7 +644,6 @@ internal class VisiblePosters(
 ) {
     private data class Entry(val url: String?, val retryAt: Long? = null)
     private class Pending(val request: Deferred<Unit>, var readers: Int = 0)
-    data class TitleLogo(val title: String, val url: String)
 
     private data class HeroEntry(val artwork: Artwork?, val retryAt: Long)
     private val heroValues = mutableStateMapOf<UInt, HeroEntry>()
@@ -633,10 +651,9 @@ internal class VisiblePosters(
 
     fun hero(id: UInt): Artwork? = heroValues[id]?.artwork
 
-    fun cacheHero(id: UInt, title: String, artwork: Artwork) {
+    fun cacheHero(id: UInt, artwork: Artwork) {
         storeHero(id, HeroEntry(artwork, Long.MAX_VALUE))
         artwork.poster?.let { cache(id, it) }
-        cacheTitle(id, title, artwork.logo)
     }
 
     private fun storeHero(id: UInt, entry: HeroEntry) {
@@ -667,7 +684,7 @@ internal class VisiblePosters(
                         storeHero(id, HeroEntry(null, elapsedMillis() + 3_600_000L))
                         android.util.Log.d("StillArtwork", "hero title unmatched")
                     } else {
-                        cacheHero(id, anime.title.display(), art)
+                        cacheHero(id, art)
                         if (art.backdrop == null) android.util.Log.d("StillArtwork", "hero backdrop missing")
                     }
                 } catch (error: CatalogException) {
@@ -690,7 +707,6 @@ internal class VisiblePosters(
         }
     }
 
-    private val titles = mutableStateMapOf<UInt, TitleLogo>()
     private val values = mutableStateMapOf<UInt, Entry>()
     private val pending = mutableMapOf<UInt, Pending>()
 
@@ -701,19 +717,7 @@ internal class VisiblePosters(
         heroPending.clear()
         heroValues.clear()
         values.clear()
-        titles.clear()
     }
-
-    fun cacheTitle(id: UInt, title: String, url: String?) {
-        if (url.isNullOrBlank()) return
-        if (titles.size >= 256 && id !in titles) {
-            titles.keys.firstOrNull()?.let(titles::remove)
-        }
-        titles[id] = TitleLogo(title, url)
-    }
-
-    fun cachedTitle(id: Long): TitleLogo? =
-        if (id in 1L..UInt.MAX_VALUE.toLong()) titles[id.toUInt()] else null
 
     fun cache(id: UInt, url: String?) {
         val retryAt = if (url == null) elapsedMillis() + 24 * 60 * 60 * 1_000L else null
@@ -804,6 +808,7 @@ private fun HomeScreen(
     token: String,
     posters: VisiblePosters,
     state: LazyListState,
+    predictiveEnabled: Boolean,
     onSearch: () -> Unit,
     watch: (UInt, String?) -> Unit,
     open: (UInt) -> Unit,
@@ -861,6 +866,8 @@ private fun HomeScreen(
                     token = token,
                     posters = posters,
                     progressVersion = progressVersion,
+                    predictiveEnabled = predictiveEnabled,
+                    resumeTitleId = continueItems.firstOrNull()?.animeId,
                     onRefresh = retry,
                     onSearch = onSearch,
                     watch = watch,
@@ -917,6 +924,8 @@ private fun HomeHeroShowcase(
     token: String,
     posters: VisiblePosters,
     progressVersion: Long,
+    resumeTitleId: Long?,
+    predictiveEnabled: Boolean,
     onRefresh: () -> Unit,
     onSearch: () -> Unit,
     watch: (UInt, String?) -> Unit,
@@ -971,6 +980,36 @@ private fun HomeHeroShowcase(
 
     val safeIndex = activeIndex.coerceIn(0, featuredList.lastIndex)
     val activeFeatured = featuredList[safeIndex]
+    val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(lifecycle, activeFeatured.id, resumeTitleId, featuredList, predictiveEnabled) {
+        if (!predictiveEnabled) return@LaunchedEffect
+        lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
+            delay(550)
+            val adjacent = featuredList.getOrNull(safeIndex + 1) ?: featuredList.getOrNull(safeIndex - 1)
+            val ids = listOfNotNull(
+                resumeTitleId?.takeIf { it in 1L..UInt.MAX_VALUE.toLong() }?.toUInt(),
+                activeFeatured.id,
+                adjacent?.id,
+            ).distinct()
+            for (id in ids) {
+                if (!withContext(Dispatchers.IO) { allowsSpeculativeProviderNetwork(context) }) break
+                if (ProviderCatalog.cachedAvailability(id) != null ||
+                    ProviderCatalog.cachedEpisodeCatalog(context, id, foreground = false) != null
+                ) continue
+                val summary = featuredList.firstOrNull { it.id == id }
+                val identity = summary?.episodeIdentity() ?: catalogCall { loadAnime(id) } ?: continue
+                try {
+                    ProviderCatalog.loadAnimeAvailability(
+                        context, identity, traceId = StartupLatency.begin().id.toULong(), speculative = true,
+                    )
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    // A later title open can retry through foreground discovery.
+                }
+            }
+        }
+    }
     var activeResume by remember(activeFeatured.id) { mutableStateOf<EpisodeProgress?>(null) }
 
     LaunchedEffect(activeFeatured.id, progressVersion) {
@@ -1142,7 +1181,7 @@ private fun HomeHeroShowcase(
                 ) {
                     HeroTitle(
                         title = featured.title.display(),
-                        logo = posters.hero(featured.id)?.logo,
+                        animeId = featured.id.toLong(),
                         logoModifier = Modifier.fillMaxWidth(.72f).height(62.dp),
                         contentAlignment = Alignment.CenterStart,
                     ) { title ->
@@ -1510,11 +1549,10 @@ private fun ContinueWatchingShelf(
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            val logo = entry.animeId?.let(posters::cachedTitle)
                             val episodeTitle = entry.title.ifBlank { entry.episodeKey }
                             HeroTitle(
-                                title = logo?.title ?: episodeTitle,
-                                logo = logo?.url,
+                                title = episodeTitle,
+                                animeId = entry.animeId,
                                 logoModifier = Modifier.fillMaxWidth().height(26.dp),
                                 surface = TitleArtworkSurface.Featured,
                             ) {
@@ -1620,7 +1658,7 @@ private fun WatchlistShelf(
                     )
                     HeroTitle(
                         title = item.title,
-                        logo = posters.cachedTitle(item.animeId)?.url,
+                        animeId = item.animeId,
                         logoModifier = Modifier.fillMaxWidth().height(30.dp),
                         surface = TitleArtworkSurface.Featured,
                     ) { title ->
@@ -3083,7 +3121,7 @@ private fun DetailsHeroHeader(
         ) {
             HeroTitle(
                 title = anime.title.display(),
-                logo = artwork?.logo,
+                animeId = anime.id.toLong(),
                 logoModifier = Modifier.fillMaxWidth(0.78f).height(64.dp),
                 contentAlignment = Alignment.BottomCenter,
             ) { title ->
@@ -3599,39 +3637,52 @@ private fun Poster(url: String?, modifier: Modifier, enhancement: String? = null
 @Composable
 internal fun HeroTitle(
     title: String,
-    logo: String?,
+    animeId: Long?,
     logoModifier: Modifier,
     surface: TitleArtworkSurface = TitleArtworkSurface.Hero,
     contentAlignment: Alignment = Alignment.BottomStart,
     textTitle: @Composable (String) -> Unit,
 ) {
-    val config = LocalStillThemeConfig.current
-    val logoUrl = config.titleArtworkMode.logoFor(surface, logo)
-    var logoLoaded by remember(title, logoUrl) { mutableStateOf(false) }
-    var logoFailed by remember(title, logoUrl) { mutableStateOf(false) }
-    Box(Modifier.fillMaxWidth(), contentAlignment = contentAlignment) {
-        if (!logoLoaded) textTitle(title)
-        if (logoUrl != null && !logoFailed) {
-            val context = LocalContext.current
-            AsyncImage(
-                model = remember(context, logoUrl) {
-                    ImageRequest.Builder(context)
-                        .data(logoUrl)
-                        .memoryCacheKey(logoUrl)
-                        .diskCacheKey(logoUrl)
-                        .build()
-                },
-                contentDescription = title.takeIf { logoLoaded },
-                modifier = logoModifier.graphicsLayer { alpha = if (logoLoaded) 1f else 0f },
-                contentScale = ContentScale.Fit,
-                alignment = contentAlignment,
-                onLoading = { logoLoaded = false },
-                onSuccess = { logoLoaded = true },
-                onError = {
-                    logoLoaded = false
-                    logoFailed = true
-                },
-            )
+    val mode = LocalStillThemeConfig.current.titleArtworkMode
+    val repository = LocalTitleLogos.current
+    val eligible = mode.usesLogo(surface) && animeId != null
+    val logoUrl = if (eligible && animeId != null) repository?.visible(animeId) else null
+    var loaded by remember(logoUrl) { mutableStateOf(false) }
+    var attempt by remember(logoUrl) { mutableIntStateOf(0) }
+    var failed by remember(logoUrl) { mutableStateOf(false) }
+    LaunchedEffect(logoUrl, failed, attempt) {
+        if (failed && attempt == 0) {
+            delay(2_000)
+            attempt++
+        }
+    }
+    Box(
+        Modifier.fillMaxWidth().clearAndSetSemantics { contentDescription = title },
+        contentAlignment = contentAlignment,
+    ) {
+        Box(Modifier.graphicsLayer { alpha = if (loaded) 0f else 1f }) { textTitle(title) }
+        if (eligible) {
+            Box(logoModifier.clipToBounds(), contentAlignment = contentAlignment) {
+                if (logoUrl != null) {
+                    val context = LocalContext.current
+                    key(logoUrl, attempt) {
+                        AsyncImage(
+                            model = remember(context, logoUrl) { ImageRequest.Builder(context).data(logoUrl).build() },
+                            contentDescription = null,
+                            modifier = Modifier.matchParentSize().graphicsLayer { alpha = if (loaded) 1f else 0f },
+                            contentScale = ContentScale.Fit,
+                            alignment = contentAlignment,
+                            onSuccess = { loaded = true },
+                            onError = { error ->
+                                loaded = false
+                                failed = error.result.throwable is java.io.IOException
+                                val problem = if (failed) "transport" else "decode"
+                                android.util.Log.d("StillTitleLogo", "image failed: $problem")
+                            },
+                        )
+                    }
+                }
+            }
         }
     }
 }
@@ -3795,4 +3846,18 @@ private suspend fun <T> catalogCall(block: suspend () -> T): T? = try {
     throw error
 } catch (_: Exception) {
     null
+}
+
+internal fun allowsSpeculativeProviderNetwork(context: Context): Boolean {
+    val connectivity = context.getSystemService(android.net.ConnectivityManager::class.java) ?: return false
+    val network = connectivity.activeNetwork ?: return false
+    val capabilities = connectivity.getNetworkCapabilities(network) ?: return false
+    val power = context.getSystemService(android.os.PowerManager::class.java) ?: return false
+    val activity = context.getSystemService(android.app.ActivityManager::class.java) ?: return false
+    val memory = android.app.ActivityManager.MemoryInfo().also(activity::getMemoryInfo)
+    return capabilities.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED) &&
+        !connectivity.isActiveNetworkMetered && !power.isPowerSaveMode &&
+        !activity.isLowRamDevice && !memory.lowMemory &&
+        (android.os.Build.VERSION.SDK_INT < 29 ||
+            power.currentThermalStatus < android.os.PowerManager.THERMAL_STATUS_MODERATE)
 }

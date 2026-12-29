@@ -100,6 +100,7 @@ class StillApplication : Application(), SingletonImageLoader.Factory {
 
         return ImageLoader.Builder(context)
             .components {
+                add(coil3.svg.SvgDecoder.Factory())
                 add(OkHttpNetworkFetcherFactory(callFactory = { sharedHttpClient }))
             }
             .fetcherCoroutineContext(Dispatchers.IO.limitedParallelism(fetchParallelism))

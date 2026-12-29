@@ -51,6 +51,7 @@ internal object ProviderCatalog {
         private val context: Context,
         private val refresh: Boolean,
         private val traceId: ULong,
+        private val work: AvailabilityRequest,
     ) : ExtensionGateway {
         private val catalogReferences = java.util.concurrent.ConcurrentHashMap<String, ULong>()
         override fun catalogReference(providerId: String) = catalogReferences[providerId]
@@ -73,7 +74,8 @@ internal object ProviderCatalog {
             season = null,
             format = anime.format,
             releaseYear = anime.seasonYear ?: anime.startDate.year,
-            priority = TaskPriority.HIGH,
+            priority = if (work.foreground) TaskPriority.HIGH else TaskPriority.LOW,
+            requestKey = work.requestKey,
             forceRefresh = refresh,
             traceId = traceId,
         ).map { catalog ->
@@ -90,7 +92,8 @@ internal object ProviderCatalog {
 
     private data class AvailabilityKey(val id: UInt, val preferredProvider: String?)
 
-    private class AvailabilityRequest(val refresh: Boolean) {
+    private class AvailabilityRequest(val refresh: Boolean, val speculative: Boolean, val requestKey: String?) {
+        @Volatile var foreground = !speculative
         val result = CompletableDeferred<ProviderAnimeAvailability>()
         lateinit var job: Job
         var observers = 0
@@ -155,10 +158,12 @@ internal object ProviderCatalog {
     ): String = JSONArray().put(animeId.toLong()).put(preferredProviderId.orEmpty())
         .put(providerSnapshotKey).toString()
 
-    suspend fun cachedEpisodeCatalog(context: Context, animeId: UInt): ProviderAnimeAvailability? =
+    suspend fun cachedEpisodeCatalog(
+        context: Context, animeId: UInt, foreground: Boolean = true,
+    ): ProviderAnimeAvailability? =
         withContext(Dispatchers.IO) {
             val generation = currentAvailabilityGeneration()
-            val snapshot = StillExtensionController.getEpisodeProviderSnapshot(context)
+            val snapshot = StillExtensionController.getEpisodeProviderSnapshot(context, foreground)
             if (snapshot.providers.isEmpty()) return@withContext null
             val key = persistentAvailabilityKey(animeId, null, snapshot.cacheKey)
             runCatching {
@@ -216,6 +221,7 @@ internal object ProviderCatalog {
         preferredProviderId: String? = null,
         refresh: Boolean = false,
         traceId: ULong = 0uL,
+        speculative: Boolean = false,
     ): ProviderAnimeAvailability {
         val key = AvailabilityKey(anime.id, preferredProviderId)
         val request = synchronized(availabilityLock) {
@@ -227,17 +233,24 @@ internal object ProviderCatalog {
             val generation = availabilityGeneration
             val existing = availabilityRequests[key]
             val current = if (existing != null && (!refresh || existing.refresh)) existing else {
-                val work = AvailabilityRequest(refresh)
+                val work = AvailabilityRequest(
+                    refresh, speculative, if (speculative) "episode-prefetch:$traceId" else null,
+                )
                 if (refresh) availabilityCache.remove(key)
                 work.job = availabilityScope.launch(start = CoroutineStart.LAZY) {
                     try {
                         val app = context.applicationContext
-                        val gateway = UniFfiExtensionGateway(app, refresh, traceId)
-                        val snapshot = StillExtensionController.getEpisodeProviderSnapshot(app)
+                        val gateway = UniFfiExtensionGateway(app, refresh, traceId, work)
+                        val snapshot = StillExtensionController.getEpisodeProviderSnapshot(app, work.foreground)
                         fun publish(result: ProviderAnimeAvailability) {
                             synchronized(availabilityLock) {
                                 if (generation != availabilityGeneration || availabilityRequests[key] !== work) {
                                     work.result.cancel()
+                                    return
+                                }
+                                if (work.speculative && result.episodes.isEmpty()) {
+                                    availabilityRequests.remove(key)
+                                    work.result.complete(result)
                                     return
                                 }
                                 if (result.status != PlaybackAvailabilityStatus.RetryableError) {
@@ -265,10 +278,16 @@ internal object ProviderCatalog {
                                 }
                             }
                         }
+                        val providers = if (work.speculative) snapshot.providers.take(1) else snapshot.providers
+                        fun publishWithRoster(result: ProviderAnimeAvailability) {
+                            publish(if (work.speculative) result.copy(
+                                availableProviders = snapshot.providers.map { it.second },
+                            ) else result)
+                        }
                         val result = loadAnimeAvailability(
-                            anime, gateway, preferredProviderId, snapshot.providers, ::publish,
+                            anime, gateway, preferredProviderId, providers, ::publishWithRoster,
                         )
-                        if (!work.result.isCompleted) publish(result)
+                        if (!work.result.isCompleted) publishWithRoster(result)
                     } catch (error: CancellationException) {
                         work.result.cancel(error)
                         throw error
@@ -286,10 +305,14 @@ internal object ProviderCatalog {
                 work
             }
             current.observers++
+            if (!speculative) current.foreground = true
             current
         }
-        try {
-            return request.result.await()
+        val result = try {
+            if (!speculative) request.requestKey?.let { key ->
+                withContext(Dispatchers.IO) { StillExtensionController.promoteDiscovery(key) }
+            }
+            request.result.await()
         } finally {
             synchronized(availabilityLock) {
                 request.observers--
@@ -300,6 +323,9 @@ internal object ProviderCatalog {
                 }
             }
         }
+        return if (!speculative && request.speculative && result.episodes.isEmpty()) {
+            loadAnimeAvailability(context, anime, preferredProviderId, refresh, traceId)
+        } else result
     }
 
     internal suspend fun loadAnimeAvailability(

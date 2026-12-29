@@ -57,6 +57,11 @@ class MainActivity : ComponentActivity() {
     }
 
     @OptIn(ExperimentalSharedTransitionApi::class)
+    override fun onStart() {
+        super.onStart()
+        StillExtensionController.onAppForeground(applicationContext)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         val splashScreen = installSplashScreen()
         super.onCreate(savedInstanceState)

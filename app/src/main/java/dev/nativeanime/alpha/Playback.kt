@@ -752,7 +752,7 @@ internal fun Int.toPlayerPlaybackState(): PlayerPlaybackState = when (this) {
 
 @OptIn(UnstableApi::class)
 @Composable
-internal fun PlaybackScreen(session: PlaybackSession, titleLogo: String? = null, close: () -> Unit) = with(session) {
+internal fun PlaybackScreen(session: PlaybackSession, close: () -> Unit) = with(session) {
     val request = session.request
     val episodes = request.episodes
     if (episodes.isEmpty()) {
@@ -1109,8 +1109,8 @@ internal fun PlaybackScreen(session: PlaybackSession, titleLogo: String? = null,
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         PlayerControlsOverlay(
             transport = activeTransport,
-            titleLogo = titleLogo,
             animeTitle = request.animeTitle,
+            animeId = request.animeId,
             episodes = episodeItems,
             currentIndex = safeIndex,
             timelineKey = Triple(episode.key, activeEngineKind, media3Player),

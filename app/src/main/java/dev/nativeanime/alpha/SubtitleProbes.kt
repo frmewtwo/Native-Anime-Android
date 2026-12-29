@@ -8,6 +8,7 @@ import kotlin.coroutines.resume
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -157,5 +158,15 @@ internal suspend fun <T, R> runOrderedSubtitleTasks(
     permits: Semaphore,
     task: suspend (T) -> R,
 ): List<R> = coroutineScope {
-    items.map { item -> async { permits.withPermit { task(item) } } }.awaitAll()
+    val batchContext = coroutineContext
+    items.map { item ->
+        async {
+            permits.withPermit {
+                // A sibling can release its permit before cancellation reaches this child.
+                batchContext.ensureActive()
+                ensureActive()
+                task(item)
+            }
+        }
+    }.awaitAll()
 }

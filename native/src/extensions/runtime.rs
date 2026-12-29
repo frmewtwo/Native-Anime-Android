@@ -21,7 +21,7 @@ pub const DEFAULT_STACK_LIMIT_BYTES: usize = 512 * 1024;
 pub const DEFAULT_EXEC_TIMEOUT: Duration = Duration::from_secs(15);
 pub const MAX_STORAGE_BYTES: usize = 256 * 1024;
 const MAX_HOST_EVENTS: usize = 48;
-const IDLE_EVICT_DURATION: Duration = Duration::from_secs(120);
+const DEFAULT_IDLE_SECS: usize = 300;
 
 /// Trusted internal JS bootstrap evaluated in-memory per runtime.
 /// Exposes a compact, sanitized SDK surface (`globalThis.__still`, `fetch`, `console`, `setTimeout`, `clearTimeout`, `URL`, `crypto`).
@@ -342,6 +342,7 @@ pub struct ExtensionRuntimeHost {
     storage: Arc<ExtensionStorage>,
     tokio_handle: tokio::runtime::Handle,
     memory_limit: Arc<AtomicUsize>,
+    idle_seconds: Arc<AtomicUsize>,
 }
 
 struct WorkerThread {
@@ -398,6 +399,7 @@ impl ExtensionRuntimeHost {
             storage,
             tokio_handle,
             memory_limit: Arc::new(AtomicUsize::new(DEFAULT_MEMORY_LIMIT_BYTES)),
+            idle_seconds: Arc::new(AtomicUsize::new(DEFAULT_IDLE_SECS)),
         }
     }
 
@@ -413,10 +415,21 @@ impl ExtensionRuntimeHost {
         let storage = Arc::clone(&self.storage);
         let tokio_handle = self.tokio_handle.clone();
         let memory_limit = Arc::clone(&self.memory_limit);
+        let idle_seconds = Arc::clone(&self.idle_seconds);
         std::thread::Builder::new()
             .name(format!("still-qjs-{index}"))
             .stack_size(2 * 1024 * 1024)
-            .spawn(move || run_worker_loop(rx, state, memory_limit, network, storage, tokio_handle))
+            .spawn(move || {
+                run_worker_loop(
+                    rx,
+                    state,
+                    memory_limit,
+                    idle_seconds,
+                    network,
+                    storage,
+                    tokio_handle,
+                )
+            })
             .map_err(|err| ExtensionError::InitFailed {
                 detail: format!("Could not start QuickJS worker: {err}"),
             })?;
@@ -520,6 +533,11 @@ impl ExtensionRuntimeHost {
         self.notify_workers(|state| state.clear_all |= all);
     }
 
+    pub fn set_idle_retention(&self, seconds: usize) {
+        self.idle_seconds.store(seconds, Ordering::Release);
+        self.notify_workers(|_| {});
+    }
+
     pub fn set_memory_limit(&self, bytes: usize) {
         self.memory_limit
             .store(bytes.max(2 * 1024 * 1024), Ordering::Release);
@@ -544,6 +562,7 @@ fn run_worker_loop(
     rx: mpsc::Receiver<WorkerCommand>,
     shared: Arc<WorkerShared>,
     memory_limit: Arc<AtomicUsize>,
+    idle_seconds: Arc<AtomicUsize>,
     network: Arc<ExtensionNetworkBridge>,
     storage: Arc<ExtensionStorage>,
     tokio_handle: tokio::runtime::Handle,
@@ -553,7 +572,15 @@ fn run_worker_loop(
     const MAX_WARM_CONTEXTS: usize = 4;
 
     loop {
-        let command = rx.recv_timeout(Duration::from_secs(15));
+        let idle = Duration::from_secs(idle_seconds.load(Ordering::Acquire) as u64);
+        let command = match slots
+            .values()
+            .map(|slot| idle.saturating_sub(slot.last_used.elapsed()))
+            .min()
+        {
+            Some(remaining) => rx.recv_timeout(remaining),
+            None => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+        };
         if matches!(command, Ok(WorkerCommand::Wake)) {
             shared.wake_pending.store(false, Ordering::Release);
         }
@@ -563,7 +590,9 @@ fn run_worker_loop(
             slots.clear();
         } else {
             slots.retain(|id, slot| {
-                !maintenance.evict.contains(id) && slot.last_used.elapsed() < IDLE_EVICT_DURATION
+                !maintenance.evict.contains(id)
+                    && slot.last_used.elapsed()
+                        < Duration::from_secs(idle_seconds.load(Ordering::Acquire) as u64)
             });
         }
         let limit = memory_limit.load(Ordering::Acquire);

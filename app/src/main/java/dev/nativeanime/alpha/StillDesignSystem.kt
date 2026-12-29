@@ -25,6 +25,8 @@ import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
@@ -112,6 +114,7 @@ import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
@@ -1222,7 +1225,7 @@ internal fun stillGroupedItemShape(index: Int, count: Int, pressed: Boolean = fa
 }
 
 @Composable
-internal fun stillConnectedButtonShape(index: Int, count: Int, selected: Boolean): Shape {
+internal fun stillConnectedButtonShape(index: Int, count: Int, selected: Boolean, vertical: Boolean = false): Shape {
     val motion = LocalStillMotionEnabled.current
     val progress by animateDpAsState(
         if (selected) 1.dp else 0.dp,
@@ -1239,7 +1242,11 @@ internal fun stillConnectedButtonShape(index: Int, count: Int, selected: Boolean
     }
     val start = corner(if (index == 0) 24.dp else 8.dp)
     val end = corner(if (index == count - 1) 24.dp else 8.dp)
-    return RoundedCornerShape(topStart = start, bottomStart = start, topEnd = end, bottomEnd = end)
+    return if (vertical) {
+        RoundedCornerShape(topStart = start, topEnd = start, bottomStart = end, bottomEnd = end)
+    } else {
+        RoundedCornerShape(topStart = start, bottomStart = start, topEnd = end, bottomEnd = end)
+    }
 }
 
 @Composable
@@ -1254,14 +1261,14 @@ internal fun <T> StillSegmentedGroup(
     val palette = LocalStillPalette.current
     val motion = LocalStillMotionEnabled.current
     val haptics = rememberStillHaptics()
-    Row(
-        modifier = modifier.fillMaxWidth().selectableGroup(),
-        horizontalArrangement = Arrangement.spacedBy(3.dp),
-    ) {
-        options.forEachIndexed { index, item ->
+    BoxWithConstraints(modifier.fillMaxWidth().selectableGroup()) {
+        val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val stacked = options.size > 1 && maxWidth / options.size < (76 * fontScale).dp
+        val segment: @Composable (Int, Modifier) -> Unit = { index, itemModifier ->
+            val item = options[index]
             val active = item == selected
             val enabled = isEnabled(item)
-            val shape = stillConnectedButtonShape(index, options.size, active)
+            val shape = stillConnectedButtonShape(index, options.size, active, vertical = stacked)
             val bg by animateColorAsState(
                 targetValue = when {
                     !enabled -> palette.surfaceHigh.copy(alpha = 0.45f)
@@ -1277,8 +1284,7 @@ internal fun <T> StillSegmentedGroup(
                 else -> palette.ink
             }
             Box(
-                modifier = Modifier
-                    .weight(1f)
+                modifier = itemModifier
                     .heightIn(min = 48.dp)
                     .clip(shape)
                     .background(bg)
@@ -1295,11 +1301,24 @@ internal fun <T> StillSegmentedGroup(
                         fontFamily = StillTitleFont,
                         color = fg,
                         fontSize = 12.sp,
-                        fontWeight = if (active) FontWeight.ExtraBold else FontWeight.SemiBold,
+                        fontWeight = FontWeight.SemiBold,
+                        textAlign = TextAlign.Center,
                     ),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
                 )
+            }
+        }
+        if (stacked) {
+            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                options.indices.forEach { index -> segment(index, Modifier.fillMaxWidth()) }
+            }
+        } else {
+            Row(
+                Modifier.fillMaxWidth().height(IntrinsicSize.Min),
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                options.indices.forEach { index ->
+                    segment(index, Modifier.weight(1f).fillMaxHeight())
+                }
             }
         }
     }

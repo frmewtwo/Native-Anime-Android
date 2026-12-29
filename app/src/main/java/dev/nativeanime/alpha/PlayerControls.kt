@@ -148,7 +148,7 @@ private enum class PlayerSheetRoute {
 internal fun PlayerControlsOverlay(
     transport: PlayerTransport,
     animeTitle: String,
-    titleLogo: String? = null,
+    animeId: Long?,
     episodes: List<BrowserEpisodeItem>,
     currentIndex: Int,
     timelineKey: Any,
@@ -413,8 +413,8 @@ internal fun PlayerControlsOverlay(
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         HeroTitle(
                             title = primaryHeading,
-                            logo = titleLogo,
-                            logoModifier = Modifier.widthIn(max = 180.dp).height(28.dp),
+                            animeId = animeId,
+                            logoModifier = Modifier.width(180.dp).height(28.dp),
                             surface = TitleArtworkSurface.Featured,
                         ) { title ->
                             BasicText(
@@ -696,44 +696,49 @@ internal fun PlayerControlsOverlay(
                     }
 
                     Box(
-                        modifier = Modifier
-                            .size(playWidth, playHeight)
-                            .stillSpringPress(playInteraction, pressedScale = 0.90f)
-                            .clip(RoundedCornerShape(playCorner))
-                            .background(palette.accent)
-                            .clickable(
-                                interactionSource = playInteraction,
-                                indication = null,
-                                role = Role.Button,
-                            ) {
-                                onUserInteraction()
-                                if (hapticsEnabled) {
-                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                }
-                                onTogglePlayback()
-                            }
-                            .semantics {
-                                contentDescription = if (playRequested) "Pause" else "Play"
-                            },
+                        Modifier.size(76.dp, 66.dp),
                         contentAlignment = Alignment.Center,
                     ) {
-                        AnimatedContent(
-                            targetState = playRequested,
-                            transitionSpec = {
-                                if (effectiveMotion) {
-                                    (hudEnter + scaleIn(initialScale = 0.84f, animationSpec = StillMotion.spatialFast)) togetherWith
-                                        (hudExit + scaleOut(targetScale = 0.84f, animationSpec = StillMotion.spatialFast))
-                                } else {
-                                    EnterTransition.None togetherWith ExitTransition.None
+                        Box(
+                            modifier = Modifier
+                                .size(playWidth, playHeight)
+                                .stillSpringPress(playInteraction, pressedScale = 0.90f)
+                                .clip(RoundedCornerShape(playCorner))
+                                .background(palette.accent)
+                                .clickable(
+                                    interactionSource = playInteraction,
+                                    indication = null,
+                                    role = Role.Button,
+                                ) {
+                                    onUserInteraction()
+                                    if (hapticsEnabled) {
+                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    }
+                                    onTogglePlayback()
                                 }
-                            },
-                            label = "Play pause",
-                        ) { playing ->
-                            StillIcon(
-                                icon = if (playing) AlphaIcon.Pause else AlphaIcon.Play,
-                                tint = palette.onAccent,
-                                modifier = Modifier.size(26.dp),
-                            )
+                                .semantics {
+                                    contentDescription = if (playRequested) "Pause" else "Play"
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            AnimatedContent(
+                                targetState = playRequested,
+                                transitionSpec = {
+                                    if (effectiveMotion) {
+                                        (hudEnter + scaleIn(initialScale = 0.84f, animationSpec = StillMotion.spatialFast)) togetherWith
+                                            (hudExit + scaleOut(targetScale = 0.84f, animationSpec = StillMotion.spatialFast))
+                                    } else {
+                                        EnterTransition.None togetherWith ExitTransition.None
+                                    }
+                                },
+                                label = "Play pause",
+                            ) { playing ->
+                                StillIcon(
+                                    icon = if (playing) AlphaIcon.Pause else AlphaIcon.Play,
+                                    tint = palette.onAccent,
+                                    modifier = Modifier.size(26.dp),
+                                )
+                            }
                         }
                     }
 
