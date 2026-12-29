@@ -1319,10 +1319,18 @@ internal fun PlaybackScreen(
     }
     val video = remember { movableContentOf { currentVideoContent() } }
 
+    val isMoviePlayback = request.format.equals("MOVIE", ignoreCase = true)
     val displayEpNum = episode.number.takeIf { it > 0 } ?: (safeIndex + 1)
-    val miniEpisodeLabel = episode.title.takeIf { it.isNotBlank() && !it.equals(request.animeTitle, ignoreCase = true) }
-        ?.let { "E$displayEpNum · $it" }
-        ?: "Episode $displayEpNum of ${episodes.size}"
+    val miniHeaderLabels = remember(request.animeTitle, displayEpNum, episode.title, episodes.size, isMoviePlayback) {
+        EpisodeDisplayResolver.resolvePlayerHeaderLabels(
+            animeTitle = request.animeTitle,
+            episodeNumber = displayEpNum,
+            episodeTitle = episode.title,
+            totalEpisodes = episodes.size,
+            isMovie = isMoviePlayback,
+        )
+    }
+    val miniEpisodeLabel = miniHeaderLabels.secondaryTitle
 
     val expandedChromeAlpha = if (miniPlayer == null) 1f else ((expandFraction - 0.25f) / 0.75f).coerceIn(0f, 1f)
     val miniChromeAlpha = if (miniPlayer == null) 0f else (1f - (expandFraction / 0.55f)).coerceIn(0f, 1f)
@@ -1704,6 +1712,7 @@ internal fun PlaybackScreen(
                     minimized = miniPlayer != null && expandFraction < 0.85f,
                     externalVideoHost = true,
                     onVideoBoundsChanged = { bounds -> miniPlayer?.measuredExpandedVideoBounds = bounds },
+                    isMovie = isMoviePlayback,
                     video = {},
                 )
 

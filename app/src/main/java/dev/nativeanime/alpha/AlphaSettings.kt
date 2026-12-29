@@ -1602,7 +1602,7 @@ private fun AppearanceSheetContent(
         SettingsText(
             when (config.titleArtworkMode) {
                 TitleArtworkMode.TextOnly -> "Always display the anime title as text."
-                TitleArtworkMode.WhereverAppropriate -> "Display title logos wherever supported."
+                TitleArtworkMode.WhereverAppropriate -> "Display title logos in Home and Details heroes."
                 TitleArtworkMode.HomeAndDetails -> "Display title logos only in Home and Details heroes."
             },
             size = 13,

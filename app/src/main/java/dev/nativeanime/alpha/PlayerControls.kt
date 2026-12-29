@@ -307,6 +307,7 @@ internal fun PlayerControlsOverlay(
     minimized: Boolean = false,
     externalVideoHost: Boolean = false,
     onVideoBoundsChanged: ((Rect) -> Unit)? = null,
+    isMovie: Boolean = false,
     video: @Composable () -> Unit,
 ) {
     val context = LocalContext.current
@@ -535,38 +536,31 @@ internal fun PlayerControlsOverlay(
                     }
 
                     val displayEpNum = episode.number.takeIf { it > 0 } ?: (currentIndex + 1)
-                    val primaryHeading = animeTitle.ifBlank { episode.title }
-                    val secondarySub = if (animeTitle.isNotBlank() && !animeTitle.equals(episode.title, ignoreCase = true)) {
-                        "Episode $displayEpNum · ${episode.title}"
-                    } else {
-                        "Episode $displayEpNum of ${episodes.size}"
+                    val headerLabels = remember(animeTitle, displayEpNum, episode.title, episodes.size, isMovie) {
+                        EpisodeDisplayResolver.resolvePlayerHeaderLabels(
+                            animeTitle = animeTitle,
+                            episodeNumber = displayEpNum,
+                            episodeTitle = episode.title,
+                            totalEpisodes = episodes.size,
+                            isMovie = isMovie,
+                        )
                     }
 
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        HeroTitle(
-                            title = primaryHeading,
-                            animeId = animeId,
-                            logoModifier = Modifier.width(172.dp).height(26.dp),
-                            surface = TitleArtworkSurface.Featured,
-                            contentAlignment = Alignment.CenterStart,
-                        ) { title ->
-                            BasicText(
-                                text = title,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                style = TextStyle(
-                                    fontFamily = StillTitleFont,
-                                    color = if (isFullscreen) PlayerInk else palette.ink,
-                                    fontSize = 15.5.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    letterSpacing = (-0.3).sp,
-                                ),
-                            )
-                        }
                         BasicText(
-                            text = if (compact && currentSource != null) {
-                                "E$displayEpNum · ${currentSource.providerName}"
-                            } else secondarySub,
+                            text = headerLabels.primaryTitle,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            style = TextStyle(
+                                fontFamily = StillTitleFont,
+                                color = if (isFullscreen) PlayerInk else palette.ink,
+                                fontSize = 15.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = (-0.3).sp,
+                            ),
+                        )
+                        BasicText(
+                            text = headerLabels.secondaryTitle,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             style = TextStyle(

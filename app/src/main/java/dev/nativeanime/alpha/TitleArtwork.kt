@@ -50,6 +50,26 @@ internal fun heroArtworkCandidates(
     url?.takeIf { it.startsWith("https://") }?.let { HeroArtworkCandidate(kind, it) }
 }.distinctBy(HeroArtworkCandidate::url)
 
+/**
+ * Validates that a candidate logo URL is a genuine transparent title-logo asset
+ * (SVG/PNG/WebP over HTTPS) and not an ordinary poster, cover, banner, backdrop, or episode still.
+ */
+internal fun isLikelyTitleLogoUrl(
+    url: String?,
+    excludedSeriesUrls: Collection<String> = emptyList(),
+): Boolean {
+    val clean = url?.trim()?.takeIf { it.startsWith("https://") } ?: return false
+    if (excludedSeriesUrls.any { it.equals(clean, ignoreCase = true) }) return false
+    val path = clean.substringBefore('?').substringBefore('#').lowercase(java.util.Locale.US)
+    if (path.contains("/poster/") || path.contains("/cover/") || path.contains("/banner/") ||
+        path.contains("/backdrop/") || path.contains("/episode/") || path.contains("cover/large") ||
+        path.contains("cover/medium") || path.contains("cover/extra")
+    ) {
+        return false
+    }
+    return path.endsWith(".svg") || path.endsWith(".png") || path.endsWith(".webp")
+}
+
 internal val LocalTitleLogos = compositionLocalOf<TitleLogoRepository?> { null }
 
 internal class TitleLogoRepository(
