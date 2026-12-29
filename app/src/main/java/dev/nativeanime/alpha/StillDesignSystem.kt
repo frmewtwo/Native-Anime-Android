@@ -246,7 +246,11 @@ internal object StillMotion {
     // Expressive springs: subtle overshoot for small interactive controls, controlled for containers.
     val spatialFast = spring<Float>(dampingRatio = 0.72f, stiffness = Spring.StiffnessMedium)
     val spatialDefault = spring<Float>(dampingRatio = 0.80f, stiffness = Spring.StiffnessMediumLow)
+    val spatialBouncy = spring<Float>(dampingRatio = 0.62f, stiffness = 460f)
+    val miniPlayerSpring = spring<Float>(dampingRatio = 0.82f, stiffness = 340f)
+    val heroSettleSpring = spring<Float>(dampingRatio = 0.84f, stiffness = 360f)
     val effectsFast = spring<Float>(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMedium)
+    val effectsDefault = spring<Float>(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow)
     val navPillSpring = spring<Float>(dampingRatio = 0.78f, stiffness = 420f)
     val dpSpatial = spring<Dp>(dampingRatio = 0.78f, stiffness = 420f)
     val dpMorph = spring<Dp>(dampingRatio = 0.70f, stiffness = 360f)
@@ -1897,3 +1901,186 @@ internal fun StillBrandMark(
         )
     }
 }
+
+/**
+ * Performant glass surface helper backed by Haze blur when supported and enabled,
+ * falling back cleanly to a crisp opaque/translucent tonal surface for AMOLED,
+ * older APIs, or low-overhead video overlays.
+ */
+@Composable
+internal fun Modifier.stillGlassSurface(
+    shape: Shape,
+    fallbackColor: Color = LocalStillPalette.current.surfaceHigh.copy(alpha = 0.94f),
+    borderColor: Color = LocalStillPalette.current.border,
+    hazeState: dev.chrisbanes.haze.HazeState? = null,
+    blurEnabled: Boolean = LocalStillThemeConfig.current.blurEnabled,
+): Modifier {
+    val palette = LocalStillPalette.current
+    val effectiveBlur = blurEnabled && hazeState != null && palette.background != Color.Black
+    val blurStyle = if (effectiveBlur) {
+        rememberStillSurfaceBlurStyle(blurSupported = true, palette = palette)
+    } else {
+        null
+    }
+    return this
+        .clip(shape)
+        .then(
+            if (effectiveBlur && blurStyle != null) {
+                Modifier.stillBackdropBlur(
+                    hazeState = hazeState,
+                    blurEnabled = true,
+                    blurStyle = blurStyle,
+                    fallbackColor = fallbackColor,
+                    shape = shape,
+                )
+            } else {
+                Modifier.background(fallbackColor, shape)
+            },
+        )
+        .then(
+            if (borderColor != Color.Transparent) {
+                Modifier.border(0.75.dp, borderColor, shape)
+            } else {
+                Modifier
+            },
+        )
+}
+
+/**
+ * Expressive animated rounded corner shape that responds cleanly to press/active states
+ * without altering sibling layout bounds.
+ */
+@Composable
+internal fun rememberStillMorphShape(
+    pressed: Boolean,
+    active: Boolean = false,
+    restingRadius: Dp = 18.dp,
+    activeRadius: Dp = 24.dp,
+    pressedRadius: Dp = 11.dp,
+): Shape {
+    val motion = LocalStillMotionEnabled.current
+    val target = when {
+        pressed -> pressedRadius
+        active -> activeRadius
+        else -> restingRadius
+    }
+    val radius by animateDpAsState(
+        targetValue = target,
+        animationSpec = if (motion) StillMotion.dpMorph else tween(0),
+        label = "Morph corner radius",
+    )
+    return RoundedCornerShape(radius)
+}
+
+/**
+ * Item for a connected floating control group whose outer group boundaries remain stationary
+ * during press compression, color shifts, and internal corner morphing.
+ */
+@Composable
+internal fun StillConnectedDockButton(
+    label: String,
+    icon: AlphaIcon,
+    index: Int,
+    count: Int,
+    modifier: Modifier = Modifier,
+    tonal: Boolean = false,
+    accent: Boolean = false,
+    active: Boolean = false,
+    contentDescriptionText: String = label,
+    onClick: () -> Unit,
+) {
+    val palette = LocalStillPalette.current
+    val motion = LocalStillMotionEnabled.current
+    val haptics = rememberStillHaptics()
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+
+    val outerRadius = 22.dp
+    val innerBase = if (active) 16.dp else 7.dp
+    val innerRadius by animateDpAsState(
+        targetValue = if (pressed) 14.dp else innerBase,
+        animationSpec = if (motion) StillMotion.dpMorph else tween(0),
+        label = "Dock item inner corner",
+    )
+    val startRadius = if (index == 0) outerRadius else innerRadius
+    val endRadius = if (index == count - 1) outerRadius else innerRadius
+    val shape = RoundedCornerShape(
+        topStart = startRadius,
+        bottomStart = startRadius,
+        topEnd = endRadius,
+        bottomEnd = endRadius,
+    )
+    val baseBg = when {
+        accent -> palette.accent
+        active -> palette.accentDim
+        tonal -> palette.surfaceHigh
+        else -> Color(0xC2131C20)
+    }
+    val pressedBg = when {
+        accent -> lerp(palette.accent, palette.onAccent, 0.14f)
+        tonal -> palette.surfaceHighest
+        else -> Color(0xE01F2C32)
+    }
+    val bg by animateColorAsState(
+        targetValue = if (pressed) pressedBg else baseBg,
+        animationSpec = if (motion) StillMotion.colorEffect else tween(0),
+        label = "Dock item bg",
+    )
+    val tint = when {
+        accent -> palette.onAccent
+        active -> palette.accent
+        tonal -> palette.ink
+        else -> Color(0xFFF2F4F1)
+    }
+    // Fixed outer slot keeps neighboring items and group bounds completely stationary on press.
+    Box(
+        modifier = modifier
+            .heightIn(min = 48.dp)
+            .widthIn(min = 58.dp)
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                role = Role.Button,
+                onClick = {
+                    haptics(if (accent) StillHaptic.Tap else StillHaptic.Tick)
+                    onClick()
+                },
+            )
+            .semantics {
+                contentDescription = contentDescriptionText
+                this.selected = active
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 46.dp)
+                .stillSpringPress(interaction, pressedScale = 0.94f)
+                .clip(shape)
+                .background(bg)
+                .padding(horizontal = 10.dp, vertical = 5.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                StillIcon(icon, tint, Modifier.size(19.dp))
+                BasicText(
+                    text = label,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                    style = TextStyle(
+                        fontFamily = StillTitleFont,
+                        color = tint,
+                        fontSize = 10.sp,
+                        fontWeight = if (accent || active) FontWeight.ExtraBold else FontWeight.SemiBold,
+                    ),
+                )
+            }
+        }
+    }
+}
+

@@ -249,6 +249,9 @@ internal enum class AlphaIcon(
         filledPath = "m233-120 65-281L80-590l288-25 112-265 112 265 288 25-218 189 65 281-247-149-247 149Z",
         filled = true,
     ),
+    ChevronDown(
+        path = "M480-344 240-584l56-56 184 184 184-184 56 56-240 240Z",
+    ),
 }
 
 private data class StillIconCacheKey(val icon: AlphaIcon, val filled: Boolean)
