@@ -89,6 +89,11 @@ internal class StillPreferencesStore internal constructor(
 
     fun setHapticsEnabled(enabled: Boolean) = updateThemeConfig { it.copy(hapticsEnabled = enabled) }
 
+    fun setMetadataBadgePrefs(prefs: MetadataBadgePrefs) = updateThemeConfig { it.copy(badgePrefs = prefs) }
+
+    fun setPlayerInfoBadgePrefs(prefs: PlayerInfoBadgePrefs) =
+        updatePlaybackPreferences { it.copy(playerInfoBadges = prefs) }
+
     fun updateThemeConfig(transform: (StillThemeConfig) -> StillThemeConfig) {
         val current = themeConfigFlow.value
         val next = normalizeThemeConfig(transform(current))
@@ -244,6 +249,15 @@ internal class StillPreferencesStore internal constructor(
                 expressiveMotion = motion,
                 hapticsEnabled = haptics,
                 titleArtworkMode = titleArtwork,
+                badgePrefs = MetadataBadgePrefs(
+                    showRatings = appearancePrefs.getBoolean(KEY_BADGE_RATINGS, true),
+                    showCertifications = appearancePrefs.getBoolean(KEY_BADGE_CERTS, true),
+                    showEpisodeCounts = appearancePrefs.getBoolean(KEY_BADGE_EPISODES, true),
+                    showGenres = appearancePrefs.getBoolean(KEY_BADGE_GENRES, true),
+                    showStatus = appearancePrefs.getBoolean(KEY_BADGE_STATUS, true),
+                    showFormat = appearancePrefs.getBoolean(KEY_BADGE_FORMAT, true),
+                    showYear = appearancePrefs.getBoolean(KEY_BADGE_YEAR, true),
+                ),
             ),
         )
     }
@@ -272,6 +286,13 @@ internal class StillPreferencesStore internal constructor(
             .remove(KEY_LEGACY_TITLE_ARTWORK)
             .putBoolean(KEY_EXPRESSIVE_MOTION, config.expressiveMotion)
             .putBoolean(KEY_HAPTICS_ENABLED, config.hapticsEnabled)
+            .putBoolean(KEY_BADGE_RATINGS, config.badgePrefs.showRatings)
+            .putBoolean(KEY_BADGE_CERTS, config.badgePrefs.showCertifications)
+            .putBoolean(KEY_BADGE_EPISODES, config.badgePrefs.showEpisodeCounts)
+            .putBoolean(KEY_BADGE_GENRES, config.badgePrefs.showGenres)
+            .putBoolean(KEY_BADGE_STATUS, config.badgePrefs.showStatus)
+            .putBoolean(KEY_BADGE_FORMAT, config.badgePrefs.showFormat)
+            .putBoolean(KEY_BADGE_YEAR, config.badgePrefs.showYear)
             .apply()
         if (syncLegacy && legacyAppearancePrefs != null) {
             legacyAppearancePrefs.edit()
@@ -339,6 +360,13 @@ internal class StillPreferencesStore internal constructor(
                     autoSelectAssSubtitles = playbackPrefs.getBoolean(KEY_SUBTITLE_AUTO_SELECT_ASS, defaults.subtitleStyle.autoSelectAssSubtitles),
                     delayMs = playbackPrefs.getInt(KEY_SUBTITLE_DELAY, defaults.subtitleStyle.delayMs),
                 ).sanitized(),
+                playerInfoBadges = PlayerInfoBadgePrefs(
+                    showQuality = playbackPrefs.getBoolean(KEY_PLAYER_BADGE_QUALITY, true),
+                    showCodec = playbackPrefs.getBoolean(KEY_PLAYER_BADGE_CODEC, true),
+                    showAudio = playbackPrefs.getBoolean(KEY_PLAYER_BADGE_AUDIO, true),
+                    showEngine = playbackPrefs.getBoolean(KEY_PLAYER_BADGE_ENGINE, true),
+                    showProvider = playbackPrefs.getBoolean(KEY_PLAYER_BADGE_PROVIDER, true),
+                ),
             ),
         )
     }
@@ -369,6 +397,11 @@ internal class StillPreferencesStore internal constructor(
             .putBoolean(KEY_SUBTITLE_ASS, prefs.subtitleStyle.overrideAssStyles)
             .putBoolean(KEY_SUBTITLE_AUTO_SELECT_ASS, prefs.subtitleStyle.autoSelectAssSubtitles)
             .putInt(KEY_SUBTITLE_DELAY, prefs.subtitleStyle.delayMs)
+            .putBoolean(KEY_PLAYER_BADGE_QUALITY, prefs.playerInfoBadges.showQuality)
+            .putBoolean(KEY_PLAYER_BADGE_CODEC, prefs.playerInfoBadges.showCodec)
+            .putBoolean(KEY_PLAYER_BADGE_AUDIO, prefs.playerInfoBadges.showAudio)
+            .putBoolean(KEY_PLAYER_BADGE_ENGINE, prefs.playerInfoBadges.showEngine)
+            .putBoolean(KEY_PLAYER_BADGE_PROVIDER, prefs.playerInfoBadges.showProvider)
             .apply()
         playbackPreferencesFlow.value = prefs
     }
@@ -398,6 +431,13 @@ internal class StillPreferencesStore internal constructor(
         private const val KEY_POSTER_LAYOUT = "poster_layout"
         private const val KEY_EXPRESSIVE_MOTION = "expressive_motion"
         private const val KEY_HAPTICS_ENABLED = "haptics_enabled"
+        private const val KEY_BADGE_RATINGS = "badge_show_ratings"
+        private const val KEY_BADGE_CERTS = "badge_show_certifications"
+        private const val KEY_BADGE_EPISODES = "badge_show_episodes"
+        private const val KEY_BADGE_GENRES = "badge_show_genres"
+        private const val KEY_BADGE_STATUS = "badge_show_status"
+        private const val KEY_BADGE_FORMAT = "badge_show_format"
+        private const val KEY_BADGE_YEAR = "badge_show_year"
 
         private const val KEY_ENGINE_PREF = "engine_preference"
         private const val KEY_QUALITY_PREF = "quality_preference"
@@ -423,6 +463,11 @@ internal class StillPreferencesStore internal constructor(
         private const val KEY_SUBTITLE_ASS = "subtitle_override_ass"
         private const val KEY_SUBTITLE_AUTO_SELECT_ASS = "subtitle_auto_select_ass"
         private const val KEY_SUBTITLE_DELAY = "subtitle_delay_ms"
+        private const val KEY_PLAYER_BADGE_QUALITY = "player_badge_show_quality"
+        private const val KEY_PLAYER_BADGE_CODEC = "player_badge_show_codec"
+        private const val KEY_PLAYER_BADGE_AUDIO = "player_badge_show_audio"
+        private const val KEY_PLAYER_BADGE_ENGINE = "player_badge_show_engine"
+        private const val KEY_PLAYER_BADGE_PROVIDER = "player_badge_show_provider"
 
         private val VALID_QUALITIES = setOf("auto", "1080p", "720p", "480p")
         private val VALID_SEEK_INTERVALS = setOf(5, 10, 15, 30)

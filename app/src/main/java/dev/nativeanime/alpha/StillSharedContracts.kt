@@ -47,6 +47,26 @@ internal enum class PosterLayoutMode(val key: String, val label: String) {
 }
 
 @Immutable
+internal data class MetadataBadgePrefs(
+    val showRatings: Boolean = true,
+    val showCertifications: Boolean = true,
+    val showEpisodeCounts: Boolean = true,
+    val showGenres: Boolean = true,
+    val showStatus: Boolean = true,
+    val showFormat: Boolean = true,
+    val showYear: Boolean = true,
+)
+
+@Immutable
+internal data class PlayerInfoBadgePrefs(
+    val showQuality: Boolean = true,
+    val showCodec: Boolean = true,
+    val showAudio: Boolean = true,
+    val showEngine: Boolean = true,
+    val showProvider: Boolean = true,
+)
+
+@Immutable
 internal data class StillThemeConfig(
     val mode: StillThemeMode = StillThemeMode.StillDark,
     val surfaceSource: StillSurfaceSource = StillSurfaceSource.StillOriginal,
@@ -60,6 +80,7 @@ internal data class StillThemeConfig(
     val hapticsEnabled: Boolean = true,
     val titleArtworkMode: TitleArtworkMode = TitleArtworkMode.WhereverAppropriate,
     val posterLayout: PosterLayoutMode = PosterLayoutMode.Portrait,
+    val badgePrefs: MetadataBadgePrefs = MetadataBadgePrefs(),
 )
 
 @Immutable
@@ -246,6 +267,7 @@ internal data class StillPlaybackPreferences(
     val preferredAudio: String = "",
     val preferredSubtitle: String = "",
     val subtitleStyle: SubtitleStyleConfig = SubtitleStyleConfig(),
+    val playerInfoBadges: PlayerInfoBadgePrefs = PlayerInfoBadgePrefs(),
 )
 
 internal val LocalStillPlaybackPreferences = staticCompositionLocalOf { StillPlaybackPreferences() }

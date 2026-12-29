@@ -1017,6 +1017,24 @@ internal fun PlayerControlsOverlay(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
+                        val infoBadgePrefs = LocalStillPlaybackPreferences.current.playerInfoBadges
+                        val qualityBadge = snapshot.activeQualityLabel
+                            ?: snapshot.videoHeightPx.takeIf { it > 0 }?.let { "${it}p" }
+                        val audioBadge = snapshot.audioTracks.firstOrNull { it.selected }?.language?.uppercase(java.util.Locale.US)
+                            ?: if (episode.hasSub) "SUB" else if (episode.hasDub) "DUB" else null
+                        val engineBadge = when (snapshot.engine) {
+                            PlayerEngineKind.Media3 -> "Media3"
+                            PlayerEngineKind.LibMpv -> "MPV"
+                        }
+                        StillPlayerInfoBadgeGroup(
+                            qualityLabel = qualityBadge,
+                            codecLabel = snapshot.videoCodec,
+                            audioLabel = audioBadge,
+                            engineLabel = engineBadge,
+                            providerName = episode.providerName,
+                            prefs = infoBadgePrefs,
+                            modifier = Modifier.padding(top = 4.dp),
+                        )
                     }
                     // Connected V6 portrait action row: Source | Audio | Subtitles | More
                     Row(
@@ -1145,6 +1163,25 @@ internal fun PlayerControlsOverlay(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Box(Modifier.weight(1f)) { header() }
+                        if (stageWidth >= 560.dp) {
+                            val infoBadgePrefs = LocalStillPlaybackPreferences.current.playerInfoBadges
+                            val qualityBadge = snapshot.activeQualityLabel
+                                ?: snapshot.videoHeightPx.takeIf { it > 0 }?.let { "${it}p" }
+                            val audioBadge = snapshot.audioTracks.firstOrNull { it.selected }?.language?.uppercase(java.util.Locale.US)
+                                ?: if (episode.hasSub) "SUB" else if (episode.hasDub) "DUB" else null
+                            val engineBadge = when (snapshot.engine) {
+                                PlayerEngineKind.Media3 -> "Media3"
+                                PlayerEngineKind.LibMpv -> "MPV"
+                            }
+                            StillPlayerInfoBadgeGroup(
+                                qualityLabel = qualityBadge,
+                                codecLabel = snapshot.videoCodec,
+                                audioLabel = audioBadge,
+                                engineLabel = engineBadge,
+                                providerName = episode.providerName,
+                                prefs = infoBadgePrefs,
+                            )
+                        }
                         TopPillButton(
                             icon = AlphaIcon.List,
                             label = "Episodes",

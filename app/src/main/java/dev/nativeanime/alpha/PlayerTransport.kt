@@ -62,6 +62,8 @@ internal data class PlayerPlaybackSnapshot(
     val isFallbackEligible: Boolean = false,
     val playRequested: Boolean = false,
     val diagnosticReport: String? = null,
+    val videoCodec: String? = null,
+    val videoHeightPx: Int = 0,
 ) {
     val audioTracks: List<PlayerTrackOption>
         get() = tracks.filter { it.kind == PlayerTrackKind.Audio }

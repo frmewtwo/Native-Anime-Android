@@ -78,6 +78,7 @@ internal data class BrowserEpisodeItem(
     val hasDub: Boolean = false,
     val isFixture: Boolean = false,
     val cacheLabel: String? = null,
+    val providerName: String? = null,
 )
 
 internal const val EPISODE_RANGE_SIZE = 24

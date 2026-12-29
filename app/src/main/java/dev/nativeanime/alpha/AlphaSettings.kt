@@ -1057,16 +1057,16 @@ private fun WatchingSheetContent(
         )
         SettingsText(
             text = if (mpvAvailable) {
-                "Auto uses Media3 ExoPlayer first and switches to native libmpv on incompatible codecs."
+                "Auto uses Media3 ExoPlayer first and switches to Spyou-MPV on incompatible codecs."
             } else {
-                "Media3 ExoPlayer is active. Native libmpv is not packaged for this device build."
+                "Media3 ExoPlayer is active. Spyou-MPV is not packaged for this device build."
             },
             size = 12,
             color = palette.muted,
         )
     }
 
-    SettingRowBlock("watching.quality", highlightedKey, index = 1, count = 4) {
+    SettingRowBlock("watching.quality", highlightedKey, index = 1, count = 5) {
         SettingsText("Preferred quality", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
         val qualities = listOf("auto" to "Auto", "1080p" to "1080p", "720p" to "720p", "480p" to "480p")
         StillSegmentedGroup(
@@ -1077,7 +1077,7 @@ private fun WatchingSheetContent(
         )
     }
 
-    SettingRowBlock("watching.auto_next", highlightedKey, index = 2, count = 4) {
+    SettingRowBlock("watching.auto_next", highlightedKey, index = 2, count = 5) {
         StillSwitchRow(
             label = "Auto-next episode",
             subtitle = "Automatically advance when an episode ends",
@@ -1087,7 +1087,7 @@ private fun WatchingSheetContent(
         )
     }
 
-    SettingRowBlock("watching.resume_mode", highlightedKey, index = 3, count = 4) {
+    SettingRowBlock("watching.resume_mode", highlightedKey, index = 3, count = 5) {
         SettingsText("Resume behavior", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
         val modes = listOf("always_resume" to "Always resume", "ask_or_resume" to "Ask", "start_over" to "Start over")
         StillSegmentedGroup(
@@ -1096,6 +1096,44 @@ private fun WatchingSheetContent(
             labelOf = { key -> modes.firstOrNull { it.first == key }?.second ?: "Ask" },
             onSelect = { store.setResumeMode(it) },
         )
+    }
+
+    SettingRowBlock("watching.player_badges", highlightedKey, index = 4, count = 5) {
+        val badges = prefs.playerInfoBadges
+        SettingsText("Player information badges", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
+        SettingsText("Show confirmed stream and engine badges unobtrusively in the player.", size = 12, color = palette.muted)
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            StillSwitchRow(
+                label = "Show video quality",
+                checked = badges.showQuality,
+                grouped = true,
+                onCheckedChange = { store.setPlayerInfoBadgePrefs(badges.copy(showQuality = it)) },
+            )
+            StillSwitchRow(
+                label = "Show video codec",
+                checked = badges.showCodec,
+                grouped = true,
+                onCheckedChange = { store.setPlayerInfoBadgePrefs(badges.copy(showCodec = it)) },
+            )
+            StillSwitchRow(
+                label = "Show audio information",
+                checked = badges.showAudio,
+                grouped = true,
+                onCheckedChange = { store.setPlayerInfoBadgePrefs(badges.copy(showAudio = it)) },
+            )
+            StillSwitchRow(
+                label = "Show active playback engine",
+                checked = badges.showEngine,
+                grouped = true,
+                onCheckedChange = { store.setPlayerInfoBadgePrefs(badges.copy(showEngine = it)) },
+            )
+            StillSwitchRow(
+                label = "Show provider name",
+                checked = badges.showProvider,
+                grouped = true,
+                onCheckedChange = { store.setPlayerInfoBadgePrefs(badges.copy(showProvider = it)) },
+            )
+        }
     }
 }
 
@@ -1627,7 +1665,58 @@ private fun AppearanceSheetContent(
         }
     }
 
-    SettingRowBlock("appearance.motion", highlightedKey, index = 10, count = 13) {
+    SettingRowBlock("appearance.metadata_badges", highlightedKey, index = 10, count = 14) {
+        val badges = config.badgePrefs
+        SettingsText("Metadata badges", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
+        SettingsText("Choose which expressive badges appear on posters, heroes, details, and search.", size = 12, color = palette.muted)
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            StillSwitchRow(
+                label = "Show community ratings",
+                checked = badges.showRatings,
+                grouped = true,
+                onCheckedChange = { store.setMetadataBadgePrefs(badges.copy(showRatings = it)) },
+            )
+            StillSwitchRow(
+                label = "Show age certifications",
+                subtitle = "Shown only when verified by an authorized source",
+                checked = badges.showCertifications,
+                grouped = true,
+                onCheckedChange = { store.setMetadataBadgePrefs(badges.copy(showCertifications = it)) },
+            )
+            StillSwitchRow(
+                label = "Show episode counts",
+                checked = badges.showEpisodeCounts,
+                grouped = true,
+                onCheckedChange = { store.setMetadataBadgePrefs(badges.copy(showEpisodeCounts = it)) },
+            )
+            StillSwitchRow(
+                label = "Show genres",
+                checked = badges.showGenres,
+                grouped = true,
+                onCheckedChange = { store.setMetadataBadgePrefs(badges.copy(showGenres = it)) },
+            )
+            StillSwitchRow(
+                label = "Show release status",
+                checked = badges.showStatus,
+                grouped = true,
+                onCheckedChange = { store.setMetadataBadgePrefs(badges.copy(showStatus = it)) },
+            )
+            StillSwitchRow(
+                label = "Show anime format",
+                checked = badges.showFormat,
+                grouped = true,
+                onCheckedChange = { store.setMetadataBadgePrefs(badges.copy(showFormat = it)) },
+            )
+            StillSwitchRow(
+                label = "Show release year",
+                checked = badges.showYear,
+                grouped = true,
+                onCheckedChange = { store.setMetadataBadgePrefs(badges.copy(showYear = it)) },
+            )
+        }
+    }
+
+    SettingRowBlock("appearance.motion", highlightedKey, index = 11, count = 14) {
         StillSwitchRow(
             label = "Expressive motion",
             subtitle = "Spring physics and Material 3 expressive transitions",

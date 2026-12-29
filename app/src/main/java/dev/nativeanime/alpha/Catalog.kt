@@ -46,7 +46,10 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.displayCutoutPadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -1244,19 +1247,13 @@ private fun HomeHeroShowcase(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    if (metadata.isNotEmpty()) {
-                        BasicText(
-                            text = metadata,
-                            style = TextStyle(
-                                color = palette.muted,
-                                fontFamily = StillTitleFont,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Normal,
-                            ),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
+                    StillAnimeMetadataBadgeGroup(
+                        averageScore = featured.averageScore?.toInt(),
+                        format = featured.format,
+                        year = featured.seasonYear?.toInt(),
+                        episodes = featured.episodes?.toInt(),
+                        status = featured.status,
+                    )
                 }
             }
 
@@ -1909,22 +1906,26 @@ private fun Shelf(
                                     ),
                                 ),
                         )
-                        val tag = anime.episodes?.takeIf { it > 0u }?.let { "$it EP" }
-                            ?: anime.seasonYear?.toString()
-                        if (tag != null) {
-                            Box(
-                                Modifier
+                        val badgePrefs = LocalStillThemeConfig.current.badgePrefs
+                        if (badgePrefs.showEpisodeCounts) {
+                            StillEpisodeBadge(
+                                episodeCount = anime.episodes?.toInt(),
+                                compact = true,
+                                overArtwork = true,
+                                modifier = Modifier
                                     .align(Alignment.TopStart)
-                                    .padding(start = 10.dp, top = 10.dp)
-                                    .clip(RoundedCornerShape(20.dp))
-                                    .background(Color(0xB810191D))
-                                    .padding(horizontal = 8.dp, vertical = 4.dp),
-                            ) {
-                                BasicText(
-                                    text = tag,
-                                    style = TextStyle(color = Color(0xFFEFF4EE), fontFamily = StillTitleFont, fontSize = 10.sp, fontWeight = FontWeight.Bold),
-                                )
-                            }
+                                    .padding(start = 8.dp, top = 8.dp),
+                            )
+                        }
+                        if (badgePrefs.showRatings) {
+                            StillRatingBadge(
+                                averageScore = anime.averageScore?.toInt(),
+                                compact = true,
+                                overArtwork = true,
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(end = 8.dp, top = 8.dp),
+                            )
                         }
                     }
                     BasicText(
@@ -2177,13 +2178,16 @@ private fun SearchScreen(
         intensity = themeConfig.blurIntensity,
     )
 
+    val horizontalCutoutPadding = WindowInsets.displayCutout
+        .only(WindowInsetsSides.Horizontal)
+        .asPaddingValues()
     Box(Modifier.fillMaxSize()) {
         LazyColumn(
             state = list,
             modifier = Modifier
                 .fillMaxSize()
                 .hazeSource(state = searchHazeState)
-                .displayCutoutPadding(),
+                .padding(horizontalCutoutPadding),
             contentPadding = PaddingValues(top = headerBottomInset, bottom = LocalCatalogBottomPadding.current),
         ) {
             item("heading") {
@@ -2194,7 +2198,7 @@ private fun SearchScreen(
                         cleanTerm.isEmpty() -> "Filtered anime"
                         else -> "Search results"
                     },
-                    Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 8.dp),
+                    Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 8.dp),
                 )
             }
             itemsIndexed(entries, key = { _, it -> it.id.toLong() }, contentType = { _, _ -> "result" }) { index, entry ->
@@ -2226,26 +2230,21 @@ private fun SearchScreen(
                             .size(56.dp, 80.dp),
                         enhancement = posters.visible(entry),
                     )
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                         BasicText(
                             entry.title.display(),
                             style = StillTextStyles.cardTitle.copy(color = palette.ink),
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        val meta = listOfNotNull(
-                            entry.seasonYear?.toString(),
-                            entry.format?.replace('_', ' '),
-                            entry.genres.take(2).takeIf { it.isNotEmpty() }?.joinToString(" / "),
-                        ).joinToString(" · ")
-                        if (meta.isNotEmpty()) {
-                            BasicText(
-                                meta,
-                                style = StillTextStyles.description.copy(color = palette.muted, fontSize = 12.5.sp),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
+                        StillAnimeMetadataBadgeGroup(
+                            averageScore = entry.averageScore?.toInt(),
+                            format = entry.format,
+                            year = entry.seasonYear?.toInt(),
+                            episodes = entry.episodes?.toInt(),
+                            status = entry.status,
+                            compact = true,
+                        )
                     }
                     StillIcon(AlphaIcon.Right, palette.muted, Modifier.size(18.dp))
                 }
@@ -2911,7 +2910,8 @@ private fun DetailsScreen(
             .fillMaxSize()
             .background(palette.background),
     ) {
-        LazyColumn(
+        val detailsShowGenres = LocalStillThemeConfig.current.badgePrefs.showGenres
+    LazyColumn(
             state = list,
             contentPadding = PaddingValues(bottom = LocalCatalogBottomPadding.current + 16.dp),
             verticalArrangement = Arrangement.spacedBy(if (selectedSegment == DetailsSegment.Episodes) 3.dp else 16.dp),
@@ -3006,7 +3006,7 @@ private fun DetailsScreen(
                         }
                     }
 
-                    if (anime.genres.isNotEmpty()) {
+                    if (anime.genres.isNotEmpty() && detailsShowGenres) {
                         item("genres", contentType = "genres") {
                             FlowRow(
                                 modifier = Modifier
@@ -3015,16 +3015,17 @@ private fun DetailsScreen(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                anime.genres.forEach { genre ->
-                                    Box(
-                                        Modifier
-                                            .clip(RoundedCornerShape(10.dp))
-                                            .background(palette.surfaceHigh)
-                                            .border(1.dp, palette.border, RoundedCornerShape(10.dp))
-                                            .padding(horizontal = 11.dp, vertical = 6.dp),
-                                    ) {
-                                        Label(genre, size = 12.5f.toInt(), muted = false)
+                                anime.genres.forEachIndexed { idx, genre ->
+                                    val tone = when (idx % 3) {
+                                        0 -> StillBadgeTone.Format
+                                        1 -> StillBadgeTone.Episode
+                                        else -> StillBadgeTone.Neutral
                                     }
+                                    StillExpressiveBadge(
+                                        label = genre,
+                                        tone = tone,
+                                        shape = StillAsymmetricBadgeShape,
+                                    )
                                 }
                             }
                         }
@@ -3387,26 +3388,13 @@ private fun DetailsHeroHeader(
                 )
             }
 
-            val metaParts = listOfNotNull(
-                anime.seasonYear?.toString() ?: anime.startDate.year?.toString(),
-                formatDisplayFormat(anime.format),
-                anime.averageScore?.let { "★ ${String.format(java.util.Locale.US, "%.1f", it.toFloat() / 10f)}" },
-                anime.episodes?.let { if (it == 1u) "1 ep" else "$it eps" } ?: formatDisplayStatus(anime.status),
+            StillAnimeMetadataBadgeGroup(
+                averageScore = anime.averageScore?.toInt(),
+                format = anime.format,
+                year = anime.seasonYear?.toInt() ?: anime.startDate.year?.toInt(),
+                episodes = anime.episodes?.toInt(),
+                status = anime.status,
             )
-            if (metaParts.isNotEmpty()) {
-                BasicText(
-                    text = metaParts.joinToString("  ·  "),
-                    style = TextStyle(
-                        color = palette.muted,
-                        fontSize = 13.sp,
-                        lineHeight = 18.sp,
-                        fontWeight = FontWeight.Medium,
-                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                    ),
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
         }
     }
 }

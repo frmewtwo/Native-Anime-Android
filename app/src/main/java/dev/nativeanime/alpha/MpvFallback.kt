@@ -225,6 +225,8 @@ internal class MpvPlayerTransport(
             "container-fps" to MPV.mpvFormat.MPV_FORMAT_DOUBLE,
             "speed" to MPV.mpvFormat.MPV_FORMAT_DOUBLE,
             "video-params/w" to MPV.mpvFormat.MPV_FORMAT_INT64,
+            "video-params/h" to MPV.mpvFormat.MPV_FORMAT_INT64,
+            "video-codec" to MPV.mpvFormat.MPV_FORMAT_STRING,
             "hwdec-current" to MPV.mpvFormat.MPV_FORMAT_STRING,
             "sub-text" to MPV.mpvFormat.MPV_FORMAT_STRING,
             "track-list" to MPV.mpvFormat.MPV_FORMAT_NODE,
@@ -923,9 +925,14 @@ internal class MpvPlayerTransport(
         override fun eventProperty(property: String, value: Long) {
             mainHandler.post {
                 if (destroyed.get()) return@post
-                if (property == "video-params/w") {
-                    videoWidth = value
-                    recomputePlaybackState()
+                when (property) {
+                    "video-params/w" -> {
+                        videoWidth = value
+                        recomputePlaybackState()
+                    }
+                    "video-params/h" -> {
+                        if (value > 0L) snapshot = snapshot.copy(videoHeightPx = value.toInt())
+                    }
                 }
             }
         }
@@ -938,6 +945,10 @@ internal class MpvPlayerTransport(
                         if (fileLoaded && !textDisabled && value.isNotBlank()) {
                             snapshot = snapshot.copy(captionReceived = true)
                         }
+                    }
+                    "video-codec" -> {
+                        val normalized = normalizeVideoCodecLabel(value)
+                        if (normalized != null) snapshot = snapshot.copy(videoCodec = normalized)
                     }
                     "hwdec-current" -> {
                         val label = if (value.isBlank() || value == "no") "Spyou-MPV (software)" else "Spyou-MPV ($value)"

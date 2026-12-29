@@ -483,6 +483,13 @@ internal class Media3PlayerTransport(
         sortedQualities.forEach { (id, _, handle) -> qHandles[id] = handle }
 
         val activeQualityLabel = qualityOptions.firstOrNull { it.selected }?.label
+        val activeVideoFormat = rawTracks.groups.firstOrNull { it.type == C.TRACK_TYPE_VIDEO }?.let { group ->
+            (0 until group.length).firstOrNull { group.isTrackSelected(it) }?.let { group.getTrackFormat(it) }
+        }
+        val confirmedHeight = activeVideoFormat?.height?.takeIf { it > 0 } ?: 0
+        val confirmedCodec = activeVideoFormat?.let {
+            normalizeVideoCodecLabel(it.codecs) ?: normalizeVideoCodecLabel(it.sampleMimeType)
+        }
 
         trackHandles = handles
         qualityHandles = qHandles
@@ -491,6 +498,8 @@ internal class Media3PlayerTransport(
             textDisabled = textDisabled,
             qualityOptions = qualityOptions,
             activeQualityLabel = activeQualityLabel,
+            videoCodec = confirmedCodec,
+            videoHeightPx = confirmedHeight,
         )
     }
 
@@ -867,6 +876,8 @@ internal fun PlaybackScreen(session: PlaybackSession, close: () -> Unit) = with(
                 hasDub = ep.hasDub,
                 isFixture = ep.key.startsWith("fixture-"),
                 cacheLabel = if (ep.key == prefetchedEpisodeKey) "PREFETCHED" else null,
+                providerName = ep.availableSources.firstOrNull { it.id == selectedSourceId }?.providerName
+                    ?: ep.extensionProviderId?.substringAfterLast('.'),
             )
         }
     }
