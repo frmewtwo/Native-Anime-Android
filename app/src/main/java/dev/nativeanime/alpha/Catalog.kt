@@ -77,8 +77,12 @@ import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.LoadingIndicator
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -482,7 +486,6 @@ internal fun CatalogApp(playback: PlaybackSessionModel) {
                                     posters = posters,
                                     state = homeListState,
                                     predictiveEnabled = homeFrameEligible,
-                                    onSearch = { selectTab(CatalogTab.Search) },
                                     watch = { id, episodeKey ->
                                         watchFromHome = true
                                         watchEpisodeFromHome = episodeKey
@@ -859,6 +862,7 @@ private fun parseEpisodeNumber(episodeKey: String, animeId: Long): Int? {
     return suffix.substringBefore('-').toIntOrNull()
 }
 
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun HomeScreen(
     home: Discovery?,
@@ -871,7 +875,6 @@ private fun HomeScreen(
     posters: VisiblePosters,
     state: LazyListState,
     predictiveEnabled: Boolean,
-    onSearch: () -> Unit,
     watch: (UInt, String?) -> Unit,
     open: (UInt) -> Unit,
 ) {
@@ -882,6 +885,14 @@ private fun HomeScreen(
     val watchlistVersion by StillDatabase.watchlistVersion.collectAsState()
     var continueItems by remember { mutableStateOf<List<EpisodeProgress>>(emptyList()) }
     var watchlistItems by remember { mutableStateOf<List<WatchlistEntry>>(emptyList()) }
+    var pullRefreshing by remember { mutableStateOf(false) }
+    val refreshState = rememberPullToRefreshState()
+
+    LaunchedEffect(pullRefreshing, loading, extraLoading) {
+        if (pullRefreshing && !loading && !extraLoading) {
+            pullRefreshing = false
+        }
+    }
 
     LaunchedEffect(context, progressVersion) {
         continueItems = withContext(Dispatchers.IO) {
@@ -900,9 +911,32 @@ private fun HomeScreen(
         pool.distinctBy { it.id }.take(HOME_HERO_FEATURED_LIMIT)
     }
 
+    val isRefreshing = pullRefreshing && (loading || extraLoading)
     HintDuringScroll(state)
-    Box(Modifier.fillMaxSize().background(palette.background)) {
-
+    PullToRefreshBox(
+        isRefreshing = isRefreshing,
+        onRefresh = {
+            if (!loading && !extraLoading) {
+                pullRefreshing = true
+                retry()
+            }
+        },
+        state = refreshState,
+        modifier = Modifier.fillMaxSize().background(palette.background),
+        indicator = {
+            PullToRefreshDefaults.LoadingIndicator(
+                state = refreshState,
+                isRefreshing = isRefreshing,
+                color = palette.accent,
+                containerColor = palette.surfaceHigh,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .displayCutoutPadding()
+                    .padding(top = 6.dp),
+            )
+        },
+    ) {
         LazyColumn(
             state = state,
             contentPadding = PaddingValues(bottom = LocalCatalogBottomPadding.current),
@@ -911,14 +945,11 @@ private fun HomeScreen(
             item("hero", contentType = "hero") {
                 HomeHeroShowcase(
                     featuredList = featuredList,
-                    loading = loading && home == null,
                     token = token,
                     posters = posters,
                     progressVersion = progressVersion,
                     predictiveEnabled = predictiveEnabled,
                     resumeTitleId = continueItems.firstOrNull()?.animeId,
-                    onRefresh = retry,
-                    onSearch = onSearch,
                     watch = watch,
                     open = open,
                 )
@@ -1005,14 +1036,11 @@ private fun HomeScreen(
 @Composable
 private fun HomeHeroShowcase(
     featuredList: List<AnimeSummary>,
-    loading: Boolean,
     token: String,
     posters: VisiblePosters,
     progressVersion: Long,
     resumeTitleId: Long?,
     predictiveEnabled: Boolean,
-    onRefresh: () -> Unit,
-    onSearch: () -> Unit,
     watch: (UInt, String?) -> Unit,
     open: (UInt) -> Unit,
 ) {
@@ -1048,14 +1076,10 @@ private fun HomeHeroShowcase(
                     ),
             ) {
                 HomeBrandHeader(
-                    refreshing = loading,
-                    onRefresh = onRefresh,
-                    onSearch = onSearch,
                     modifier = Modifier
-                        .fillMaxWidth()
                         .statusBarsPadding()
                         .displayCutoutPadding()
-                        .padding(start = 20.dp, end = 12.dp, top = 8.dp)
+                        .padding(start = 20.dp, top = if (isLandscape) 12.dp else 18.dp)
                         .align(Alignment.TopStart),
                 )
             }
@@ -1267,14 +1291,10 @@ private fun HomeHeroShowcase(
 
         // Stationary brand bar — never moves horizontally when swiping hero slides.
         HomeBrandHeader(
-            refreshing = loading,
-            onRefresh = onRefresh,
-            onSearch = onSearch,
             modifier = Modifier
-                .fillMaxWidth()
                 .statusBarsPadding()
                 .displayCutoutPadding()
-                .padding(start = 20.dp, end = 20.dp, top = if (isLandscape) 12.dp else 18.dp)
+                .padding(start = 20.dp, top = if (isLandscape) 12.dp else 18.dp)
                 .align(Alignment.TopStart),
         )
 
@@ -1440,61 +1460,27 @@ private fun HomeHeroShowcase(
     }
 }
 
-@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun HomeBrandHeader(
-    refreshing: Boolean,
-    onRefresh: () -> Unit,
-    onSearch: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalStillPalette.current
     Row(
         modifier = modifier.heightIn(min = 48.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
+        horizontalArrangement = Arrangement.spacedBy(7.dp),
     ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(7.dp),
-        ) {
-            StillIcon(AlphaIcon.Brand, palette.accent, Modifier.size(24.dp))
-            BasicText(
-                text = "still.",
-                style = TextStyle(
-                    color = Color(0xFFF2F4F1),
-                    fontSize = 29.sp,
-                    fontFamily = StillTitleFont,
-                    fontWeight = FontWeight.ExtraBold,
-                    letterSpacing = (-2.3).sp,
-                ),
-            )
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-            StillIconButton(
-                description = "Refresh home",
-                onClick = onRefresh,
-                size = 36.dp,
-                border = false,
-                containerColor = palette.surface.copy(alpha = 0.72f),
-                haptic = true,
-            ) {
-                if (refreshing) {
-                    LoadingIndicator(modifier = Modifier.size(18.dp), color = palette.accent)
-                } else {
-                    StillIcon(AlphaIcon.Refresh, Color.White, Modifier.size(17.dp))
-                }
-            }
-            StillIconButton(
-                description = "Search anime",
-                onClick = onSearch,
-                size = 46.dp,
-                border = false,
-                containerColor = if (palette.isDark) Color(0xB5102229) else palette.surface.copy(alpha = 0.82f),
-            ) {
-                StillIcon(AlphaIcon.Search, Color.White, Modifier.size(20.dp))
-            }
-        }
+        StillIcon(AlphaIcon.Brand, palette.accent, Modifier.size(24.dp))
+        BasicText(
+            text = "still.",
+            style = TextStyle(
+                color = Color(0xFFF2F4F1),
+                fontSize = 29.sp,
+                fontFamily = StillTitleFont,
+                fontWeight = FontWeight.ExtraBold,
+                letterSpacing = (-2.3).sp,
+            ),
+        )
     }
 }
 
