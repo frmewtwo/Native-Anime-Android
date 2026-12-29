@@ -196,8 +196,21 @@ internal enum class SubtitleEdgePreset(
     None("none", "None"),
 }
 
+internal enum class SubtitleFontPreset(
+    val key: String,
+    val label: String,
+    val mpvFontName: String,
+) {
+    Default("default", "Default", "sans-serif"),
+    PlusJakarta("plus_jakarta", "Jakarta", "Plus Jakarta Sans"),
+    SansSerif("sans", "Sans", "sans-serif"),
+    Serif("serif", "Serif", "serif"),
+    Monospace("mono", "Mono", "monospace"),
+}
+
 @Immutable
 internal data class SubtitleStyleConfig(
+    val font: SubtitleFontPreset = SubtitleFontPreset.Default,
     val size: SubtitleSizePreset = SubtitleSizePreset.Medium,
     val color: SubtitleColorPreset = SubtitleColorPreset.White,
     val edge: SubtitleEdgePreset = SubtitleEdgePreset.DropShadow,
@@ -205,7 +218,7 @@ internal data class SubtitleStyleConfig(
     val boxOpacity: Float = if (edge == SubtitleEdgePreset.BackgroundBox) 0.6f else 0f,
     val bottomMargin: Float = 0.06f,
     val autoPairForcedSigns: Boolean = false,
-    val overrideAssStyles: Boolean = false,
+    val overrideAssStyles: Boolean = true,
     val autoSelectAssSubtitles: Boolean = false,
     val delayMs: Int = 0,
 ) {
@@ -221,7 +234,7 @@ internal data class SubtitleStyleConfig(
 
 internal enum class SubtitleStudioPreset(val label: String, val style: SubtitleStyleConfig) {
     Clean("STILL Clean", SubtitleStyleConfig(edge = SubtitleEdgePreset.Outline)),
-    Fansub("Fansub", SubtitleStyleConfig(color = SubtitleColorPreset.Yellow, edge = SubtitleEdgePreset.Both, overrideAssStyles = false)),
+    Fansub("Fansub", SubtitleStyleConfig(color = SubtitleColorPreset.Yellow, edge = SubtitleEdgePreset.Both)),
     Cinema("Cinema", SubtitleStyleConfig(color = SubtitleColorPreset.Cream, bottomMargin = 0.1f)),
     HighContrast("High Contrast", SubtitleStyleConfig(edge = SubtitleEdgePreset.None, fontScale = 1.25f, boxOpacity = 0.85f)),
 }

@@ -40,6 +40,23 @@ internal enum class PlayerPlaybackState {
 }
 
 @Immutable
+internal data class SubtitleEngineAppliedState(
+    val engine: PlayerEngineKind,
+    val overrideMode: String,
+    val fontFamily: String,
+    val fontScale: Float,
+    val colorHex: String,
+    val outlineSize: Double,
+    val shadowOffset: Double,
+    val borderStyle: String,
+    val backColorHex: String,
+    val subPos: Int,
+    val delayMs: Int,
+    val verified: Boolean,
+    val rejectedProperties: List<String> = emptyList(),
+)
+
+@Immutable
 internal data class PlayerPlaybackSnapshot(
     val state: PlayerPlaybackState = PlayerPlaybackState.Idle,
     val isPlaying: Boolean = false,
@@ -64,6 +81,7 @@ internal data class PlayerPlaybackSnapshot(
     val diagnosticReport: String? = null,
     val videoCodec: String? = null,
     val videoHeightPx: Int = 0,
+    val subtitleEngineState: SubtitleEngineAppliedState? = null,
 ) {
     val audioTracks: List<PlayerTrackOption>
         get() = tracks.filter { it.kind == PlayerTrackKind.Audio }

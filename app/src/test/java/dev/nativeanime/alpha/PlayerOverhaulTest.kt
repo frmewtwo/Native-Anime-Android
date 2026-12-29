@@ -45,11 +45,83 @@ class PlayerOverhaulTest {
     }
 
     @Test
-    fun subtitleDefaultsDisableAutoAssAndAssStyleOverrides() {
+    fun subtitleDefaultsDisableAutoAssAndEnableAssStyleOverrides() {
         val defaults = SubtitleStyleConfig()
         assertFalse(defaults.autoSelectAssSubtitles)
-        assertFalse(defaults.overrideAssStyles)
+        assertTrue(defaults.overrideAssStyles)
         assertFalse(defaults.autoPairForcedSigns)
+        assertEquals(SubtitleFontPreset.Default, defaults.font)
+    }
+
+    @Test
+    fun mpvSubtitleStylePolicyAppliesFullOverrideWhenEnabledAndRestoresAuthoredWhenDisabled() {
+        val styled = SubtitleStyleConfig(
+            font = SubtitleFontPreset.PlusJakarta,
+            color = SubtitleColorPreset.Yellow,
+            edge = SubtitleEdgePreset.Both,
+            fontScale = 1.3f,
+            boxOpacity = 0.5f,
+            bottomMargin = 0.12f,
+            overrideAssStyles = true,
+            delayMs = 250,
+        )
+        val forcedPlan = MpvSubtitleStylePolicy.buildProperties(styled, subPos = resolveMpvSubPos(styled.bottomMargin))
+        val forcedStrings = forcedPlan.stringProperties.toMap()
+        val forcedDoubles = forcedPlan.doubleProperties.toMap()
+
+        assertEquals("force", forcedPlan.overrideMode)
+        assertEquals("force", forcedStrings["sub-ass-override"])
+        assertEquals("force", forcedStrings["secondary-sub-ass-override"])
+        assertEquals("", forcedStrings["sub-ass-style-overrides"])
+        assertEquals("Plus Jakarta Sans", forcedStrings["sub-font"])
+        assertEquals(SubtitleColorPreset.Yellow.mpvColorHex, forcedStrings["sub-color"])
+        assertEquals("background-box", forcedStrings["sub-border-style"])
+        assertEquals("88", forcedStrings["sub-pos"])
+        assertEquals("0", forcedStrings["sub-margin-y"])
+        assertEquals("yes", forcedStrings["sub-scale-by-window"])
+        assertEquals("yes", forcedStrings["sub-scale-with-window"])
+        assertEquals("yes", forcedStrings["sub-ass-scale-with-window"])
+        assertEquals("yes", forcedStrings["sub-use-margins"])
+        assertEquals("no", forcedStrings["sub-ass-force-margins"])
+        assertEquals(1.3, forcedDoubles["sub-scale"]!!, 0.001)
+        assertEquals(3.0, forcedDoubles["sub-outline-size"]!!, 0.001)
+        assertEquals(2.0, forcedDoubles["sub-shadow-offset"]!!, 0.001)
+        assertEquals(0.25, forcedDoubles["sub-delay"]!!, 0.001)
+
+        val authoredPlan = MpvSubtitleStylePolicy.buildProperties(styled.copy(overrideAssStyles = false), subPos = 94)
+        val authoredStrings = authoredPlan.stringProperties.toMap()
+        assertEquals("no", authoredPlan.overrideMode)
+        assertEquals("no", authoredStrings["sub-ass-override"])
+        assertEquals("no", authoredStrings["secondary-sub-ass-override"])
+        assertEquals("", authoredStrings["sub-ass-style-overrides"])
+    }
+
+    @Test
+    fun overrideAssAndAutoSelectAssRemainIndependent() {
+        val assOnly = listOf(
+            PlayerTrackOption(
+                id = "Text:1",
+                kind = PlayerTrackKind.Text,
+                label = "English (ASS)",
+                language = "en",
+                selected = false,
+                isDefault = true,
+                mimeType = MimeTypes.TEXT_SSA,
+                isAss = true,
+            ),
+        )
+        val defaults = SubtitleStyleConfig()
+        assertTrue(defaults.overrideAssStyles)
+        assertFalse(defaults.autoSelectAssSubtitles)
+        // Even with overrideAssStyles=true, auto-select must NOT pick ASS automatically when autoSelectAssSubtitles=false.
+        assertNull(
+            SubtitlePolicy.selectPreferredTrackOption(
+                tracks = assOnly,
+                preferredLanguage = "en:standard",
+                textDisabled = false,
+                autoSelectAss = defaults.autoSelectAssSubtitles,
+            ),
+        )
     }
 
     @Test

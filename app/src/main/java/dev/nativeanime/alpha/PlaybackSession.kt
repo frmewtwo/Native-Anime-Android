@@ -1142,6 +1142,7 @@ internal class PlaybackSession(
                     tracks = supportedTracks,
                     preferredLanguage = preferText,
                     textDisabled = textDisabled,
+                    autoSelectAss = playbackPrefs.subtitleStyle.autoSelectAssSubtitles,
                 )
                 val subtitleConfigs = ArrayList<MediaItem.SubtitleConfiguration>(resolvedSubs.size)
                 resolvedSubs.forEachIndexed { idx, (track, resolution) ->
