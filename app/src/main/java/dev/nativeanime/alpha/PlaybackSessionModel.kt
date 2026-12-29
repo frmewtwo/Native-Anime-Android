@@ -23,20 +23,41 @@ internal class PlaybackSessionModel(private val state: SavedStateHandle) : ViewM
     var session by mutableStateOf<PlaybackSession?>(null)
         private set
 
+    val miniPlayer = MiniPlayerController()
+
     fun restore(activity: Activity) {
         if (session == null) {
             state.get<Bundle>("request")?.readRequest()?.let { request ->
                 create(activity, request)
             }
         }
-        session?.orientationOverride?.let { orientation ->
-            if (activity.requestedOrientation != orientation) activity.requestedOrientation = orientation
+        val active = session
+        if (active != null && miniPlayer.mode == PlayerPresentationMode.Expanded) {
+            active.orientationOverride?.let { orientation ->
+                if (activity.requestedOrientation != orientation) activity.requestedOrientation = orientation
+            }
         }
     }
 
     fun open(activity: Activity, request: PlaybackSessionRequest) {
-        if (request.episodes.isEmpty() || session != null) return
-        state["orientation"] = activity.requestedOrientation
+        if (request.episodes.isEmpty()) return
+        val existing = session
+        if (existing != null) {
+            val sameAnime = existing.request.animeId == request.animeId && request.animeId > 0L
+            val sameEpisode = sameAnime &&
+                existing.request.episodes.getOrNull(existing.index)?.key ==
+                request.episodes.getOrNull(request.initialIndex)?.key
+            if (sameEpisode) {
+                expandOrientation(activity)
+                return
+            }
+            existing.close()
+            session = null
+            state.remove<Bundle>("request")
+            state.remove<Bundle>("options")
+            state.remove<Int>("orientation")
+        }
+        state["orientation"] = existing?.initialOrientation ?: activity.requestedOrientation
         state.remove<Bundle>("options")
         state["request"] = request.saveRequest()
         create(activity, request)
@@ -50,6 +71,25 @@ internal class PlaybackSessionModel(private val state: SavedStateHandle) : ViewM
                 active.orientationOverride = target
                 active.persist()
             }
+        }
+    }
+
+    fun minimizeOrientation(activity: Activity) {
+        val active = session ?: return
+        if (activity.requestedOrientation != active.initialOrientation) {
+            activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+        }
+    }
+
+    fun expandOrientation(activity: Activity) {
+        val active = session ?: return
+        val isPhone = activity.resources.configuration.smallestScreenWidthDp < 600
+        if (!isPhone || activity.isInMultiWindowMode) return
+        val target = active.orientationOverride ?: resolveActivityOrientationForDefault(
+            StillPreferencesStore.get(activity.applicationContext).playbackPreferences.value.defaultOrientation,
+        )
+        if (activity.requestedOrientation != target) {
+            activity.requestedOrientation = target
         }
     }
 

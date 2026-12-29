@@ -18,8 +18,14 @@ import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -38,9 +44,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
@@ -359,6 +368,12 @@ internal class Media3PlayerTransport(
 
     fun updateDecoder(decoderName: String) {
         snapshot = snapshot.copy(decoderName = decoderName)
+    }
+
+    fun updateSubtitleEngineState(state: SubtitleEngineAppliedState) {
+        if (snapshot.subtitleEngineState != state) {
+            snapshot = snapshot.copy(subtitleEngineState = state)
+        }
     }
 
     fun updateError(
@@ -773,7 +788,10 @@ private fun PlayerFitMode.toResizeMode(): Int = when (this) {
 }
 
 @OptIn(UnstableApi::class)
-private fun SubtitleStyleConfig.toCaptionStyleCompat(shadowLayer: Boolean = false): CaptionStyleCompat {
+private fun SubtitleStyleConfig.toCaptionStyleCompat(
+    shadowLayer: Boolean = false,
+    typeface: android.graphics.Typeface? = null,
+): CaptionStyleCompat {
     val edgeType = when {
         shadowLayer || edge == SubtitleEdgePreset.DropShadow -> CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW
         edge == SubtitleEdgePreset.Outline || edge == SubtitleEdgePreset.Both -> CaptionStyleCompat.EDGE_TYPE_OUTLINE
@@ -786,7 +804,7 @@ private fun SubtitleStyleConfig.toCaptionStyleCompat(shadowLayer: Boolean = fals
         android.graphics.Color.TRANSPARENT,
         edgeType,
         android.graphics.Color.BLACK,
-        null,
+        typeface,
     )
 }
 
@@ -799,7 +817,13 @@ internal fun Int.toPlayerPlaybackState(): PlayerPlaybackState = when (this) {
 
 @OptIn(UnstableApi::class)
 @Composable
-internal fun PlaybackScreen(session: PlaybackSession, close: () -> Unit) = with(session) {
+internal fun PlaybackScreen(
+    session: PlaybackSession,
+    miniPlayer: MiniPlayerController? = null,
+    onMinimize: (() -> Unit)? = null,
+    onExpand: (() -> Unit)? = null,
+    close: () -> Unit,
+) = with(session) {
     val request = session.request
     val episodes = request.episodes
     if (episodes.isEmpty()) {
@@ -811,6 +835,8 @@ internal fun PlaybackScreen(session: PlaybackSession, close: () -> Unit) = with(
     val activity = LocalActivity.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val playbackPrefs = LocalStillPlaybackPreferences.current
+    val motionEnabled = LocalStillMotionEnabled.current
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
     val database = remember(context.applicationContext) {
         StillDatabase.get(context.applicationContext)
     }
@@ -843,6 +869,10 @@ internal fun PlaybackScreen(session: PlaybackSession, close: () -> Unit) = with(
     var interactionNonce by remember { mutableIntStateOf(0) }
     var scrubbing by remember { mutableStateOf(false) }
     val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+    val presentationMode = miniPlayer?.mode ?: PlayerPresentationMode.Expanded
+    val isMinimized = presentationMode == PlayerPresentationMode.Mini || presentationMode == PlayerPresentationMode.Dismissing
+    val expandFraction = miniPlayer?.expandProgress?.value ?: 1f
+    val isExpanded = presentationMode == PlayerPresentationMode.Expanded
     val bumpInteraction: () -> Unit = { interactionNonce++ }
     SideEffect { configure(playbackPrefs) }
 
@@ -882,17 +912,19 @@ internal fun PlaybackScreen(session: PlaybackSession, close: () -> Unit) = with(
         }
     }
 
-    BackHandler {
+    BackHandler(enabled = !isMinimized) {
         if (locked) {
             locked = false
             showFeedback("Unlocked")
+        } else if (onMinimize != null) {
+            onMinimize()
         } else {
             close()
         }
     }
 
-    // Apply live subtitle styling and fit mode updates to active engine.
-    LaunchedEffect(playbackPrefs.subtitleStyle, fitMode, activeEngineKind) {
+    // Apply live subtitle styling and fit mode updates to active engine (keyed on mpvTransport so episode/source/engine switches never leave stale options).
+    LaunchedEffect(playbackPrefs.subtitleStyle, fitMode, activeEngineKind, mpvTransport) {
         if (activeEngineKind == PlayerEngineKind.LibMpv) {
             mpvTransport.applySubtitleStyle(playbackPrefs.subtitleStyle)
             mpvTransport.setFitMode(fitMode)
@@ -963,12 +995,19 @@ internal fun PlaybackScreen(session: PlaybackSession, close: () -> Unit) = with(
         }
     }
 
-    DisposableEffect(context) {
+    // Only hide system bars during expanded landscape playback.
+    // Portrait playback and mini-player states keep transparent edge-to-edge system bars.
+    val hideSystemBars = isExpanded && isLandscape
+    DisposableEffect(context, hideSystemBars) {
         val window = activity?.window
         val controller = window?.let { WindowCompat.getInsetsController(it, it.decorView) }
         val previous = controller?.systemBarsBehavior
-        controller?.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-        controller?.hide(WindowInsetsCompat.Type.systemBars())
+        if (hideSystemBars) {
+            controller?.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller?.hide(WindowInsetsCompat.Type.systemBars())
+        } else {
+            controller?.show(WindowInsetsCompat.Type.systemBars())
+        }
         onDispose {
             controller?.show(WindowInsetsCompat.Type.systemBars())
             if (previous != null) controller.systemBarsBehavior = previous
@@ -1027,10 +1066,21 @@ internal fun PlaybackScreen(session: PlaybackSession, close: () -> Unit) = with(
         }
     }
 
-    val captionStyle = remember(playbackPrefs.subtitleStyle) {
-        playbackPrefs.subtitleStyle.toCaptionStyleCompat()
-    }
     val style = playbackPrefs.subtitleStyle
+    val resolvedTypeface = remember(context, style.font) {
+        when (style.font) {
+            SubtitleFontPreset.Default -> null
+            SubtitleFontPreset.PlusJakarta -> runCatching {
+                androidx.core.content.res.ResourcesCompat.getFont(context, R.font.plus_jakarta_sans_semibold)
+            }.getOrNull()
+            SubtitleFontPreset.SansSerif -> android.graphics.Typeface.SANS_SERIF
+            SubtitleFontPreset.Serif -> android.graphics.Typeface.SERIF
+            SubtitleFontPreset.Monospace -> android.graphics.Typeface.MONOSPACE
+        }
+    }
+    val captionStyle = remember(style, resolvedTypeface) {
+        style.toCaptionStyleCompat(typeface = resolvedTypeface)
+    }
     val fractionalTextSize = SubtitleSizePreset.Medium.fractionalSize * style.fontScale
     var videoHeightPx by remember { mutableIntStateOf(0) }
     var hudClearancePx by remember { mutableIntStateOf(0) }
@@ -1053,7 +1103,7 @@ internal fun PlaybackScreen(session: PlaybackSession, close: () -> Unit) = with(
     val subtitleViews = remember { arrayOfNulls<SubtitleView>(2) }
     fun renderCues(cues: List<Cue>) {
         val primary = subtitleViews[0] ?: return
-        val preserveAss = !style.overrideAssStyles && media3Player?.currentTracks?.groups?.any { group ->
+        val hasSelectedAss = media3Player?.currentTracks?.groups?.any { group ->
             group.type == C.TRACK_TYPE_TEXT && (0 until group.length).any { index ->
                 val format = group.getTrackFormat(index)
                 val sourceMime = if (format.sampleMimeType == MimeTypes.APPLICATION_MEDIA3_CUES) {
@@ -1064,6 +1114,7 @@ internal fun PlaybackScreen(session: PlaybackSession, close: () -> Unit) = with(
                 group.isTrackSelected(index) && sourceMime == MimeTypes.TEXT_SSA
             }
         } == true
+        val preserveAss = !style.overrideAssStyles && hasSelectedAss
         val viewportHeight = primary.height.takeIf { it > 0 } ?: videoHeightPx
         val viewportHudClearance = if (viewportHeight > 0 && videoHeightPx > 0) {
             (hudClearanceFraction.value * videoHeightPx / viewportHeight).coerceIn(0f, 0.55f)
@@ -1093,22 +1144,90 @@ internal fun PlaybackScreen(session: PlaybackSession, close: () -> Unit) = with(
             view.visibility = if (!shadow || both) android.view.View.VISIBLE else android.view.View.GONE
             if (!shadow || both) {
                 view.setApplyEmbeddedStyles(preserveAss)
-                view.setApplyEmbeddedFontSizes(false)
+                view.setApplyEmbeddedFontSizes(preserveAss)
                 view.setFractionalTextSize(fractionalTextSize)
-                view.setStyle(if (shadow) style.toCaptionStyleCompat(shadowLayer = true) else captionStyle)
+                view.setStyle(
+                    if (shadow) style.toCaptionStyleCompat(shadowLayer = true, typeface = resolvedTypeface)
+                    else captionStyle,
+                )
                 view.setBottomPaddingFraction(effectiveBottomMargin)
                 view.setCues(visibleCues)
             }
         }
+        val outline = style.edge == SubtitleEdgePreset.Outline || style.edge == SubtitleEdgePreset.Both
+        val shadow = style.edge == SubtitleEdgePreset.DropShadow || style.edge == SubtitleEdgePreset.Both
+        media3Transport.updateSubtitleEngineState(
+            SubtitleEngineAppliedState(
+                engine = PlayerEngineKind.Media3,
+                overrideMode = if (preserveAss) "no" else "force",
+                fontFamily = style.font.label,
+                fontScale = style.fontScale,
+                colorHex = style.color.mpvColorHex,
+                outlineSize = if (outline) 3.0 else 0.0,
+                shadowOffset = if (shadow) 2.0 else 0.0,
+                borderStyle = if (style.boxOpacity > 0f) "background-box" else "outline-and-shadow",
+                backColorHex = "#%08X".format(java.util.Locale.US, style.backgroundArgb),
+                subPos = resolveMpvSubPos(effectiveBottomMargin),
+                delayMs = style.delayMs,
+                verified = true,
+            ),
+        )
+    }
+
+    var videoZoom by remember { androidx.compose.runtime.mutableFloatStateOf(1f) }
+    var videoPanX by remember { androidx.compose.runtime.mutableFloatStateOf(0f) }
+    var videoPanY by remember { androidx.compose.runtime.mutableFloatStateOf(0f) }
+    LaunchedEffect(isLandscape, fitMode, isMinimized) {
+        videoZoom = 1f
+        videoPanX = 0f
+        videoPanY = 0f
     }
 
     val currentVideoContent by rememberUpdatedState<@Composable () -> Unit> {
-        Box(Modifier.fillMaxSize().onSizeChanged { videoHeightPx = it.height }) {
+        val pinchModifier = if (!isMinimized && !locked) {
+            Modifier.pointerInput(isMinimized, locked) {
+                awaitEachGesture {
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        if (event.changes.count { it.pressed } >= 2) {
+                            val zoomChange = event.calculateZoom()
+                            val panChange = event.calculatePan()
+                            val nextZoom = (videoZoom * zoomChange).coerceIn(1f, 2.5f)
+                            videoZoom = nextZoom
+                            if (nextZoom > 1.01f) {
+                                val maxPanX = size.width * (nextZoom - 1f) * 0.5f
+                                val maxPanY = size.height * (nextZoom - 1f) * 0.5f
+                                videoPanX = (videoPanX + panChange.x).coerceIn(-maxPanX, maxPanX)
+                                videoPanY = (videoPanY + panChange.y).coerceIn(-maxPanY, maxPanY)
+                            } else {
+                                videoPanX = 0f
+                                videoPanY = 0f
+                            }
+                            event.changes.forEach { it.consume() }
+                        }
+                        if (event.changes.none { it.pressed }) break
+                    }
+                }
+            }
+        } else {
+            Modifier
+        }
+        Box(Modifier.fillMaxSize().onSizeChanged { videoHeightPx = it.height }.then(pinchModifier)) {
+            val videoTransformModifier = if (videoZoom > 1.001f && !isMinimized) {
+                Modifier.fillMaxSize().graphicsLayer {
+                    scaleX = videoZoom
+                    scaleY = videoZoom
+                    translationX = videoPanX
+                    translationY = videoPanY
+                }
+            } else {
+                Modifier.fillMaxSize()
+            }
             if (activeEngineKind == PlayerEngineKind.LibMpv) {
                 androidx.compose.runtime.key(mpvTransport) {
                     MpvVideoSurface(
                         transport = mpvTransport,
-                        modifier = Modifier.fillMaxSize(),
+                        modifier = videoTransformModifier,
                     )
                 }
             } else {
@@ -1127,7 +1246,7 @@ internal fun PlaybackScreen(session: PlaybackSession, close: () -> Unit) = with(
                                 subtitleView?.visibility = android.view.View.GONE
                             }
                         },
-                        modifier = Modifier.fillMaxSize(),
+                        modifier = videoTransformModifier,
                         update = {
                             if (it.player !== media3Player) it.player = media3Player
                             if (it.resizeMode != resizeMode) it.resizeMode = resizeMode
@@ -1141,166 +1260,360 @@ internal fun PlaybackScreen(session: PlaybackSession, close: () -> Unit) = with(
                         },
                     )
                     // Independent subtitle viewport decoupled from video transforms (Fit / Crop / Stretch / zoom / pan).
-                    AndroidView(
-                        factory = { viewContext ->
-                            android.widget.FrameLayout(viewContext).apply {
-                                isClickable = false
-                                isFocusable = false
-                                importantForAccessibility = android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO
-                                for (layer in 1 downTo 0) {
-                                    subtitleViews[layer] = SubtitleView(viewContext).also { view ->
-                                        addView(view, android.widget.FrameLayout.LayoutParams(-1, -1))
+                    // Hidden while minimized so tiny mini-player thumbnails never display unreadable micro-text.
+                    if (expandFraction >= 0.85f) {
+                        AndroidView(
+                            factory = { viewContext ->
+                                android.widget.FrameLayout(viewContext).apply {
+                                    isClickable = false
+                                    isFocusable = false
+                                    importantForAccessibility = android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                                    for (layer in 1 downTo 0) {
+                                        subtitleViews[layer] = SubtitleView(viewContext).also { view ->
+                                            addView(view, android.widget.FrameLayout.LayoutParams(-1, -1))
+                                        }
                                     }
                                 }
-                            }
-                        },
-                        modifier = Modifier.fillMaxSize(),
-                        update = {
-                            renderSubtitleCues = ::renderCues
-                            renderCues(media3Player?.currentCues?.cues.orEmpty())
-                        },
-                        onRelease = {
-                            renderSubtitleCues = null
-                            subtitleViews.fill(null)
-                        },
-                    )
+                            },
+                            modifier = Modifier.fillMaxSize(),
+                            update = {
+                                renderSubtitleCues = ::renderCues
+                                renderCues(media3Player?.currentCues?.cues.orEmpty())
+                            },
+                            onRelease = {
+                                renderSubtitleCues = null
+                                subtitleViews.fill(null)
+                            },
+                        )
+                    }
                 }
             }
         }
     }
     val video = remember { movableContentOf { currentVideoContent() } }
 
-    Box(Modifier.fillMaxSize().background(Color.Black)) {
-        PlayerControlsOverlay(
-            transport = activeTransport,
-            animeTitle = request.animeTitle,
-            animeId = request.animeId,
-            episodes = episodeItems,
-            currentIndex = safeIndex,
-            timelineKey = Triple(episode.key, activeEngineKind, media3Player),
-            controlsVisible = controlsVisible,
-            locked = locked,
-            isFullscreen = isLandscape,
-            fitMode = fitMode,
-            seekIntervalSeconds = playbackPrefs.seekIntervalSeconds,
-            doubleTapSeekEnabled = playbackPrefs.doubleTapSeekEnabled,
-            brightnessGestureEnabled = playbackPrefs.brightnessGestureEnabled,
-            volumeGestureEnabled = playbackPrefs.volumeGestureEnabled,
-            enginePreference = request.enginePreference,
-            mpvAvailable = mpvAvailable,
-            blur = false,
-            feedbackMessage = feedbackMessage,
-            feedbackNonce = feedbackNonce,
-            onToggleControls = {
-                controlsVisible = !controlsVisible
-                if (controlsVisible) bumpInteraction()
-            },
-            onUserInteraction = bumpInteraction,
-            onScrubbingChanged = { scrubbing = it },
-            onAdjustBrightness = { deltaFraction ->
-                val window = activity?.window
-                val base = currentBrightness.coerceIn(0.05f, 1f)
-                val next = (base + deltaFraction).coerceIn(0.05f, 1f)
-                currentBrightness = next
-                if (window != null) {
-                    val attrs = window.attributes
-                    attrs.screenBrightness = next
-                    window.attributes = attrs
-                }
-                showFeedback("Brightness ${(next * 100).toInt()}%")
-                next
-            },
-            onAdjustVolume = { deltaFraction ->
-                val manager = audioManager
-                if (manager != null) {
-                    val max = manager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
-                    val current = manager.getStreamVolume(AudioManager.STREAM_MUSIC)
-                    val step = if (deltaFraction > 0f) {
-                        kotlin.math.max(1, (deltaFraction * max).toInt())
-                    } else {
-                        kotlin.math.min(-1, (deltaFraction * max).toInt())
-                    }
-                    val next = (current + step).coerceIn(0, max)
-                    if (next != current) {
-                        manager.setStreamVolume(AudioManager.STREAM_MUSIC, next, 0)
-                    }
-                    val fraction = next.toFloat() / max.toFloat()
-                    showFeedback("Volume ${(fraction * 100).toInt()}%")
-                    fraction
-                } else {
-                    0.5f
-                }
-            },
-            onFeedback = ::showFeedback,
-            onBack = close,
-            onSetFitMode = { mode ->
-                fitMode = mode
-                persist()
-            },
-            onSwitchEngine = { target ->
-                bumpInteraction()
-                switchEngine(target, false)
-            },
-            onToggleLock = {
-                locked = !locked
-                if (!locked) {
-                    controlsVisible = true
-                    bumpInteraction()
-                }
-            },
-            onToggleFullscreen = {
-                controlsVisible = true
-                bumpInteraction()
-                if (activity != null) {
-                    activity.requestedOrientation = if (isLandscape) {
-                        ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-                    } else {
-                        ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                    }
-                    orientationOverride = activity.requestedOrientation
-                    persist()
-                } else {
-                    showFeedback("Rotate device for landscape")
-                }
-            },
-            onSelectEpisode = { nextIndex ->
-                bumpInteraction()
-                selectEpisode(nextIndex)
-            },
-            onSwitchToFallbackEngine = {
-                bumpInteraction()
-                switchEngine(PlayerEngineKind.LibMpv, true)
-            },
-            onTogglePlayback = ::togglePlayback,
-            pendingPlayRequested = pendingPlayRequested,
-            hasSources = episode.extensionProviderId != null,
-            currentSource = availableSources.firstOrNull { it.id == selectedSourceId },
-            sourceSheetOpen = sourceSheetOpen,
-            onModalChanged = { playerModalOpen = it },
-            onSubtitleClearanceChanged = { hudClearancePx = it },
-            onOpenSources = {
-                bumpInteraction()
-                sourceSheetOpen = true
-            },
-            onBuildDiagnostics = { buildDiagnosticsReport() },
-            video = video,
-        )
+    val displayEpNum = episode.number.takeIf { it > 0 } ?: (safeIndex + 1)
+    val miniEpisodeLabel = episode.title.takeIf { it.isNotBlank() && !it.equals(request.animeTitle, ignoreCase = true) }
+        ?.let { "E$displayEpNum · $it" }
+        ?: "Episode $displayEpNum of ${episodes.size}"
 
-        if (sourceSheetOpen) {
-            SourceSelectorSheet(
-                sources = availableSources,
-                selectedId = selectedSourceId,
-                providers = sourceProviders,
-                outcomes = sourceOutcomes,
-                loading = findingSources,
-                onSelect = { chosen ->
-                    sourceSheetOpen = false
-                    selectSource(chosen)
-                },
-                onTryProvider = ::tryProvider,
-                onRetry = ::retryResolution,
-                onDismiss = { sourceSheetOpen = false },
+    val expandedAlpha = if (miniPlayer == null) 1f else ((expandFraction - 0.28f) / 0.72f).coerceIn(0f, 1f)
+    val miniAlpha = if (miniPlayer == null) 0f else (1f - (expandFraction / 0.55f)).coerceIn(0f, 1f)
+    val expandedCorner = if (miniPlayer == null) 0.dp else {
+        MiniPlayerPhysics.interpolateRadius(
+            mini = MiniPlayerCornerRadius,
+            expanded = 0.dp,
+            fraction = expandFraction,
+        )
+    }
+
+    val dragDownToMinimizeModifier = if (miniPlayer != null && onMinimize != null && !locked && !playerModalOpen && !isMinimized) {
+        Modifier.pointerInput(motionEnabled, locked, playerModalOpen, isMinimized) {
+            val touchSlop = viewConfiguration.touchSlop
+            val tracker = androidx.compose.ui.input.pointer.util.VelocityTracker()
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                // Only initiate swipe-down-to-minimize from the upper drag zone so side volume/brightness gestures remain untouched.
+                val inTopZone = down.position.y < size.height * 0.22f
+                if (!inTopZone) return@awaitEachGesture
+                var dragging = false
+                var totalDx = 0f
+                var totalDy = 0f
+                while (true) {
+                    val event = awaitPointerEvent()
+                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                    if (!change.pressed) {
+                        if (dragging) {
+                            val velY = tracker.calculateVelocity().y
+                            miniPlayer.endExpandDrag(
+                                scope = scope,
+                                motionEnabled = motionEnabled,
+                                velocityY = velY,
+                                onMinimized = {
+                                    activity?.let { act ->
+                                        if (isLandscape) act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                                    }
+                                },
+                                onExpanded = { onExpand?.invoke() },
+                            )
+                        }
+                        break
+                    }
+                    totalDx = change.position.x - down.position.x
+                    totalDy = change.position.y - down.position.y
+                    if (!dragging) {
+                        if (kotlin.math.abs(totalDx) > touchSlop && kotlin.math.abs(totalDx) > kotlin.math.abs(totalDy)) break
+                        if (totalDy > touchSlop * 1.4f && totalDy > kotlin.math.abs(totalDx) * 1.4f) {
+                            dragging = true
+                            miniPlayer.beginDrag(scope)
+                            tracker.resetTracking()
+                            tracker.addPosition(change.uptimeMillis, change.position)
+                        }
+                    }
+                    if (dragging) {
+                        change.consume()
+                        tracker.addPosition(change.uptimeMillis, change.position)
+                        val progress = MiniPlayerPhysics.computeExpandProgressAfterDrag(
+                            startProgress = 1f,
+                            deltaY = totalDy.coerceAtLeast(0f),
+                            dragRangePx = (size.height * 0.65f).coerceAtLeast(280f),
+                        )
+                        miniPlayer.dragExpandProgressTo(scope, progress)
+                    }
+                }
+            }
+        }
+    } else {
+        Modifier
+    }
+
+    if (miniPlayer != null && isMinimized) {
+        // When settled in Mini mode, render only the MiniPlayerCardChrome docked directly above AlphaNavigation.
+        val miniBounds = miniPlayer.measuredMiniCardBounds
+        Box(Modifier.fillMaxSize()) {
+            val cardModifier = if (miniBounds != null) {
+                val density = androidx.compose.ui.platform.LocalDensity.current
+                Modifier
+                    .graphicsLayer {
+                        translationX = miniBounds.left
+                        translationY = miniBounds.top
+                    }
+                    .then(
+                        with(density) {
+                            Modifier.size(miniBounds.width.toDp(), miniBounds.height.toDp())
+                        },
+                    )
+            } else {
+                Modifier
+                    .align(androidx.compose.ui.Alignment.BottomCenter)
+                    .padding(horizontal = MiniPlayerHorizontalMargin, vertical = 88.dp)
+            }
+            MiniPlayerCardChrome(
+                title = request.animeTitle,
+                episodeLabel = miniEpisodeLabel,
+                isPlaying = activeTransport.snapshot.isPlaying,
+                isBuffering = activeTransport.snapshot.state == PlayerPlaybackState.Buffering,
+                positionMs = activeTransport.positionMs,
+                bufferedPositionMs = activeTransport.bufferedPositionMs,
+                durationMs = activeTransport.snapshot.durationMs,
+                controller = miniPlayer,
+                onExpand = { onExpand?.invoke() },
+                onTogglePlayback = ::togglePlayback,
+                onClose = close,
+                modifier = cardModifier,
+                alpha = 1f,
+                videoPlaceholder = { video() },
             )
+        }
+    } else {
+        androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxSize()) {
+            val density = androidx.compose.ui.platform.LocalDensity.current
+            val rootWidthPx = with(density) { maxWidth.toPx() }
+            val rootHeightPx = with(density) { maxHeight.toPx() }
+            val miniBounds = miniPlayer?.measuredMiniCardBounds
+            val targetOffsetY = if (miniBounds != null) miniBounds.top * (1f - expandFraction) else (rootHeightPx * 0.78f * (1f - expandFraction))
+            val targetScaleX = if (miniBounds != null && rootWidthPx > 0f) {
+                1f + ((miniBounds.width / rootWidthPx) - 1f) * (1f - expandFraction)
+            } else {
+                1f - 0.14f * (1f - expandFraction)
+            }
+            val targetScaleY = if (miniBounds != null && rootHeightPx > 0f) {
+                1f + ((miniBounds.height / rootHeightPx) - 1f) * (1f - expandFraction)
+            } else {
+                1f - 0.35f * (1f - expandFraction)
+            }
+            val shape = if (expandFraction >= 0.999f) androidx.compose.ui.graphics.RectangleShape else androidx.compose.foundation.shape.RoundedCornerShape(expandedCorner)
+
+            // Scrim dims the catalog underneath continuously during minimize/expand drag.
+            if (miniPlayer != null && expandFraction < 0.999f) {
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .graphicsLayer { alpha = (expandFraction * 0.92f).coerceIn(0f, 1f) }
+                        .background(Color.Black),
+                )
+            }
+
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        if (miniPlayer != null && expandFraction < 0.999f) {
+                            transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0.5f, 0f)
+                            translationY = targetOffsetY
+                            scaleX = targetScaleX
+                            scaleY = targetScaleY
+                            alpha = expandedAlpha.coerceAtLeast(0.18f)
+                            clip = true
+                            this.shape = shape
+                        }
+                    }
+                    .background(Color.Black)
+                    .then(dragDownToMinimizeModifier),
+            ) {
+                PlayerControlsOverlay(
+                    transport = activeTransport,
+                    animeTitle = request.animeTitle,
+                    animeId = request.animeId,
+                    episodes = episodeItems,
+                    currentIndex = safeIndex,
+                    timelineKey = Triple(episode.key, activeEngineKind, media3Player),
+                    controlsVisible = controlsVisible,
+                    locked = locked,
+                    isFullscreen = isLandscape,
+                    fitMode = fitMode,
+                    seekIntervalSeconds = playbackPrefs.seekIntervalSeconds,
+                    doubleTapSeekEnabled = playbackPrefs.doubleTapSeekEnabled,
+                    brightnessGestureEnabled = playbackPrefs.brightnessGestureEnabled,
+                    volumeGestureEnabled = playbackPrefs.volumeGestureEnabled,
+                    enginePreference = request.enginePreference,
+                    mpvAvailable = mpvAvailable,
+                    blur = false,
+                    feedbackMessage = feedbackMessage,
+                    feedbackNonce = feedbackNonce,
+                    onToggleControls = {
+                        controlsVisible = !controlsVisible
+                        if (controlsVisible) bumpInteraction()
+                    },
+                    onUserInteraction = bumpInteraction,
+                    onScrubbingChanged = { scrubbing = it },
+                    onAdjustBrightness = { deltaFraction ->
+                        val window = activity?.window
+                        val base = currentBrightness.coerceIn(0.05f, 1f)
+                        val next = (base + deltaFraction).coerceIn(0.05f, 1f)
+                        currentBrightness = next
+                        if (window != null) {
+                            val attrs = window.attributes
+                            attrs.screenBrightness = next
+                            window.attributes = attrs
+                        }
+                        showFeedback("Brightness ${(next * 100).toInt()}%")
+                        next
+                    },
+                    onAdjustVolume = { deltaFraction ->
+                        val manager = audioManager
+                        if (manager != null) {
+                            val max = manager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                            val current = manager.getStreamVolume(AudioManager.STREAM_MUSIC)
+                            val step = if (deltaFraction > 0f) {
+                                kotlin.math.max(1, (deltaFraction * max).toInt())
+                            } else {
+                                kotlin.math.min(-1, (deltaFraction * max).toInt())
+                            }
+                            val next = (current + step).coerceIn(0, max)
+                            if (next != current) {
+                                manager.setStreamVolume(AudioManager.STREAM_MUSIC, next, 0)
+                            }
+                            val fraction = next.toFloat() / max.toFloat()
+                            showFeedback("Volume ${(fraction * 100).toInt()}%")
+                            fraction
+                        } else {
+                            0.5f
+                        }
+                    },
+                    onFeedback = ::showFeedback,
+                    onBack = onMinimize ?: close,
+                    onSetFitMode = { mode ->
+                        fitMode = mode
+                        persist()
+                    },
+                    onSwitchEngine = { target ->
+                        bumpInteraction()
+                        switchEngine(target, false)
+                    },
+                    onToggleLock = {
+                        locked = !locked
+                        if (!locked) {
+                            controlsVisible = true
+                            bumpInteraction()
+                        }
+                    },
+                    onToggleFullscreen = {
+                        controlsVisible = true
+                        bumpInteraction()
+                        if (activity != null) {
+                            activity.requestedOrientation = if (isLandscape) {
+                                ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                            } else {
+                                ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                            }
+                            orientationOverride = activity.requestedOrientation
+                            persist()
+                        } else {
+                            showFeedback("Rotate device for landscape")
+                        }
+                    },
+                    onSelectEpisode = { nextIndex ->
+                        bumpInteraction()
+                        selectEpisode(nextIndex)
+                    },
+                    onSwitchToFallbackEngine = {
+                        bumpInteraction()
+                        switchEngine(PlayerEngineKind.LibMpv, true)
+                    },
+                    onTogglePlayback = ::togglePlayback,
+                    pendingPlayRequested = pendingPlayRequested,
+                    hasSources = episode.extensionProviderId != null,
+                    currentSource = availableSources.firstOrNull { it.id == selectedSourceId },
+                    sourceSheetOpen = sourceSheetOpen,
+                    onModalChanged = { playerModalOpen = it },
+                    onSubtitleClearanceChanged = { hudClearancePx = it },
+                    onOpenSources = {
+                        bumpInteraction()
+                        sourceSheetOpen = true
+                    },
+                    onBuildDiagnostics = { buildDiagnosticsReport() },
+                    onMinimize = onMinimize,
+                    minimized = miniPlayer != null && expandFraction < 0.85f,
+                    video = video,
+                )
+
+                if (sourceSheetOpen) {
+                    SourceSelectorSheet(
+                        sources = availableSources,
+                        selectedId = selectedSourceId,
+                        providers = sourceProviders,
+                        outcomes = sourceOutcomes,
+                        loading = findingSources,
+                        onSelect = { chosen ->
+                            sourceSheetOpen = false
+                            selectSource(chosen)
+                        },
+                        onTryProvider = ::tryProvider,
+                        onRetry = ::retryResolution,
+                        onDismiss = { sourceSheetOpen = false },
+                    )
+                }
+            }
+
+            // Cross-fade the mini-player card chrome smoothly in at destination bounds during drag/minimize.
+            if (miniPlayer != null && miniAlpha > 0.01f && miniBounds != null) {
+                val cardModifier = Modifier
+                    .graphicsLayer {
+                        translationX = miniBounds.left
+                        translationY = miniBounds.top
+                    }
+                    .then(
+                        with(density) {
+                            Modifier.size(miniBounds.width.toDp(), miniBounds.height.toDp())
+                        },
+                    )
+                MiniPlayerCardChrome(
+                    title = request.animeTitle,
+                    episodeLabel = miniEpisodeLabel,
+                    isPlaying = activeTransport.snapshot.isPlaying,
+                    isBuffering = activeTransport.snapshot.state == PlayerPlaybackState.Buffering,
+                    positionMs = activeTransport.positionMs,
+                    bufferedPositionMs = activeTransport.bufferedPositionMs,
+                    durationMs = activeTransport.snapshot.durationMs,
+                    controller = miniPlayer,
+                    onExpand = { onExpand?.invoke() },
+                    onTogglePlayback = ::togglePlayback,
+                    onClose = close,
+                    modifier = cardModifier,
+                    alpha = miniAlpha,
+                )
+            }
         }
     }
 }
