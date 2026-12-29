@@ -103,7 +103,7 @@ internal class TitleLogoRepository(
                     } catch (error: CatalogException) {
                         val retry = error is CatalogException.Offline ||
                             error is CatalogException.RateLimited || error is CatalogException.Unavailable
-                        if (error is CatalogException.Unauthorized) onUnauthorized()
+                        if (error is CatalogException.Unauthorized && token.isNotBlank()) onUnauthorized()
                         android.util.Log.d("StillTitleLogo", "lookup failed: ${error.javaClass.simpleName}")
                         val backoff = if (error is CatalogException.RateLimited) 120_000L else 30_000L
                         Entry(null, now() + backoff, retry)

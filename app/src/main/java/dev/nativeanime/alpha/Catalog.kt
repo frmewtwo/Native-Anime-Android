@@ -161,7 +161,9 @@ import uniffi.native_anime_core.CatalogException
 import uniffi.native_anime_core.CoverImage
 import uniffi.native_anime_core.Details
 import uniffi.native_anime_core.Discovery
+import uniffi.native_anime_core.DiscoveryExtra
 import uniffi.native_anime_core.RelatedAnime
+import uniffi.native_anime_core.SearchFilter
 import uniffi.native_anime_core.Season
 import uniffi.native_anime_core.Titles
 import uniffi.native_anime_core.TrailerInfo
@@ -169,8 +171,10 @@ import uniffi.native_anime_core.configureCatalogCache
 import uniffi.native_anime_core.loadAnime
 import uniffi.native_anime_core.loadArtwork
 import uniffi.native_anime_core.loadDiscovery
+import uniffi.native_anime_core.loadDiscoveryExtra
 import uniffi.native_anime_core.loadPoster
 import uniffi.native_anime_core.searchAnime
+import uniffi.native_anime_core.searchAnimeFiltered
 import uniffi.native_anime_core.setTmdbArtworkScope
 
 internal val LocalCatalogBottomPadding = staticCompositionLocalOf { 0.dp }
@@ -258,12 +262,12 @@ internal fun CatalogApp(playback: PlaybackSessionModel) {
     }
 
     val titleLogos = remember(token, validated, logoCredentialScope, cacheClearEpoch) {
-        token.takeIf { it.isNotBlank() && validated && logoCredentialScope.isNotEmpty() }?.let {
-            TitleLogoRepository(it, logoCredentialScope, scope) {
-                if (token == it) {
-                    connection = ArtworkConnection.Rejected
-                    validated = false
-                }
+        val activeToken = token.takeIf { it.isNotBlank() && validated && logoCredentialScope.isNotEmpty() }.orEmpty()
+        val activeScope = if (activeToken.isNotEmpty()) logoCredentialScope else ""
+        TitleLogoRepository(activeToken, activeScope, scope) {
+            if (activeToken.isNotEmpty() && token == activeToken) {
+                connection = ArtworkConnection.Rejected
+                validated = false
             }
         }
     }
@@ -275,6 +279,8 @@ internal fun CatalogApp(playback: PlaybackSessionModel) {
     var homeError by remember { mutableStateOf(false) }
     var homeLoading by remember { mutableStateOf(false) }
     var homeRetry by remember { mutableIntStateOf(0) }
+    var homeExtra by remember { mutableStateOf<DiscoveryExtra?>(null) }
+    var homeExtraLoading by remember { mutableStateOf(false) }
 
     LaunchedEffect(credential) {
         withContext(Dispatchers.IO) { configureCatalogCache(context.cacheDir.absolutePath) }
@@ -325,6 +331,14 @@ internal fun CatalogApp(playback: PlaybackSessionModel) {
             homeError = true
         }
         homeLoading = false
+    }
+
+    LaunchedEffect(catalogReady, home != null, homeRetry) {
+        if (!catalogReady || home == null) return@LaunchedEffect
+        homeExtraLoading = true
+        val fetched = catalogCall { loadDiscoveryExtra() }
+        if (fetched != null) homeExtra = fetched
+        homeExtraLoading = false
     }
 
     val homeFrameEligible = home != null && animeId == null && tab == CatalogTab.Home && activePlayback == null
@@ -436,6 +450,8 @@ internal fun CatalogApp(playback: PlaybackSessionModel) {
                             when (activeTab) {
                                 CatalogTab.Home -> HomeScreen(
                                     home = home,
+                                    homeExtra = homeExtra,
+                                    extraLoading = homeExtraLoading,
                                     loading = homeLoading,
                                     error = homeError,
                                     retry = { homeRetry++ },
@@ -802,6 +818,8 @@ private fun parseEpisodeNumber(episodeKey: String, animeId: Long): Int? {
 @Composable
 private fun HomeScreen(
     home: Discovery?,
+    homeExtra: DiscoveryExtra?,
+    extraLoading: Boolean,
     loading: Boolean,
     error: Boolean,
     retry: () -> Unit,
@@ -838,21 +856,7 @@ private fun HomeScreen(
     }
 
     HintDuringScroll(state)
-    Box(Modifier.fillMaxSize()) {
-        if (themeConfig.ambientGlow) {
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    .height(340.dp)
-                    .background(
-                        Brush.verticalGradient(
-                            0f to palette.accent.copy(alpha = if (palette.isDark) 0.14f else 0.10f),
-                            0.65f to palette.accent.copy(alpha = 0.04f),
-                            1f to Color.Transparent,
-                        ),
-                    ),
-            )
-        }
+    Box(Modifier.fillMaxSize().background(palette.background)) {
 
         LazyColumn(
             state = state,
@@ -889,6 +893,57 @@ private fun HomeScreen(
                     )
                 }
             }
+            if (home == null) {
+                if (error) {
+                    item("error", contentType = "status") { Loading(error = true, retry = retry) }
+                } else {
+                    item("skeleton-trending", contentType = "skeleton") { ShelfSkeleton("Trending Now") }
+                    item("skeleton-seasonal", contentType = "skeleton") { ShelfSkeleton("This Season") }
+                }
+            } else {
+                val trendingIds = home.trending.media.mapTo(HashSet()) { it.id }
+                item("trending", contentType = "shelf") {
+                    Shelf("Trending Now", home.trending.media.distinctBy { it.id }, posters, open)
+                }
+                item("seasonal", contentType = "shelf") {
+                    Shelf("This Season", home.seasonal.media.distinctBy { it.id }, posters, open)
+                }
+                if (homeExtra == null && extraLoading) {
+                    item("skeleton-recent", contentType = "skeleton") { ShelfSkeleton("Recently Released") }
+                    item("skeleton-popular", contentType = "skeleton") { ShelfSkeleton("Popular Anime") }
+                } else if (homeExtra != null) {
+                    val recent = homeExtra.recentlyReleased.media.distinctBy { it.id }
+                    if (recent.isNotEmpty()) {
+                        item("recently-released", contentType = "shelf") {
+                            Shelf("Recently Released", recent, posters, open)
+                        }
+                    }
+                    val popular = homeExtra.popular.media.distinctBy { it.id }.filterNot { it.id in trendingIds }
+                    if (popular.isNotEmpty()) {
+                        item("popular", contentType = "shelf") {
+                            Shelf("Popular Anime", popular, posters, open)
+                        }
+                    }
+                    val upcoming = homeExtra.upcoming.media.distinctBy { it.id }
+                    if (upcoming.isNotEmpty()) {
+                        item("upcoming", contentType = "shelf") {
+                            Shelf("Upcoming Anime", upcoming, posters, open)
+                        }
+                    }
+                    val topRated = homeExtra.topRated.media.distinctBy { it.id }
+                    if (topRated.isNotEmpty()) {
+                        item("top-rated", contentType = "shelf") {
+                            Shelf("Top Rated", topRated, posters, open)
+                        }
+                    }
+                    val movies = homeExtra.movies.media.distinctBy { it.id }
+                    if (movies.isNotEmpty()) {
+                        item("movies", contentType = "shelf") {
+                            Shelf("Anime Movies", movies, posters, open)
+                        }
+                    }
+                }
+            }
             if (watchlistItems.isNotEmpty()) {
                 item("watchlist", contentType = "watchlist-shelf") {
                     WatchlistShelf(
@@ -896,21 +951,6 @@ private fun HomeScreen(
                         posters = posters,
                         open = open,
                     )
-                }
-            }
-            if (home == null) {
-                if (error) {
-                    item("error", contentType = "status") { Loading(error = true, retry = retry) }
-                } else {
-                    item("skeleton-trending", contentType = "skeleton") { ShelfSkeleton("Trending anime") }
-                    item("skeleton-seasonal", contentType = "skeleton") { ShelfSkeleton("This season") }
-                }
-            } else {
-                item("trending", contentType = "shelf") {
-                    Shelf("Trending anime", home.trending.media, posters, open)
-                }
-                item("seasonal", contentType = "shelf") {
-                    Shelf("This season", home.seasonal.media, posters, open)
                 }
             }
         }
@@ -1092,7 +1132,7 @@ private fun HomeHeroShowcase(
             .height(heroHeight)
             .then(swipeModifier),
     ) {
-        val artworkHeightFraction = if (isLandscape) 0.83f else 0.72f
+        val artworkHeightFraction = if (isLandscape) 0.90f else 0.84f
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1119,16 +1159,19 @@ private fun HomeHeroShowcase(
                 )
             }
 
-            // Reference top scrim + artwork bottom fade starting at 60% of artwork bounds into canvas.
+            // Continuous multi-stop scrim and bottom fade into exact canvas background.
             Box(
                 Modifier
                     .matchParentSize()
                     .background(
                         Brush.verticalGradient(
-                            0f to Color(0xB010181B),
-                            0.23f to Color(0x1210181B),
-                            0.42f to Color.Transparent,
-                            0.60f to Color.Transparent,
+                            0f to Color(0xB80E1518),
+                            0.18f to Color(0x380E1518),
+                            0.36f to Color.Transparent,
+                            0.52f to Color.Transparent,
+                            0.68f to palette.background.copy(alpha = 0.32f),
+                            0.82f to palette.background.copy(alpha = 0.72f),
+                            0.93f to palette.background.copy(alpha = 0.94f),
                             1f to palette.background,
                         ),
                     ),
@@ -1972,7 +2015,13 @@ private fun ShelfSkeleton(name: String) {
 }
 
 private class CatalogSearch {
-    var activeTerm by mutableStateOf("")
+    var activeKey by mutableStateOf("")
+    var genre by mutableStateOf<String?>(null)
+    var format by mutableStateOf<String?>(null)
+    var status by mutableStateOf<String?>(null)
+    var season by mutableStateOf<String?>(null)
+    var seasonYear by mutableStateOf<Int?>(null)
+    var sort by mutableStateOf<String?>(null)
     var rows by mutableStateOf<List<AnimeSummary>>(emptyList())
     var page by mutableIntStateOf(1)
     var completedPage by mutableIntStateOf(0)
@@ -1982,6 +2031,21 @@ private class CatalogSearch {
     var appending by mutableStateOf(false)
     var failed by mutableStateOf(false)
     var appendFailed by mutableStateOf(false)
+
+    val hasFilters: Boolean
+        get() = genre != null || format != null || status != null || season != null || seasonYear != null || sort != null
+
+    val activeFilterCount: Int
+        get() = listOfNotNull(genre, format, status, season, seasonYear, sort).size
+
+    fun resetFilters() {
+        genre = null
+        format = null
+        status = null
+        season = null
+        seasonYear = null
+        sort = null
+    }
 }
 
 @Composable
@@ -2000,6 +2064,7 @@ private fun SearchScreen(
     val context = LocalContext.current
     val density = LocalDensity.current
     val focusManager = LocalFocusManager.current
+    var showFilterSheet by remember { mutableStateOf(false) }
 
     val historyPrefs = remember(context.applicationContext) {
         context.applicationContext.getSharedPreferences("search_history", Context.MODE_PRIVATE)
@@ -2021,11 +2086,22 @@ private fun SearchScreen(
     }
 
     val cleanTerm = query.trim()
+    val hasActiveRequest = cleanTerm.isNotEmpty() || search.hasFilters
+    val filter = SearchFilter(
+        query = cleanTerm,
+        genre = search.genre,
+        format = search.format,
+        status = search.status,
+        season = search.season,
+        seasonYear = search.seasonYear?.toUShort(),
+        sort = search.sort,
+    )
+    val requestKey = "${cleanTerm}|${search.genre}|${search.format}|${search.status}|${search.season}|${search.seasonYear}|${search.sort}"
 
-    // Stably debounced search for page 1; clears cleanly on blank/whitespace-only input.
-    LaunchedEffect(cleanTerm, search.retry) {
-        if (cleanTerm.isEmpty()) {
-            search.activeTerm = ""
+    // Stably debounced search for page 1; clears cleanly when query and filters are empty.
+    LaunchedEffect(requestKey, search.retry) {
+        if (!hasActiveRequest) {
+            search.activeKey = ""
             search.rows = emptyList()
             search.page = 1
             search.completedPage = 0
@@ -2036,12 +2112,12 @@ private fun SearchScreen(
             search.appendFailed = false
             return@LaunchedEffect
         }
-        val termChanged = cleanTerm != search.activeTerm
-        if (!termChanged && search.completedPage >= 1 && !search.failed) {
+        val keyChanged = requestKey != search.activeKey
+        if (!keyChanged && search.completedPage >= 1 && !search.failed) {
             return@LaunchedEffect
         }
-        if (termChanged) {
-            search.activeTerm = cleanTerm
+        if (keyChanged) {
+            search.activeKey = requestKey
             search.rows = emptyList()
             search.page = 1
             search.completedPage = 0
@@ -2051,8 +2127,8 @@ private fun SearchScreen(
         }
         search.failed = false
         search.loading = true
-        delay(300)
-        val result = catalogCall { searchAnime(cleanTerm, 1u) }
+        if (cleanTerm.isNotEmpty()) delay(280)
+        val result = catalogCall { searchAnimeFiltered(filter, 1u) }
         if (result == null) {
             search.failed = true
         } else {
@@ -2065,15 +2141,15 @@ private fun SearchScreen(
 
     // Pagination effect for page > 1 with isolated append error state.
     val requestedPage = search.page
-    LaunchedEffect(cleanTerm, requestedPage, search.retry) {
-        if (cleanTerm != search.activeTerm || requestedPage <= 1 || requestedPage != search.page ||
+    LaunchedEffect(requestKey, requestedPage, search.retry) {
+        if (requestKey != search.activeKey || requestedPage <= 1 || requestedPage != search.page ||
             search.completedPage != requestedPage - 1 || !search.hasMore
         ) {
             return@LaunchedEffect
         }
         search.appendFailed = false
         search.appending = true
-        val result = catalogCall { searchAnime(cleanTerm, requestedPage.toUInt()) }
+        val result = catalogCall { searchAnimeFiltered(filter, requestedPage.toUInt()) }
         if (result == null) {
             search.appendFailed = true
         } else {
@@ -2086,14 +2162,14 @@ private fun SearchScreen(
 
     HintDuringScroll(list)
     val thumbPx = with(density) { 60.dp.roundToPx() }
-    val exploring = cleanTerm.isEmpty()
+    val exploring = !hasActiveRequest
     val entries = when {
         exploring -> remember(exploration) { exploration.distinctBy { it.id } }
-        cleanTerm == search.activeTerm -> search.rows
+        requestKey == search.activeKey -> search.rows
         else -> emptyList()
     }
     var solidHeaderHeightPx by remember { mutableIntStateOf(0) }
-    val headerBottomInset = with(density) { solidHeaderHeightPx.toDp() } + 8.dp
+    val headerBottomInset = with(density) { solidHeaderHeightPx.toDp() }
     val searchHazeState = rememberHazeState()
     val blurStyle = rememberStillSurfaceBlurStyle(
         blurSupported = isHazeBlurSupported(blur && themeConfig.blurEnabled),
@@ -2112,8 +2188,13 @@ private fun SearchScreen(
         ) {
             item("heading") {
                 StillSectionHeader(
-                    if (exploring) "Explore anime" else "Search results",
-                    Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                    when {
+                        exploring -> "Explore anime"
+                        cleanTerm.isEmpty() && search.genre != null -> "${search.genre} anime"
+                        cleanTerm.isEmpty() -> "Filtered anime"
+                        else -> "Search results"
+                    },
+                    Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 8.dp),
                 )
             }
             itemsIndexed(entries, key = { _, it -> it.id.toLong() }, contentType = { _, _ -> "result" }) { index, entry ->
@@ -2232,17 +2313,30 @@ private fun SearchScreen(
                     .displayCutoutPadding()
                     .padding(bottom = 8.dp),
             ) {
-                BasicText(
-                    "Search",
-                    Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
-                    style = TextStyle(
-                        fontFamily = StillTitleFont,
-                        color = palette.ink,
-                        fontSize = 32.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        letterSpacing = (-1.6).sp,
-                    ),
-                )
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    BasicText(
+                        "Search",
+                        style = TextStyle(
+                            fontFamily = StillTitleFont,
+                            color = palette.ink,
+                            fontSize = 32.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            letterSpacing = (-1.6).sp,
+                        ),
+                    )
+                    val activeCount = search.activeFilterCount
+                    StillChip(
+                        label = if (activeCount > 0) "Filters ($activeCount)" else "Filters",
+                        selected = activeCount > 0,
+                        onClick = { showFilterSheet = true },
+                    )
+                }
                 SearchField(
                     value = query,
                     change = onQuery,
@@ -2251,11 +2345,62 @@ private fun SearchScreen(
                         focusManager.clearFocus()
                     },
                 )
+                val genres = remember {
+                    listOf("All", "Action", "Adventure", "Comedy", "Drama", "Fantasy", "Romance", "Mystery", "Sci-Fi", "Slice of Life", "Supernatural", "Thriller", "Sports")
+                }
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    items(genres, key = { it }) { genre ->
+                        val isAll = genre == "All"
+                        val selected = if (isAll) search.genre == null else search.genre.equals(genre, ignoreCase = true)
+                        StillChip(
+                            label = genre,
+                            selected = selected,
+                            onClick = { search.genre = if (isAll) null else if (selected) null else genre },
+                        )
+                    }
+                }
+                if (search.hasFilters) {
+                    val summaryParts = listOfNotNull(
+                        search.genre,
+                        search.format?.replace('_', ' '),
+                        search.status?.replace('_', ' ')?.lowercase()?.replaceFirstChar { it.titlecase() },
+                        search.season?.lowercase()?.replaceFirstChar { it.titlecase() },
+                        search.seasonYear?.toString(),
+                        search.sort?.let {
+                            when (it) {
+                                "POPULARITY_DESC" -> "Popular"
+                                "SCORE_DESC" -> "Top Rated"
+                                "TRENDING_DESC" -> "Trending"
+                                "START_DATE_DESC" -> "Newest"
+                                else -> null
+                            }
+                        },
+                    )
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(start = 16.dp, end = 8.dp, top = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        BasicText(
+                            summaryParts.joinToString(" · "),
+                            modifier = Modifier.weight(1f),
+                            style = StillTextStyles.description.copy(color = palette.accent, fontSize = 12.sp, fontWeight = FontWeight.Medium),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Action("Reset") { search.resetFilters() }
+                    }
+                }
                 if (exploring && recentSearches.isNotEmpty()) {
                     Row(
                         Modifier
                             .fillMaxWidth()
-                            .padding(start = 16.dp, end = 8.dp, top = 8.dp),
+                            .padding(start = 16.dp, end = 8.dp, top = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
@@ -2284,7 +2429,7 @@ private fun SearchScreen(
             Box(
                 Modifier
                     .fillMaxWidth()
-                    .height(12.dp)
+                    .height(10.dp)
                     .background(
                         Brush.verticalGradient(
                             0f to palette.background.copy(alpha = 0.65f),
@@ -2292,6 +2437,107 @@ private fun SearchScreen(
                         ),
                     ),
             )
+        }
+
+        if (showFilterSheet) {
+            SearchFilterSheet(
+                search = search,
+                onDismiss = { showFilterSheet = false },
+            )
+        }
+    }
+}
+
+@Composable
+private fun SearchFilterSheet(
+    search: CatalogSearch,
+    onDismiss: () -> Unit,
+) {
+    val formats = remember { listOf("TV" to "TV", "MOVIE" to "Movie", "OVA" to "OVA", "ONA" to "ONA", "SPECIAL" to "Special") }
+    val statuses = remember { listOf("RELEASING" to "Airing", "FINISHED" to "Finished", "NOT_YET_RELEASED" to "Upcoming") }
+    val seasons = remember { listOf("WINTER" to "Winter", "SPRING" to "Spring", "SUMMER" to "Summer", "FALL" to "Fall") }
+    val years = remember {
+        val current = LocalDate.now().year + 1
+        (current downTo (current - 9)).toList()
+    }
+    val sorts = remember {
+        listOf(
+            "POPULARITY_DESC" to "Popular",
+            "SCORE_DESC" to "Top Rated",
+            "TRENDING_DESC" to "Trending",
+            "START_DATE_DESC" to "Newest",
+        )
+    }
+
+    StillSheet(
+        onDismiss = onDismiss,
+        eyebrow = "Search",
+        title = "Filters",
+        scrollableContent = true,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Label("Sort by", size = 13, muted = true, weight = FontWeight.SemiBold)
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(sorts, key = { it.first }) { (key, label) ->
+                    val selected = search.sort == key
+                    StillChip(label = label, selected = selected, onClick = { search.sort = if (selected) null else key })
+                }
+            }
+
+            Label("Format", size = 13, muted = true, weight = FontWeight.SemiBold)
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(formats, key = { it.first }) { (key, label) ->
+                    val selected = search.format == key
+                    StillChip(label = label, selected = selected, onClick = { search.format = if (selected) null else key })
+                }
+            }
+
+            Label("Status", size = 13, muted = true, weight = FontWeight.SemiBold)
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(statuses, key = { it.first }) { (key, label) ->
+                    val selected = search.status == key
+                    StillChip(label = label, selected = selected, onClick = { search.status = if (selected) null else key })
+                }
+            }
+
+            Label("Season", size = 13, muted = true, weight = FontWeight.SemiBold)
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(seasons, key = { it.first }) { (key, label) ->
+                    val selected = search.season == key
+                    StillChip(label = label, selected = selected, onClick = { search.season = if (selected) null else key })
+                }
+            }
+
+            Label("Year", size = 13, muted = true, weight = FontWeight.SemiBold)
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(years, key = { it }) { year ->
+                    val selected = search.seasonYear == year
+                    StillChip(label = year.toString(), selected = selected, onClick = { search.seasonYear = if (selected) null else year })
+                }
+            }
+
+            Row(
+                Modifier.fillMaxWidth().padding(top = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Box(Modifier.weight(1f)) {
+                    StillChip(
+                        label = "Reset all",
+                        selected = false,
+                        onClick = { search.resetFilters() },
+                    )
+                }
+                StillChip(
+                    label = "Apply",
+                    selected = true,
+                    onClick = onDismiss,
+                )
+            }
         }
     }
 }

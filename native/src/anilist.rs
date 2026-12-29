@@ -555,6 +555,206 @@ pub async fn load_discovery(season: Season, year: u16) -> Result<Discovery, Cata
     graphql(discovery_request(season, year), true).await
 }
 
+const DISCOVERY_EXTRA_QUERY: &str = r#"
+query DiscoveryExtra {
+  recentlyReleased: Page(page: 1, perPage: 20) {
+    media(type: ANIME, isAdult: false, status: RELEASING, sort: [UPDATED_AT_DESC]) {
+      ...AnimeSummary
+    }
+  }
+  popular: Page(page: 1, perPage: 20) {
+    media(type: ANIME, isAdult: false, sort: [POPULARITY_DESC]) {
+      ...AnimeSummary
+    }
+  }
+  upcoming: Page(page: 1, perPage: 20) {
+    media(type: ANIME, isAdult: false, status: NOT_YET_RELEASED, sort: [POPULARITY_DESC]) {
+      ...AnimeSummary
+    }
+  }
+  topRated: Page(page: 1, perPage: 20) {
+    media(type: ANIME, isAdult: false, sort: [SCORE_DESC]) {
+      ...AnimeSummary
+    }
+  }
+  movies: Page(page: 1, perPage: 20) {
+    media(type: ANIME, isAdult: false, format: MOVIE, sort: [POPULARITY_DESC]) {
+      ...AnimeSummary
+    }
+  }
+}
+fragment AnimeSummary on Media {
+  id
+  title { english romaji native }
+  seasonYear
+  format
+  status
+  duration
+  genres
+  startDate { year month day }
+  averageScore
+  episodes
+  coverImage { medium large extraLarge }
+  bannerImage
+}
+"#;
+
+#[derive(Debug, Deserialize, PartialEq, Eq, uniffi::Record)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveryExtra {
+    pub recently_released: Shelf,
+    pub popular: Shelf,
+    pub upcoming: Shelf,
+    pub top_rated: Shelf,
+    pub movies: Shelf,
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn load_discovery_extra() -> Result<DiscoveryExtra, CatalogError> {
+    graphql(json!({ "query": DISCOVERY_EXTRA_QUERY }), true).await
+}
+
+const FILTERED_SEARCH_QUERY: &str = r#"
+query FilteredSearch(
+  $search: String,
+  $genre: String,
+  $format: MediaFormat,
+  $status: MediaStatus,
+  $season: MediaSeason,
+  $seasonYear: Int,
+  $sort: [MediaSort],
+  $page: Int!
+) {
+  Page(page: $page, perPage: 20) {
+    pageInfo { hasNextPage }
+    media(
+      type: ANIME,
+      isAdult: false,
+      search: $search,
+      genre: $genre,
+      format: $format,
+      status: $status,
+      season: $season,
+      seasonYear: $seasonYear,
+      sort: $sort
+    ) {
+      id title { english romaji native } seasonYear averageScore episodes
+      format status duration genres startDate { year month day }
+      coverImage { medium large extraLarge }
+      bannerImage
+    }
+  }
+}
+"#;
+
+#[derive(Clone, Debug, Default, uniffi::Record)]
+pub struct SearchFilter {
+    pub query: String,
+    pub genre: Option<String>,
+    pub format: Option<String>,
+    pub status: Option<String>,
+    pub season: Option<String>,
+    pub season_year: Option<u16>,
+    pub sort: Option<String>,
+}
+
+fn normalized_opt(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn allowed_format(raw: &str) -> Option<&'static str> {
+    match raw.to_ascii_uppercase().as_str() {
+        "TV" => Some("TV"),
+        "MOVIE" => Some("MOVIE"),
+        "OVA" => Some("OVA"),
+        "ONA" => Some("ONA"),
+        "SPECIAL" => Some("SPECIAL"),
+        _ => None,
+    }
+}
+
+fn allowed_status(raw: &str) -> Option<&'static str> {
+    match raw.to_ascii_uppercase().as_str() {
+        "RELEASING" => Some("RELEASING"),
+        "FINISHED" => Some("FINISHED"),
+        "NOT_YET_RELEASED" => Some("NOT_YET_RELEASED"),
+        "CANCELLED" => Some("CANCELLED"),
+        "HIATUS" => Some("HIATUS"),
+        _ => None,
+    }
+}
+
+fn allowed_season(raw: &str) -> Option<&'static str> {
+    match raw.to_ascii_uppercase().as_str() {
+        "WINTER" => Some("WINTER"),
+        "SPRING" => Some("SPRING"),
+        "SUMMER" => Some("SUMMER"),
+        "FALL" => Some("FALL"),
+        _ => None,
+    }
+}
+
+fn allowed_sort(raw: &str, has_query: bool) -> &'static str {
+    match raw.to_ascii_uppercase().as_str() {
+        "SEARCH_MATCH" if has_query => "SEARCH_MATCH",
+        "POPULARITY_DESC" => "POPULARITY_DESC",
+        "SCORE_DESC" => "SCORE_DESC",
+        "TRENDING_DESC" => "TRENDING_DESC",
+        "START_DATE_DESC" => "START_DATE_DESC",
+        _ => if has_query { "SEARCH_MATCH" } else { "POPULARITY_DESC" },
+    }
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn search_anime_filtered(
+    filter: SearchFilter,
+    page: u32,
+) -> Result<SearchResults, CatalogError> {
+    #[derive(Deserialize)]
+    struct SearchData {
+        #[serde(rename = "Page")]
+        page: SearchResults,
+    }
+    let trimmed_query = filter.query.trim();
+    let has_query = !trimmed_query.is_empty();
+    let mut vars = serde_json::Map::new();
+    vars.insert("page".to_string(), json!(page.max(1)));
+    if has_query {
+        vars.insert("search".to_string(), json!(trimmed_query));
+    }
+    if let Some(genre) = normalized_opt(filter.genre.as_deref()) {
+        vars.insert("genre".to_string(), json!(genre));
+    }
+    if let Some(format) = filter.format.as_deref().and_then(allowed_format) {
+        vars.insert("format".to_string(), json!(format));
+    }
+    if let Some(status) = filter.status.as_deref().and_then(allowed_status) {
+        vars.insert("status".to_string(), json!(status));
+    }
+    if let Some(season) = filter.season.as_deref().and_then(allowed_season) {
+        vars.insert("season".to_string(), json!(season));
+    }
+    if let Some(year) = filter.season_year.filter(|y| (1940..=2035).contains(y)) {
+        vars.insert("seasonYear".to_string(), json!(year));
+    }
+    let sort = allowed_sort(filter.sort.as_deref().unwrap_or(""), has_query);
+    vars.insert("sort".to_string(), json!([sort]));
+
+    let persisted = !has_query && page <= 1;
+    let data: SearchData = graphql(
+        json!({
+            "query": FILTERED_SEARCH_QUERY,
+            "variables": Value::Object(vars),
+        }),
+        persisted,
+    )
+    .await?;
+    Ok(data.page)
+}
+
 #[uniffi::export(async_runtime = "tokio")]
 pub async fn search_anime(query: String, page: u32) -> Result<SearchResults, CatalogError> {
     #[derive(Deserialize)]

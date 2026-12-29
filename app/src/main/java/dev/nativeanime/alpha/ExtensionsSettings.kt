@@ -56,6 +56,8 @@ internal fun ExtensionsSheetContent(highlightedKey: String?) {
     val statusMsg by StillExtensionController.statusMessage.collectAsState()
     val errorMsg by StillExtensionController.errorMessage.collectAsState()
 
+    var selectedTab by remember { mutableStateOf(0) } // 0=Installed, 1=Available, 2=Repositories
+    var showDiagnostics by remember { mutableStateOf(false) }
     var addingRepo by remember { mutableStateOf(false) }
     var repoUrlInput by remember { mutableStateOf("") }
     var trustOnAdd by remember { mutableStateOf(false) }
@@ -63,6 +65,11 @@ internal fun ExtensionsSheetContent(highlightedKey: String?) {
     var settingsDraft by remember { mutableStateOf("{}") }
     var pendingRemoveRepo by remember { mutableStateOf<Pair<String, String>?>(null) }
     var pendingRemoveExt by remember { mutableStateOf<Pair<String, String>?>(null) }
+
+    val notInstalled = remember(available, installed) {
+        val ids = installed.map { it.id }.toSet()
+        available.filter { it.id !in ids }
+    }
 
     LaunchedEffect(Unit) {
         StillExtensionController.refreshState(context)
@@ -85,86 +92,130 @@ internal fun ExtensionsSheetContent(highlightedKey: String?) {
         )
     }
 
-    SettingRowBlock("extensions.runtime", highlightedKey) {
-        Row(
-            Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+    // Connected Material 3 Expressive segmented selector.
+    val tabs = listOf(
+        "Installed (${installed.size})",
+        "Available (${notInstalled.size})",
+        "Repos (${repositories.size})",
+    )
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+        tabs.forEachIndexed { idx, label ->
+            val selected = selectedTab == idx
+            val shape = if (selected) {
+                CircleShape
+            } else {
+                when (idx) {
+                    0 -> RoundedCornerShape(topStart = 20.dp, bottomStart = 20.dp, topEnd = 8.dp, bottomEnd = 8.dp)
+                    tabs.lastIndex -> RoundedCornerShape(topStart = 8.dp, bottomStart = 8.dp, topEnd = 20.dp, bottomEnd = 20.dp)
+                    else -> RoundedCornerShape(8.dp)
+                }
+            }
+            Box(
+                Modifier
+                    .weight(1f)
+                    .heightIn(min = 42.dp)
+                    .clip(shape)
+                    .background(if (selected) palette.accent else palette.surfaceHigh)
+                    .clickable(role = Role.Tab) { selectedTab = idx }
+                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                contentAlignment = Alignment.Center,
+            ) {
                 BasicText(
-                    "Native JS Runtime",
-                    style = TextStyle(color = palette.ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
-                )
-                BasicText(
-                    "QuickJS-NG · Workers ${poolStats.activeWorkers}/${poolStats.effectiveWorkers} (cap ${poolStats.maxWorkers})" +
-                        if (poolStats.throttledForPlayback) " · Throttled" else "",
-                    style = TextStyle(color = palette.muted, fontSize = 12.sp),
+                    label,
+                    style = TextStyle(
+                        fontFamily = StillTitleFont,
+                        color = if (selected) palette.onAccent else palette.ink,
+                        fontSize = 12.sp,
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
+                    ),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
-            StillChip(
-                label = "Clear cache",
-                selected = false,
-                onClick = { scope.launch { StillExtensionController.clearCache(context) } },
-            )
         }
     }
 
-    SettingRowBlock("extensions.installed", highlightedKey) {
-        BasicText(
-            "Installed (${installed.size})",
-            style = TextStyle(color = palette.ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
-        )
-        if (installed.isEmpty()) {
-            BasicText(
-                "No extensions installed. Add a trusted repository below to browse compatible providers.",
-                style = TextStyle(color = palette.muted, fontSize = 12.5.sp),
-            )
-        } else {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                installed.forEachIndexed { index, item ->
-                    InstalledExtensionRow(
-                        item = item,
-                        canMoveUp = index > 0,
-                        canMoveDown = index < installed.lastIndex,
-                        onToggleEnabled = { enabled ->
-                            scope.launch { StillExtensionController.setEnabled(context, item.id, enabled) }
-                        },
-                        onMoveUp = {
-                            val prev = installed[index - 1]
-                            scope.launch {
-                                StillExtensionController.updatePriority(context, item.id, prev.priority)
-                                StillExtensionController.updatePriority(context, prev.id, item.priority)
-                            }
-                        },
-                        onMoveDown = {
-                            val next = installed[index + 1]
-                            scope.launch {
-                                StillExtensionController.updatePriority(context, item.id, next.priority)
-                                StillExtensionController.updatePriority(context, next.id, item.priority)
-                            }
-                        },
-                        onRollback = {
-                            scope.launch { StillExtensionController.rollback(context, item.id) }
-                        },
-                        onSettings = {
-                            editingSettingsFor = item
-                            settingsDraft = item.settingsJson
-                        },
-                        onRemove = {
-                            pendingRemoveExt = item.id to item.name
-                        },
-                    )
+    if (selectedTab == 0) {
+        SettingRowBlock("extensions.installed", highlightedKey) {
+            if (installed.isEmpty()) {
+                StillStatusCard(
+                    title = "No extensions installed",
+                    subtitle = "Switch to Available or add a trusted repository to browse compatible providers.",
+                    actionLabel = "Add repo",
+                    onAction = {
+                        selectedTab = 2
+                        addingRepo = true
+                    },
+                )
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    installed.forEachIndexed { index, item ->
+                        InstalledExtensionRow(
+                            item = item,
+                            canMoveUp = index > 0,
+                            canMoveDown = index < installed.lastIndex,
+                            onToggleEnabled = { enabled ->
+                                scope.launch { StillExtensionController.setEnabled(context, item.id, enabled) }
+                            },
+                            onMoveUp = {
+                                val prev = installed[index - 1]
+                                scope.launch {
+                                    StillExtensionController.updatePriority(context, item.id, prev.priority)
+                                    StillExtensionController.updatePriority(context, prev.id, item.priority)
+                                }
+                            },
+                            onMoveDown = {
+                                val next = installed[index + 1]
+                                scope.launch {
+                                    StillExtensionController.updatePriority(context, item.id, next.priority)
+                                    StillExtensionController.updatePriority(context, next.id, item.priority)
+                                }
+                            },
+                            onRollback = {
+                                scope.launch { StillExtensionController.rollback(context, item.id) }
+                            },
+                            onSettings = {
+                                editingSettingsFor = item
+                                settingsDraft = item.settingsJson
+                            },
+                            onRemove = {
+                                pendingRemoveExt = item.id to item.name
+                            },
+                        )
+                    }
                 }
             }
         }
     }
 
-    val notInstalled = remember(available, installed) {
-        val ids = installed.map { it.id }.toSet()
-        available.filter { it.id !in ids }
+    if (selectedTab == 1 && notInstalled.isEmpty()) {
+        StillStatusCard(
+            title = "All caught up",
+            subtitle = if (repositories.isEmpty()) {
+                "Add a trusted repository first to see available extensions."
+            } else {
+                "Every extension from your repositories is already installed."
+            },
+            actionLabel = if (repositories.isEmpty()) "Add repo" else "Refresh",
+            onAction = {
+                if (repositories.isEmpty()) {
+                    selectedTab = 2
+                    addingRepo = true
+                } else {
+                    scope.launch {
+                        repositories.forEach { StillExtensionController.refreshRepository(context, it.id) }
+                    }
+                }
+            },
+        )
     }
-    if (notInstalled.isNotEmpty()) {
+
+    if (selectedTab == 1 && notInstalled.isNotEmpty()) {
         SettingRowBlock("extensions.available", highlightedKey) {
             BasicText(
                 "Available (${notInstalled.size})",
@@ -215,7 +266,8 @@ internal fun ExtensionsSheetContent(highlightedKey: String?) {
         }
     }
 
-    SettingRowBlock("extensions.repositories", highlightedKey) {
+    if (selectedTab == 2) {
+        SettingRowBlock("extensions.repositories", highlightedKey) {
         Row(
             Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -315,6 +367,54 @@ internal fun ExtensionsSheetContent(highlightedKey: String?) {
                         }
                     }
                 }
+            }
+        }
+        }
+    }
+
+    // Compact expandable runtime diagnostics so normal users aren't overwhelmed.
+    SettingRowBlock("extensions.runtime", highlightedKey) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .clickable(role = Role.Button) { showDiagnostics = !showDiagnostics }
+                .padding(vertical = 2.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            BasicText(
+                "Runtime diagnostics",
+                style = TextStyle(fontFamily = StillTitleFont, color = palette.ink, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold),
+            )
+            BasicText(
+                if (showDiagnostics) "Hide" else "Show",
+                style = TextStyle(color = palette.accent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold),
+            )
+        }
+        AnimatedVisibility(visible = showDiagnostics) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(top = 8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    BasicText(
+                        "QuickJS-NG · SDK v${StillExtensionController.sdkVersion()}",
+                        style = TextStyle(color = palette.ink, fontSize = 12.5.sp, fontWeight = FontWeight.Medium),
+                    )
+                    BasicText(
+                        "Workers ${poolStats.activeWorkers}/${poolStats.effectiveWorkers} (cap ${poolStats.maxWorkers})" +
+                            if (poolStats.throttledForPlayback) " · Throttled" else "",
+                        style = TextStyle(color = palette.muted, fontSize = 11.5.sp),
+                    )
+                }
+                StillChip(
+                    label = "Clear cache",
+                    selected = false,
+                    onClick = { scope.launch { StillExtensionController.clearCache(context) } },
+                )
             }
         }
     }

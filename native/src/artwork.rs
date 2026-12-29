@@ -553,25 +553,121 @@ pub enum TitleLogoResult {
     UnsupportedFormat,
 }
 
+const ANIZIP_API: &str = "https://api.ani.zip/mappings";
+
+#[derive(Deserialize)]
+struct AniZipResponse {
+    #[serde(default)]
+    images: Vec<AniZipImage>,
+}
+
+#[derive(Deserialize)]
+struct AniZipImage {
+    #[serde(rename = "coverType", default)]
+    cover_type: String,
+    #[serde(default)]
+    url: String,
+}
+
+fn valid_anizip_logo_url(raw: &str) -> Option<(u8, String)> {
+    let url = raw.trim();
+    if !url.starts_with("https://") {
+        return None;
+    }
+    let path = url.split('?').next().unwrap_or(url).to_ascii_lowercase();
+    let priority = if path.ends_with(".svg") {
+        0
+    } else if path.ends_with(".png") {
+        1
+    } else if path.ends_with(".webp") {
+        2
+    } else {
+        return None;
+    };
+    Some((priority, url.to_string()))
+}
+
+async fn fetch_anizip_title_logo(anilist_id: u32) -> Result<TitleLogoResult, CatalogError> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(6))
+        .user_agent("Still/1.0 (+https://github.com/frmewtwo/Native-Anime-Android)")
+        .build()
+        .map_err(|_| CatalogError::Unavailable)?;
+    let url = format!("{ANIZIP_API}?anilist_id={anilist_id}");
+    let response = client.get(&url).send().await.map_err(|err| {
+        if err.is_connect() || err.is_timeout() {
+            CatalogError::Offline
+        } else {
+            CatalogError::Unavailable
+        }
+    })?;
+    let status = response.status();
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return Err(CatalogError::RateLimited);
+    }
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Ok(TitleLogoResult::Unmatched);
+    }
+    if !status.is_success() {
+        return Err(CatalogError::Unavailable);
+    }
+    let payload: AniZipResponse = response
+        .json()
+        .await
+        .map_err(|_| CatalogError::InvalidResponse)?;
+    let best = payload
+        .images
+        .iter()
+        .filter(|img| img.cover_type.eq_ignore_ascii_case("clearlogo"))
+        .filter_map(|img| valid_anizip_logo_url(&img.url))
+        .min_by_key(|(priority, _)| *priority)
+        .map(|(_, url)| url);
+    match best {
+        Some(url) => Ok(TitleLogoResult::Available { url }),
+        None => Ok(TitleLogoResult::Missing),
+    }
+}
+
 #[uniffi::export(async_runtime = "tokio")]
 pub async fn load_title_logo(
     anilist_id: u32,
     read_token: String,
     credential_scope: String,
 ) -> Result<TitleLogoResult, CatalogError> {
+    let anizip_key = format!("anizip:title-logo:v1:{anilist_id}");
+    let _anizip_req = cache::request(&anizip_key).await;
+    let anizip_result = if let Some((hit, _)) = cache::get::<TitleLogoResult>(&anizip_key).await {
+        Ok(hit)
+    } else {
+        match fetch_anizip_title_logo(anilist_id).await {
+            Ok(result) => {
+                let ttl = match &result {
+                    TitleLogoResult::Available { .. } => Duration::from_secs(7 * 24 * 3600),
+                    _ => Duration::from_secs(1800),
+                };
+                cache::put(&anizip_key, result.clone(), ttl).await;
+                Ok(result)
+            }
+            Err(err) => Err(err),
+        }
+    };
+
+    if let Ok(TitleLogoResult::Available { url }) = anizip_result {
+        return Ok(TitleLogoResult::Available { url });
+    }
+
     let token = read_token.trim();
-    if token.is_empty() {
-        return Ok(TitleLogoResult::Missing);
-    }
     let scope = credential_scope;
-    if scope.is_empty()
-        || scope.len() > 64
-        || !scope
+    let valid_scope = !scope.is_empty()
+        && scope.len() <= 64
+        && scope
             .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || c == b'-')
-    {
-        return Err(CatalogError::InvalidResponse);
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-');
+
+    if token.is_empty() || !valid_scope {
+        return anizip_result;
     }
+
     let key = format!("{}:title-logo:v1", artwork_key(API, &scope, anilist_id));
     let _request = cache::request(&key).await;
     if let Some((hit, _)) = cache::get::<TitleLogoResult>(&key).await {
