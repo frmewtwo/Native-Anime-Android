@@ -44,9 +44,11 @@ with ZipFile(apk) as archive, TemporaryDirectory() as tmp:
     required = {"libnative_anime_core.so", "libjnidispatch.so"}
     if not skip_mpv:
         assert archive.getinfo("assets/mpv/subfont.ttf").file_size > 0, "Missing MPV subtitle font"
+        assert archive.getinfo("assets/mpv/cacert.pem").file_size > 0, "Missing MPV CA bundle"
+        assert "libmpv_still.so" not in names, "Legacy libmpv_still.so must not be packaged"
         required |= {
             "libmpv.so",
-            "libmpv_still.so",
+            "libplayer.so",
             "libc++_shared.so",
             "libavcodec.so",
             "libavdevice.so",

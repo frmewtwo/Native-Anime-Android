@@ -309,17 +309,17 @@ class PlaybackHotfixTest {
 
     @Test
     fun mpvEventIdsMatchLibmpvClientHeader() {
-        assertEquals(0, MpvPlayerTransport.MPV_EVENT_NONE)
-        assertEquals(1, MpvPlayerTransport.MPV_EVENT_SHUTDOWN)
-        assertEquals(2, MpvPlayerTransport.MPV_EVENT_LOG_MESSAGE)
-        assertEquals(6, MpvPlayerTransport.MPV_EVENT_START_FILE)
-        assertEquals(7, MpvPlayerTransport.MPV_EVENT_END_FILE)
-        assertEquals(8, MpvPlayerTransport.MPV_EVENT_FILE_LOADED)
-        assertEquals(17, MpvPlayerTransport.MPV_EVENT_VIDEO_RECONFIG)
-        assertEquals(18, MpvPlayerTransport.MPV_EVENT_AUDIO_RECONFIG)
-        assertEquals(20, MpvPlayerTransport.MPV_EVENT_SEEK)
-        assertEquals(21, MpvPlayerTransport.MPV_EVENT_PLAYBACK_RESTART)
-        assertEquals(22, MpvPlayerTransport.MPV_EVENT_PROPERTY_CHANGE)
+        assertEquals(0, `is`.xyz.mpv.MPV.mpvEvent.MPV_EVENT_NONE)
+        assertEquals(1, `is`.xyz.mpv.MPV.mpvEvent.MPV_EVENT_SHUTDOWN)
+        assertEquals(2, `is`.xyz.mpv.MPV.mpvEvent.MPV_EVENT_LOG_MESSAGE)
+        assertEquals(6, `is`.xyz.mpv.MPV.mpvEvent.MPV_EVENT_START_FILE)
+        assertEquals(7, `is`.xyz.mpv.MPV.mpvEvent.MPV_EVENT_END_FILE)
+        assertEquals(8, `is`.xyz.mpv.MPV.mpvEvent.MPV_EVENT_FILE_LOADED)
+        assertEquals(17, `is`.xyz.mpv.MPV.mpvEvent.MPV_EVENT_VIDEO_RECONFIG)
+        assertEquals(18, `is`.xyz.mpv.MPV.mpvEvent.MPV_EVENT_AUDIO_RECONFIG)
+        assertEquals(20, `is`.xyz.mpv.MPV.mpvEvent.MPV_EVENT_SEEK)
+        assertEquals(21, `is`.xyz.mpv.MPV.mpvEvent.MPV_EVENT_PLAYBACK_RESTART)
+        assertEquals(22, `is`.xyz.mpv.MPV.mpvEvent.MPV_EVENT_PROPERTY_CHANGE)
     }
 
     @Test

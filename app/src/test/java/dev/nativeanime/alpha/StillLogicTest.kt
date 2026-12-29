@@ -101,7 +101,7 @@ class StillLogicTest {
         // AMOLED true black surface hierarchy
         val amoled = generateStillPalette(StillThemeConfig(mode = StillThemeMode.Amoled), systemDark = false)
         assertEquals(Color(0xFF000000), amoled.background)
-        assertEquals(Color(0xFF0B0E10), amoled.surface)
+        assertEquals(Color(0xFF0E1215), amoled.surface)
         assertTrue(amoled.isDark)
 
         // Light mode crisp surfaces + deep teal mint + high-contrast ink

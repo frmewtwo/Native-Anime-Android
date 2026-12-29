@@ -143,6 +143,29 @@ private enum class PlayerSheetRoute {
     Fit,
 }
 
+internal data class SymmetricalHudInsets(
+    val horizontalDp: Dp,
+    val topDp: Dp,
+    val bottomDp: Dp,
+)
+
+/**
+ * Computes symmetrical horizontal safe-area margins for landscape player chrome so header,
+ * timeline, bottom docks, and central transport cluster share the exact same centerline
+ * even on devices with an asymmetric camera cutout.
+ */
+internal fun computeSymmetricalLandscapeHudInsets(
+    leftInsetDp: Dp,
+    rightInsetDp: Dp,
+    topInsetDp: Dp,
+    bottomInsetDp: Dp,
+    baseEdgePaddingDp: Dp,
+): SymmetricalHudInsets = SymmetricalHudInsets(
+    horizontalDp = maxOf(leftInsetDp.coerceAtLeast(0.dp), rightInsetDp.coerceAtLeast(0.dp)) + baseEdgePaddingDp.coerceAtLeast(0.dp),
+    topDp = topInsetDp.coerceAtLeast(0.dp),
+    bottomDp = bottomInsetDp.coerceAtLeast(0.dp),
+)
+
 @OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 internal fun PlayerControlsOverlay(
@@ -673,10 +696,11 @@ internal fun PlayerControlsOverlay(
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     Box(
-                        modifier = Modifier.alpha(if (snapshot.seekable) 1f else 0.35f),
+                        modifier = Modifier.size(54.dp).alpha(if (snapshot.seekable) 1f else 0.35f),
+                        contentAlignment = Alignment.Center,
                     ) {
                         SeekStepButton(
                             label = "-${safeSeekSec}s",
@@ -743,7 +767,8 @@ internal fun PlayerControlsOverlay(
                     }
 
                     Box(
-                        modifier = Modifier.alpha(if (snapshot.seekable) 1f else 0.35f),
+                        modifier = Modifier.size(54.dp).alpha(if (snapshot.seekable) 1f else 0.35f),
+                        contentAlignment = Alignment.Center,
                     ) {
                         SeekStepButton(
                             label = "+${safeSeekSec}s",
@@ -1444,6 +1469,7 @@ private fun PlayerTimeline(
             BasicText(
                 text = formatPlayerTime(displayedMs),
                 modifier = Modifier
+                    .widthIn(min = 42.dp)
                     .onSizeChanged { leftTimeWidthPx = it.width }
                     .clearAndSetSemantics {
                         contentDescription = "Playback position " + formatPlayerTime(displayedMs)
@@ -2148,7 +2174,11 @@ internal fun SubtitleStudioControls(style: SubtitleStyleConfig, onChange: (Subti
             StudioPanel(0, 1) {
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     SubtitleStudioPreset.entries.forEach { preset ->
-                        val applied = preset.style.copy(autoPairForcedSigns = style.autoPairForcedSigns, delayMs = style.delayMs)
+                        val applied = preset.style.copy(
+                            autoPairForcedSigns = style.autoPairForcedSigns,
+                            autoSelectAssSubtitles = style.autoSelectAssSubtitles,
+                            delayMs = style.delayMs,
+                        )
                         SheetPillButton(preset.label, selected = style == applied) { onChange(applied) }
                     }
                 }
@@ -2204,23 +2234,34 @@ internal fun SubtitleStudioControls(style: SubtitleStyleConfig, onChange: (Subti
 
         StudioSection("Tracks & synchronization") {
             Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                StudioPanel(0, 3) {
+                StudioPanel(0, 4) {
                     StillSwitchRow(
-                        "Auto-pair forced signs", checked = style.autoPairForcedSigns,
+                        "Auto-select ASS subtitles",
+                        checked = style.autoSelectAssSubtitles,
+                        subtitle = "Automatically select ASS/SSA subtitle tracks when available.",
+                        grouped = true,
+                        onCheckedChange = { onChange(style.copy(autoSelectAssSubtitles = it)) },
+                    )
+                }
+                StudioPanel(1, 4) {
+                    StillSwitchRow(
+                        "Override ASS styles",
+                        checked = style.overrideAssStyles,
+                        subtitle = "Apply Subtitle Studio styling over authored ASS styles.",
+                        grouped = true,
+                        onCheckedChange = { onChange(style.copy(overrideAssStyles = it)) },
+                    )
+                }
+                StudioPanel(2, 4) {
+                    StillSwitchRow(
+                        "Auto-pair forced signs",
+                        checked = style.autoPairForcedSigns,
                         subtitle = "Pairs signs with dialogue in Spyou-MPV",
                         grouped = true,
                         onCheckedChange = { onChange(style.copy(autoPairForcedSigns = it)) },
                     )
                 }
-                StudioPanel(1, 3) {
-                    StillSwitchRow(
-                        "Override ASS styles",
-                        checked = style.overrideAssStyles,
-                        grouped = true,
-                        onCheckedChange = { onChange(style.copy(overrideAssStyles = it)) },
-                    )
-                }
-                StudioPanel(2, 3) {
+                StudioPanel(3, 4) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
                             BasicText("Delay", style = TextStyle(fontFamily = StillTitleFont, color = palette.ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold))

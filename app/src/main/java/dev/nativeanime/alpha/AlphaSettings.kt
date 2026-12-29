@@ -1049,7 +1049,7 @@ private fun WatchingSheetContent(
                 when (it) {
                     PlayerEnginePreference.Auto -> "Auto"
                     PlayerEnginePreference.Media3 -> "Media3"
-                    PlayerEnginePreference.LibMpv -> "libmpv"
+                    PlayerEnginePreference.LibMpv -> "Spyou-MPV"
                 }
             },
             onSelect = { store.setEnginePreference(it) },

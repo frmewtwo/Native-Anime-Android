@@ -28,6 +28,8 @@ internal data class PlayerTrackOption(
     val selected: Boolean,
     val subtitleRole: SubtitleTrackRole = SubtitleTrackRole.Standard,
     val isDefault: Boolean = false,
+    val mimeType: String? = null,
+    val isAss: Boolean = false,
 )
 
 internal enum class PlayerPlaybackState {

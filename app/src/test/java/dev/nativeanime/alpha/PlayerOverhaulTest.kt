@@ -1,0 +1,157 @@
+package dev.nativeanime.alpha
+
+import androidx.compose.ui.unit.dp
+import androidx.media3.common.MimeTypes
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class PlayerOverhaulTest {
+
+    @Test
+    fun symmetricalLandscapeHudInsetsEliminateCutoutCenterDrift() {
+        // Reproduces 1536x691 phone with asymmetric 68px (~26dp) left camera cutout and 0px right cutout.
+        val insets = computeSymmetricalLandscapeHudInsets(
+            leftInsetDp = 26.dp,
+            rightInsetDp = 0.dp,
+            topInsetDp = 0.dp,
+            bottomInsetDp = 12.dp,
+            baseEdgePaddingDp = 16.dp,
+        )
+        assertEquals(42.dp, insets.horizontalDp)
+        assertEquals(0.dp, insets.topDp)
+        assertEquals(12.dp, insets.bottomDp)
+
+        val stageWidthDp = 580.dp
+        val hudCenterDp = (insets.horizontalDp + (stageWidthDp - insets.horizontalDp)) / 2f
+        val videoCenterDp = stageWidthDp / 2f
+        assertEquals(videoCenterDp.value, hudCenterDp.value, 0.001f)
+    }
+
+    @Test
+    fun symmetricalLandscapeHudInsetsHandleBothRotationsEqually() {
+        val rot90 = computeSymmetricalLandscapeHudInsets(32.dp, 0.dp, 0.dp, 10.dp, 16.dp)
+        val rot270 = computeSymmetricalLandscapeHudInsets(0.dp, 32.dp, 0.dp, 10.dp, 16.dp)
+        assertEquals(rot90, rot270)
+    }
+
+    @Test
+    fun engineLabelsUseSpyouMpv() {
+        assertEquals("Spyou-MPV", PlayerEnginePreference.LibMpv.label)
+        assertEquals("Spyou-MPV", PlayerEngineKind.LibMpv.label)
+    }
+
+    @Test
+    fun subtitleDefaultsDisableAutoAssAndAssStyleOverrides() {
+        val defaults = SubtitleStyleConfig()
+        assertFalse(defaults.autoSelectAssSubtitles)
+        assertFalse(defaults.overrideAssStyles)
+        assertFalse(defaults.autoPairForcedSigns)
+    }
+
+    @Test
+    fun detectsAssAndSsaFormatsIncludingWrappedMedia3Cues() {
+        assertTrue(SubtitlePolicy.isAssOrSsaFormat(mimeType = MimeTypes.TEXT_SSA))
+        assertTrue(SubtitlePolicy.isAssOrSsaFormat(mimeType = MimeTypes.APPLICATION_MEDIA3_CUES, codecs = MimeTypes.TEXT_SSA))
+        assertTrue(SubtitlePolicy.isAssOrSsaFormat(codecs = "ass"))
+        assertTrue(SubtitlePolicy.isAssOrSsaFormat(codecs = "ssa"))
+        assertTrue(SubtitlePolicy.isAssOrSsaFormat(declaredFormat = "application/x-substation-alpha"))
+        assertTrue(SubtitlePolicy.isAssOrSsaFormat(uriPath = "/subs/ep1.ass"))
+        assertTrue(SubtitlePolicy.isAssOrSsaFormat(uriPath = "/subs/ep1.ssa?token=abc"))
+        assertFalse(SubtitlePolicy.isAssOrSsaFormat(mimeType = MimeTypes.TEXT_VTT))
+        assertFalse(SubtitlePolicy.isAssOrSsaFormat(mimeType = MimeTypes.APPLICATION_SUBRIP))
+        assertFalse(SubtitlePolicy.isAssOrSsaFormat(uriPath = "/subs/ep1.vtt"))
+    }
+
+    @Test
+    fun autoSelectAssFalseSkipsAssEvenWhenOnlyOrDefaultTrack() {
+        val assOnly = listOf(
+            PlayerTrackOption(
+                id = "Text:1",
+                kind = PlayerTrackKind.Text,
+                label = "English",
+                language = "en",
+                selected = false,
+                isDefault = true,
+                mimeType = MimeTypes.TEXT_SSA,
+                isAss = true,
+            ),
+        )
+        assertNull(
+            SubtitlePolicy.selectPreferredTrackOption(
+                tracks = assOnly,
+                preferredLanguage = "en:standard",
+                textDisabled = false,
+                autoSelectAss = false,
+            ),
+        )
+        assertNotNull(
+            SubtitlePolicy.selectPreferredTrackOption(
+                tracks = assOnly,
+                preferredLanguage = "en:standard",
+                textDisabled = false,
+                autoSelectAss = true,
+            ),
+        )
+    }
+
+    @Test
+    fun mixedTracksPickSrtOrVttOverDefaultAssWhenAutoAssDisabled() {
+        val mixed = listOf(
+            PlayerTrackOption(
+                id = "Text:1",
+                kind = PlayerTrackKind.Text,
+                label = "English (ASS)",
+                language = "en",
+                selected = false,
+                isDefault = true,
+                mimeType = MimeTypes.TEXT_SSA,
+                isAss = true,
+            ),
+            PlayerTrackOption(
+                id = "Text:2",
+                kind = PlayerTrackKind.Text,
+                label = "English (VTT)",
+                language = "en",
+                selected = false,
+                isDefault = false,
+                mimeType = MimeTypes.TEXT_VTT,
+                isAss = false,
+            ),
+        )
+        val chosen = SubtitlePolicy.selectPreferredTrackOption(
+            tracks = mixed,
+            preferredLanguage = null,
+            textDisabled = false,
+            autoSelectAss = false,
+        )
+        assertEquals("Text:2", chosen?.id)
+    }
+
+    @Test
+    fun forcedSignsPairingRespectsAutoSelectAss() {
+        val primary = PlayerTrackOption(
+            id = "Text:1",
+            kind = PlayerTrackKind.Text,
+            label = "English",
+            language = "en",
+            selected = true,
+            subtitleRole = SubtitleTrackRole.Standard,
+            isAss = false,
+        )
+        val assSigns = PlayerTrackOption(
+            id = "Text:2",
+            kind = PlayerTrackKind.Text,
+            label = "English Signs & Songs",
+            language = "en",
+            selected = false,
+            subtitleRole = SubtitleTrackRole.SignsAndSongs,
+            isAss = true,
+        )
+        assertNull(SubtitlePolicy.secondaryTrack(primary, listOf(primary, assSigns), autoSelectAss = false))
+        assertEquals("Text:2", SubtitlePolicy.secondaryTrack(primary, listOf(primary, assSigns), autoSelectAss = true)?.id)
+    }
+}

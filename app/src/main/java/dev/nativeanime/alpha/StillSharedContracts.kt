@@ -138,7 +138,7 @@ internal val LocalStillHapticsEnabled = staticCompositionLocalOf { true }
 internal enum class PlayerEnginePreference(val key: String, val label: String) {
     Auto("auto", "Auto (Media3 first)"),
     Media3("media3", "Media3 ExoPlayer"),
-    LibMpv("libmpv", "Native libmpv"),
+    LibMpv("libmpv", "Spyou-MPV"),
 }
 
 internal enum class SubtitleSizePreset(
@@ -184,7 +184,8 @@ internal data class SubtitleStyleConfig(
     val boxOpacity: Float = if (edge == SubtitleEdgePreset.BackgroundBox) 0.6f else 0f,
     val bottomMargin: Float = 0.06f,
     val autoPairForcedSigns: Boolean = false,
-    val overrideAssStyles: Boolean = true,
+    val overrideAssStyles: Boolean = false,
+    val autoSelectAssSubtitles: Boolean = false,
     val delayMs: Int = 0,
 ) {
     val backgroundArgb: Int get() = (boxOpacity * 255f).toInt().coerceIn(0, 255) shl 24

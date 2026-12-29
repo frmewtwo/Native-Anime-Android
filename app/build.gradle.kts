@@ -94,6 +94,7 @@ dependencies {
     implementation(libs.coil.svg)
     implementation(libs.haze)
     implementation(libs.haze.blur)
+    implementation(files(layout.buildDirectory.file("generated/native/libs/mpv-android-lib.jar")))
     implementation(libs.jna) {
         artifact {
             type = "aar"

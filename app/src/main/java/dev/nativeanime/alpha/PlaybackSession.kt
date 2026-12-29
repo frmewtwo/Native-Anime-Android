@@ -770,6 +770,7 @@ internal class PlaybackSession(
                     if (generation != loadGeneration) return@launch
                     trace.mark("mpv-engine-prepare")
                     mpvTransport.loadMedia(
+                        context = context,
                         uri = resolvedUri,
                         headers = resolvedEpisode.headers,
                         subtitles = subtitles,
@@ -1007,7 +1008,9 @@ internal class PlaybackSession(
                     override fun onTracksChanged(currentTracks: Tracks) {
                         if (media3Player === engine) {
                             media3Transport.updateTracks(currentTracks)
-                            media3Transport.applyPreferredSubtitleRole()
+                            media3Transport.applyPreferredSubtitleRole(
+                                autoSelectAss = playbackPrefs.subtitleStyle.autoSelectAssSubtitles,
+                            )
                         }
                     }
 

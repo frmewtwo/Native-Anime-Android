@@ -172,20 +172,60 @@ internal object SubtitlePolicy {
         return ParsedSubtitlePreference(language = lang, role = role, disabled = false)
     }
 
-    fun secondaryTrack(primary: PlayerTrackOption?, tracks: List<PlayerTrackOption>): PlayerTrackOption? {
+    fun isAssOrSsaFormat(
+        mimeType: String? = null,
+        codecs: String? = null,
+        declaredFormat: String? = null,
+        uriPath: String? = null,
+    ): Boolean {
+        val candidates = listOfNotNull(mimeType, codecs, declaredFormat)
+        for (raw in candidates) {
+            val lower = raw.trim().lowercase(Locale.US)
+            if (lower.isEmpty()) continue
+            if (lower == MimeTypes.TEXT_SSA ||
+                lower == "text/x-ass" ||
+                lower == "text/ass" ||
+                lower == "text/ssa" ||
+                lower == "ass" ||
+                lower == "ssa" ||
+                lower == "application/x-ass" ||
+                lower == "application/x-ssa" ||
+                lower == "application/x-substation-alpha" ||
+                lower == "substation" ||
+                lower.contains("x-ssa") ||
+                lower.contains("x-ass") ||
+                lower.contains("substation")
+            ) {
+                return true
+            }
+        }
+        return mimeFromUriPath(uriPath) == MimeTypes.TEXT_SSA
+    }
+
+    fun secondaryTrack(
+        primary: PlayerTrackOption?,
+        tracks: List<PlayerTrackOption>,
+        autoSelectAss: Boolean = false,
+    ): PlayerTrackOption? {
         if (primary?.subtitleRole !in listOf(SubtitleTrackRole.Standard, SubtitleTrackRole.Sdh)) return null
         return tracks.filter {
             it.kind == PlayerTrackKind.Text && it.id != primary?.id &&
+                (autoSelectAss || !it.isAss) &&
                 languagesMatch(it.language, primary?.language) &&
                 it.subtitleRole in listOf(SubtitleTrackRole.Forced, SubtitleTrackRole.SignsAndSongs)
         }.minByOrNull { if (it.subtitleRole == SubtitleTrackRole.SignsAndSongs) 0 else 1 }
     }
 
-    fun explicitRoleTrack(tracks: List<PlayerTrackOption>, preference: String?): PlayerTrackOption? {
+    fun explicitRoleTrack(
+        tracks: List<PlayerTrackOption>,
+        preference: String?,
+        autoSelectAss: Boolean = false,
+    ): PlayerTrackOption? {
         val pref = decodePreference(preference)
         if (pref.role == null || pref.language == null) return null
         return tracks.filter {
             it.kind == PlayerTrackKind.Text && it.subtitleRole == pref.role &&
+                (autoSelectAss || !it.isAss) &&
                 languagesMatch(it.language, pref.language)
         }.maxByOrNull { if (it.isDefault) 1 else 0 }
     }
@@ -199,6 +239,7 @@ internal object SubtitlePolicy {
     /**
      * Selects the best subtitle index for [tracks] according to preference:
      * - Returns null when [textDisabled] is true (or preference is `"off"`) or no suitable track exists.
+     * - Excludes ASS/SSA tracks from automatic selection unless [autoSelectAss] is true.
      * - Matches normalized [preferredLanguage] and optional role (e.g. `"en:sdh"` vs `"en:standard"`).
      * - Legacy values like `"en"` still work, preferring Standard > SDH/CC > Forced > SignsAndSongs.
      * - When no preference is set, honors explicit `isDefault` first, otherwise falls
@@ -208,22 +249,58 @@ internal object SubtitlePolicy {
         tracks: List<ExternalPlaybackSubtitle>,
         preferredLanguage: String?,
         textDisabled: Boolean,
-    ): Int? = selectPreferredTrackIndex(
-        tracks = tracks.map { Triple(it.language, it.label, it.isDefault) },
-        preferredLanguage = preferredLanguage,
-        textDisabled = textDisabled,
-    )
+        autoSelectAss: Boolean = false,
+    ): Int? {
+        val allowedMask = tracks.map { track ->
+            autoSelectAss || !isAssOrSsaFormat(
+                mimeType = track.format,
+                declaredFormat = track.format,
+                uriPath = track.uri.lastPathSegment ?: track.uri.path,
+            )
+        }
+        return selectPreferredTrackIndex(
+            tracks = tracks.map { Triple(it.language, it.label, it.isDefault) },
+            preferredLanguage = preferredLanguage,
+            textDisabled = textDisabled,
+            allowedMask = allowedMask,
+        )
+    }
+
+    /**
+     * Selects the best track option from an engine track list honoring [autoSelectAss].
+     * Returns null if only ASS/SSA tracks exist and [autoSelectAss] is false.
+     */
+    fun selectPreferredTrackOption(
+        tracks: List<PlayerTrackOption>,
+        preferredLanguage: String?,
+        textDisabled: Boolean,
+        autoSelectAss: Boolean = false,
+    ): PlayerTrackOption? {
+        val textTracks = tracks.filter { it.kind == PlayerTrackKind.Text }
+        val idx = selectPreferredTrackIndex(
+            tracks = textTracks.map { Triple(it.language.orEmpty(), it.label, it.isDefault) },
+            preferredLanguage = preferredLanguage,
+            textDisabled = textDisabled,
+            allowedMask = textTracks.map { autoSelectAss || !it.isAss },
+        )
+        return idx?.let { textTracks.getOrNull(it) }
+    }
 
     internal fun selectPreferredTrackIndex(
         tracks: List<Triple<String, String, Boolean>>,
         preferredLanguage: String?,
         textDisabled: Boolean,
+        allowedMask: List<Boolean>? = null,
     ): Int? {
         val parsed = decodePreference(preferredLanguage)
         if (textDisabled || parsed.disabled || tracks.isEmpty()) return null
+        val eligible = tracks.withIndex().filter { (index, _) ->
+            allowedMask == null || allowedMask.getOrElse(index) { true }
+        }
+        if (eligible.isEmpty()) return null
         val normalizedPref = parsed.language
         if (normalizedPref != null) {
-            return tracks.withIndex()
+            return eligible
                 .filter { languagesMatch(it.value.first, normalizedPref) || languagesMatch(it.value.second, normalizedPref) }
                 .minByOrNull { (_, track) ->
                     val role = classifyRole(track.second, track.first)
@@ -238,9 +315,9 @@ internal object SubtitlePolicy {
                     exactRolePenalty + roleRank * 10 + defaultRank
                 }?.index
         }
-        val explicitDefault = tracks.indexOfFirst { it.third }
-        if (explicitDefault >= 0) return explicitDefault
-        return tracks.withIndex()
+        val explicitDefault = eligible.firstOrNull { it.value.third }?.index
+        if (explicitDefault != null) return explicitDefault
+        return eligible
             .filter { languagesMatch(it.value.first, "en") || languagesMatch(it.value.second, "en") }
             .minByOrNull { (_, track) ->
                 when (classifyRole(track.second, track.first)) {

@@ -408,6 +408,16 @@ internal class Media3PlayerTransport(
                             PlayerTrackKind.Audio -> group.isTrackSelected(trackIndex)
                             PlayerTrackKind.Text -> !textDisabled && group.isTrackSelected(trackIndex)
                         }
+                        val sourceMime = if (format.sampleMimeType == MimeTypes.APPLICATION_MEDIA3_CUES) {
+                            format.codecs
+                        } else {
+                            format.sampleMimeType
+                        }
+                        val isAss = kind == PlayerTrackKind.Text && SubtitlePolicy.isAssOrSsaFormat(
+                            mimeType = format.sampleMimeType,
+                            codecs = format.codecs,
+                            declaredFormat = sourceMime,
+                        )
                         handles[id] = Media3TrackHandle(
                             trackType = group.type,
                             trackGroup = group.mediaTrackGroup,
@@ -426,6 +436,8 @@ internal class Media3PlayerTransport(
                                 )
                             } else SubtitleTrackRole.Standard,
                             isDefault = format.selectionFlags and C.SELECTION_FLAG_DEFAULT != 0,
+                            mimeType = sourceMime,
+                            isAss = isAss,
                         )
                     }
                 }
@@ -525,7 +537,9 @@ internal class Media3PlayerTransport(
         when (option.kind) {
             PlayerTrackKind.Audio -> preferAudio = handle.language
             PlayerTrackKind.Text -> {
-                preferText = SubtitlePolicy.encodePreference(handle.language, option.label, role = option.subtitleRole)
+                if (!option.isAss) {
+                    preferText = SubtitlePolicy.encodePreference(handle.language, option.label, role = option.subtitleRole)
+                }
                 textDisabled = false
             }
         }
@@ -545,13 +559,37 @@ internal class Media3PlayerTransport(
         )
     }
 
-    fun applyPreferredSubtitleRole() {
+    fun applyPreferredSubtitleRole(autoSelectAss: Boolean = false) {
         val active = engine ?: return
-        if (textDisabled || active.trackSelectionParameters.overrides.values.any {
-                it.type == C.TRACK_TYPE_TEXT
+        val hasManualOverride = active.trackSelectionParameters.overrides.values.any {
+            it.type == C.TRACK_TYPE_TEXT
+        }
+        if (textDisabled || hasManualOverride) return
+        val textTracks = snapshot.textTracks
+        if (textTracks.isEmpty()) return
+        if (!autoSelectAss && textTracks.any { it.selected && it.isAss }) {
+            val replacement = SubtitlePolicy.selectPreferredTrackOption(
+                tracks = textTracks,
+                preferredLanguage = preferText,
+                textDisabled = false,
+                autoSelectAss = false,
+            )
+            if (replacement != null) {
+                val handle = trackHandles[replacement.id] ?: return
+                active.trackSelectionParameters = active.trackSelectionParameters.buildUpon()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                    .setOverrideForType(TrackSelectionOverride(handle.trackGroup, handle.trackIndex))
+                    .build()
+            } else {
+                // Leave unselected for this episode without overwriting the user's global subtitle preference.
+                active.trackSelectionParameters = active.trackSelectionParameters.buildUpon()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                    .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                    .build()
             }
-        ) return
-        val option = SubtitlePolicy.explicitRoleTrack(snapshot.textTracks, preferText) ?: return
+            return
+        }
+        val option = SubtitlePolicy.explicitRoleTrack(textTracks, preferText, autoSelectAss = autoSelectAss) ?: return
         val handle = trackHandles[option.id] ?: return
         active.trackSelectionParameters = active.trackSelectionParameters.buildUpon()
             .setOverrideForType(TrackSelectionOverride(handle.trackGroup, handle.trackIndex))
@@ -1063,44 +1101,59 @@ internal fun PlaybackScreen(session: PlaybackSession, close: () -> Unit) = with(
                     )
                 }
             } else {
-                AndroidView(
-                    factory = { viewContext ->
-                        PlayerView(viewContext).apply {
-                            setBackgroundColor(android.graphics.Color.BLACK)
-                            useController = false
-                            videoView?.player = null
-                            videoView = this
-                            this.player = media3Player
-                            this.resizeMode = resizeMode
-                            subtitleView?.let { stock ->
-                                val parent = stock.parent as? android.view.ViewGroup ?: return@let
-                                stock.visibility = android.view.View.GONE
-                                val insertAt = parent.indexOfChild(stock)
+                Box(Modifier.fillMaxSize()) {
+                    AndroidView(
+                        factory = { viewContext ->
+                            PlayerView(viewContext).apply {
+                                setBackgroundColor(android.graphics.Color.BLACK)
+                                useController = false
+                                videoView?.player = null
+                                videoView = this
+                                this.player = media3Player
+                                this.resizeMode = resizeMode
+                                // Hide stock SubtitleView inside AspectRatioFrameLayout so video resize/crop/stretch
+                                // never transforms subtitle geometry.
+                                subtitleView?.visibility = android.view.View.GONE
+                            }
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                        update = {
+                            if (it.player !== media3Player) it.player = media3Player
+                            if (it.resizeMode != resizeMode) it.resizeMode = resizeMode
+                            it.subtitleView?.visibility = android.view.View.GONE
+                        },
+                        onRelease = {
+                            it.player = null
+                            if (videoView === it) {
+                                videoView = null
+                            }
+                        },
+                    )
+                    // Independent subtitle viewport decoupled from video transforms (Fit / Crop / Stretch / zoom / pan).
+                    AndroidView(
+                        factory = { viewContext ->
+                            android.widget.FrameLayout(viewContext).apply {
+                                isClickable = false
+                                isFocusable = false
+                                importantForAccessibility = android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO
                                 for (layer in 1 downTo 0) {
                                     subtitleViews[layer] = SubtitleView(viewContext).also { view ->
-                                        parent.addView(view, insertAt + 1 + (1 - layer),
-                                            android.widget.FrameLayout.LayoutParams(-1, -1))
+                                        addView(view, android.widget.FrameLayout.LayoutParams(-1, -1))
                                     }
                                 }
                             }
-                        }
-                    },
-                    modifier = Modifier.fillMaxSize(),
-                    update = {
-                        if (it.player !== media3Player) it.player = media3Player
-                        if (it.resizeMode != resizeMode) it.resizeMode = resizeMode
-                        renderSubtitleCues = ::renderCues
-                        renderCues(it.player?.currentCues?.cues.orEmpty())
-                    },
-                    onRelease = {
-                        it.player = null
-                        if (videoView === it) {
-                            videoView = null
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                        update = {
+                            renderSubtitleCues = ::renderCues
+                            renderCues(media3Player?.currentCues?.cues.orEmpty())
+                        },
+                        onRelease = {
                             renderSubtitleCues = null
                             subtitleViews.fill(null)
-                        }
-                    },
-                )
+                        },
+                    )
+                }
             }
         }
     }

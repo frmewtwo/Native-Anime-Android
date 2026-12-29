@@ -1,6 +1,9 @@
 package dev.nativeanime.alpha
 
 import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
@@ -9,7 +12,6 @@ import android.util.Log
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
-import androidx.annotation.Keep
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.MutableLongState
@@ -20,32 +22,34 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.PlaybackException
+import `is`.xyz.mpv.MPV
+import `is`.xyz.mpv.MPVNode
 import java.io.File
 import java.security.KeyStore
 import java.util.Base64
 import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
 import org.json.JSONArray
 
 internal enum class PlayerEngineKind(val label: String) {
     Media3("Media3 ExoPlayer"),
-    LibMpv("libmpv (compatibility)"),
+    LibMpv("Spyou-MPV"),
 }
 
 /**
- * Lazy native bridge probe for the optional libmpv compatibility engine.
+ * Lazy native probe for the upstream Spyou-MPV / mpv-android-lib backend (`is.xyz.mpv.MPV` + `libplayer.so`).
  *
  * Guarantees:
- * - No libmpv shared library is loaded during startup or ordinary Media3 playback.
+ * - Neither `libmpv.so` nor `libplayer.so` is loaded during app startup or ordinary Media3 playback.
  * - Calling [isAvailable] or [isUserSelectable] never throws [UnsatisfiedLinkError] into Compose or Media3.
- * - Full native libmpv playback activates only when the STILL `mpv_still`
- *   JNI library is packaged for the current ABI AND its JNI playback symbols resolve cleanly.
  */
 internal object MpvEngineBridge {
-    private const val TAG = "StillMpv"
-    private const val LIBRARY_NAME = "mpv_still"
+    private const val TAG = "SpyouMpvBridge"
 
     private val probed = AtomicBoolean(false)
 
@@ -53,14 +57,14 @@ internal object MpvEngineBridge {
     private var loaded: Boolean = false
 
     @Volatile
-    private var symbolsVerified: Boolean = false
+    private var apiVerified: Boolean = false
 
     val isAvailable: Boolean
         get() {
             if (!probed.get()) {
                 probe()
             }
-            return loaded && symbolsVerified
+            return loaded && apiVerified
         }
 
     val isPlayable: Boolean
@@ -72,44 +76,38 @@ internal object MpvEngineBridge {
     fun probe(): Boolean {
         if (probed.compareAndSet(false, true)) {
             val libraryLoaded = try {
-                System.loadLibrary(LIBRARY_NAME)
+                System.loadLibrary("mpv")
+                System.loadLibrary("player")
                 true
             } catch (_: UnsatisfiedLinkError) {
-                logInfo("Optional native libmpv library not packaged; staying on Media3.")
+                logInfo("Spyou-MPV native libraries not packaged; staying on Media3.")
                 false
             } catch (error: SecurityException) {
-                logWarn("Blocked loading optional libmpv library", error)
+                logWarn("Blocked loading Spyou-MPV native libraries", error)
                 false
             }
             val verified = if (libraryLoaded) {
                 try {
-                    nativeProtocolVersion() > 0 && nativeHasPlaybackSymbols()
-                } catch (_: UnsatisfiedLinkError) {
-                    logWarn("Native libmpv library loaded without required JNI playback symbols.", null)
+                    Class.forName("is.xyz.mpv.MPV")
+                    true
+                } catch (_: ClassNotFoundException) {
+                    logWarn("Spyou-MPV Kotlin binding class is.xyz.mpv.MPV missing.", null)
                     false
                 } catch (_: LinkageError) {
-                    logWarn("Native libmpv JNI linkage check failed.", null)
+                    logWarn("Spyou-MPV linkage verification failed.", null)
                     false
                 }
             } else {
                 false
             }
             loaded = libraryLoaded
-            symbolsVerified = verified
+            apiVerified = verified
         }
-        return loaded && symbolsVerified
+        return loaded && apiVerified
     }
 
-    @Keep
-    @JvmStatic
-    private external fun nativeProtocolVersion(): Int
-
-    @Keep
-    @JvmStatic
-    private external fun nativeHasPlaybackSymbols(): Boolean
-
     /**
-     * Checks whether [uri] is eligible for the libmpv transport policy:
+     * Checks whether [uri] is eligible for the Spyou-MPV transport policy:
      * local QA fixtures and authorized direct HTTPS media only.
      */
     fun isUriEligible(uri: Uri): Boolean =
@@ -147,7 +145,7 @@ internal object MpvEngineBridge {
 }
 
 /**
- * Decides whether a Media3 failure qualifies for a single compatibility fallback to libmpv.
+ * Decides whether a Media3 failure qualifies for a single compatibility fallback to Spyou-MPV.
  *
  * Never triggers an automatic loop and excludes DRM, access-denied, TLS, and network errors.
  */
@@ -196,77 +194,44 @@ internal object MpvFallbackPolicy {
     }
 }
 
-internal interface MpvNativeCallback {
-    @Keep fun onPropertyFlag(name: String, value: Boolean)
-    @Keep fun onPropertyDouble(name: String, value: Double)
-    @Keep fun onPropertyLong(name: String, value: Long)
-    @Keep fun onPropertyString(name: String, value: String)
-    @Keep fun onTrackListJson(json: String)
-    @Keep fun onMpvEvent(eventId: Int, errorCode: Int, errorMessage: String)
-}
-
-internal object MpvNative {
-    @Keep
-    @JvmStatic
-    external fun nativeCreate(callbackTarget: MpvNativeCallback, configDir: String?): Long
-
-    @Keep
-    @JvmStatic
-    external fun nativeAttachSurface(handle: Long, surface: Surface)
-
-    @Keep
-    @JvmStatic
-    external fun nativeDetachSurface(handle: Long)
-
-    @Keep
-    @JvmStatic
-    external fun nativeSetSurfaceSize(handle: Long, width: Int, height: Int)
-
-    @Keep
-    @JvmStatic
-    external fun nativeCommand(handle: Long, args: Array<String>): Int
-
-    @Keep
-    @JvmStatic
-    external fun nativeSetPropertyString(handle: Long, name: String, value: String): Int
-
-    @Keep
-    @JvmStatic
-    external fun nativeSetPropertyDouble(handle: Long, name: String, value: Double): Int
-
-    @Keep
-    @JvmStatic
-    external fun nativeSetPropertyFlag(handle: Long, name: String, value: Boolean): Int
-
-    @Keep
-    @JvmStatic
-    external fun nativeGetPropertyString(handle: Long, name: String): String?
-
-    @Keep
-    @JvmStatic
-    external fun nativeDestroy(handle: Long)
-}
-
+/**
+ * Native Kotlin adaptation of upstream Spyou-MPV's `MpvPlayer` (`io.github.abdallahmehiz:mpv-android-lib:0.2.2`),
+ * implementing STILL's shared [PlayerTransport] contract with zero Flutter dependencies and zero custom JNI.
+ *
+ * Threading model (adapted directly from Spyou-MPV):
+ * - Every `MPV` call executes sequentially on a dedicated single-thread worker executor so the UI thread
+ *   never blocks on libmpv.
+ * - Observer events dispatch back onto the main looper before updating Compose snapshot state.
+ */
 internal class MpvPlayerTransport(
     initialSpeed: Float,
     initialTextDisabled: Boolean,
-) : PlayerTransport, MpvNativeCallback {
+) : PlayerTransport {
 
     companion object {
-        private const val TAG = "StillMpvTransport"
-        internal const val MPV_EVENT_NONE = 0
-        internal const val MPV_EVENT_SHUTDOWN = 1
-        internal const val MPV_EVENT_LOG_MESSAGE = 2
-        internal const val MPV_EVENT_START_FILE = 6
-        internal const val MPV_EVENT_END_FILE = 7
-        internal const val MPV_EVENT_FILE_LOADED = 8
-        internal const val MPV_EVENT_VIDEO_RECONFIG = 17
-        internal const val MPV_EVENT_AUDIO_RECONFIG = 18
-        internal const val MPV_EVENT_SEEK = 20
-        internal const val MPV_EVENT_PLAYBACK_RESTART = 21
-        internal const val MPV_EVENT_PROPERTY_CHANGE = 22
-        private const val MAX_RECENT_LOG_LINES = 6
+        private const val TAG = "SpyouMpv"
+        private const val MAX_RECENT_LOG_LINES = 8
+        private val NEXT_ID = AtomicInteger(1)
+        private const val DEFAULT_VO = "gpu-next"
+        private const val FALLBACK_VO = "gpu"
+        private val OBSERVED_PROPERTIES = mapOf(
+            "pause" to MPV.mpvFormat.MPV_FORMAT_FLAG,
+            "paused-for-cache" to MPV.mpvFormat.MPV_FORMAT_FLAG,
+            "eof-reached" to MPV.mpvFormat.MPV_FORMAT_FLAG,
+            "seeking" to MPV.mpvFormat.MPV_FORMAT_FLAG,
+            "duration" to MPV.mpvFormat.MPV_FORMAT_DOUBLE,
+            "time-pos" to MPV.mpvFormat.MPV_FORMAT_DOUBLE,
+            "demuxer-cache-time" to MPV.mpvFormat.MPV_FORMAT_DOUBLE,
+            "container-fps" to MPV.mpvFormat.MPV_FORMAT_DOUBLE,
+            "speed" to MPV.mpvFormat.MPV_FORMAT_DOUBLE,
+            "video-params/w" to MPV.mpvFormat.MPV_FORMAT_INT64,
+            "hwdec-current" to MPV.mpvFormat.MPV_FORMAT_STRING,
+            "sub-text" to MPV.mpvFormat.MPV_FORMAT_STRING,
+            "track-list" to MPV.mpvFormat.MPV_FORMAT_NODE,
+        )
     }
+
+    private val instanceId = NEXT_ID.getAndIncrement()
 
     override var snapshot by mutableStateOf(
         PlayerPlaybackSnapshot(
@@ -274,7 +239,7 @@ internal class MpvPlayerTransport(
             textDisabled = initialTextDisabled,
             engine = PlayerEngineKind.LibMpv,
             fallbackAvailable = false,
-            loadingStage = "Initializing libmpv",
+            loadingStage = "Initializing Spyou-MPV",
         ),
     )
         private set
@@ -289,68 +254,166 @@ internal class MpvPlayerTransport(
     var onEpisodeCompleted: (durationMs: Long) -> Unit = {}
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val worker = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "SpyouMpv-$instanceId").apply { isDaemon = true }
+    }
     private val destroyed = AtomicBoolean(false)
 
-    @Volatile
-    private var handle: Long = 0L
+    @Volatile private var mpv: MPV? = null
+    @Volatile private var surfaceAttached = false
+    @Volatile private var currentVo = DEFAULT_VO
+    @Volatile private var voFallbackAttempted = false
 
     private var currentUri: Uri? = null
     private var currentStyle = SubtitleStyleConfig()
     private var currentCaBundle: String? = null
+    private var currentConfigDir: String? = null
     private var currentFit = PlayerFitMode.Fit
     private var primarySubtitleId: String? = null
+    private var manualSubtitleSelected = false
     private var secondarySubtitleId = "no"
     private var currentHeaders: Map<String, String> = emptyMap()
     private var currentSubtitles: List<ExternalPlaybackSubtitle> = emptyList()
     private var playbackRestarted = false
     private var videoWidth = 0L
     private var contentFrameRate = 0f
-    private var externalSubtitleAdded: Boolean = false
+    private var externalSubtitleAdded = false
     private var preferAudio: String? = null
     private var preferText: String? = null
     private var textDisabled: Boolean = initialTextDisabled
-    private var hwdecFallbackAttempted: Boolean = false
-    private var activeHwdecMode: String = "mediacodec"
+    private var hwdecFallbackAttempted = false
+    private var activeHwdecMode = "auto"
     private var requestedPlay = false
-    private var paused: Boolean = true
-    private var pausedForCache: Boolean = false
-    private var eofReached: Boolean = false
-    private var fileLoaded: Boolean = false
+    private var paused = true
+    private var pausedForCache = false
+    private var eofReached = false
+    private var fileLoaded = false
     private var lastLoadError: PlayerErrorKind? = null
     private val recentErrorLogs = ArrayDeque<String>(MAX_RECENT_LOG_LINES)
-    private var completedNotified: Boolean = false
+    private var completedNotified = false
     private var activeSurfaceOwner: Any? = null
     private var activeSurface: Surface? = null
-    private var activeSurfaceWidth: Int = 0
-    private var activeSurfaceHeight: Int = 0
+    private var activeSurfaceWidth = 0
+    private var activeSurfaceHeight = 0
+    private var subtitleHudLiftPercent = 0
+    private var lastAppliedSubPos = -1
+
+    // ---- Audio focus (managed by PlaybackScreen for LibMpv; transport exposes wantsToPlay) ----
 
     fun recentLogsSnapshot(): List<String> = synchronized(recentErrorLogs) {
         recentErrorLogs.toList()
     }
 
-    private fun ensureCreated(configDir: String?): Boolean {
+    private fun exec(block: (MPV) -> Unit) {
+        if (destroyed.get()) return
+        runCatching {
+            worker.execute {
+                val instance = mpv ?: return@execute
+                if (!destroyed.get()) {
+                    runCatching { block(instance) }.onFailure { Log.w(TAG, "Spyou-MPV call failed", it) }
+                }
+            }
+        }
+    }
+
+    private fun <T> callSync(timeoutMs: Long = 2_000L, block: (MPV) -> T?): T? {
+        if (destroyed.get() || mpv == null) return null
+        return runCatching {
+            worker.submit<T?> {
+                val instance = mpv ?: return@submit null
+                if (destroyed.get()) null else block(instance)
+            }.get(timeoutMs, TimeUnit.MILLISECONDS)
+        }.getOrNull()
+    }
+
+    private fun opt(instance: MPV, name: String, value: String) {
+        val status = instance.setOptionString(name, value)
+        if (status < 0) Log.w(TAG, "mpv option rejected: $name=$value (status=$status)")
+    }
+
+    private fun ensureCreated(context: Context?, configDir: String?): Boolean {
         if (destroyed.get()) return false
-        if (handle != 0L) return true
-        if (!MpvEngineBridge.isAvailable) return false
-        val created = MpvNative.nativeCreate(this, configDir)
-        if (created == 0L) {
+        if (mpv != null) return true
+        if (!MpvEngineBridge.isAvailable || context == null) return false
+
+        val created = runCatching {
+            worker.submit<MPV?> {
+                if (destroyed.get()) return@submit null
+                val resolvedConfigDir = configDir ?: context.filesDir.resolve("spyou_mpv").apply { mkdirs() }.absolutePath
+                val resolvedCacheDir = context.cacheDir.resolve("spyou_mpv").apply { mkdirs() }.absolutePath
+                val instance = MPV(context.applicationContext, resolvedConfigDir, resolvedCacheDir)
+                instance.command("apply-profile", "fast")
+
+                val cacheBytes = 64 * 1024 * 1024
+                opt(instance, "vo", currentVo)
+                opt(instance, "hwdec", activeHwdecMode)
+                opt(instance, "tls-verify", "yes")
+                opt(instance, "ytdl", "no")
+                opt(instance, "msg-level", "all=warn")
+                opt(instance, "demuxer-max-bytes", "$cacheBytes")
+                opt(instance, "demuxer-max-back-bytes", "$cacheBytes")
+                opt(instance, "demuxer-lavf-o", "protocol_whitelist=[file,crypto,data,http,https,tcp,tls]")
+                opt(instance, "volume-max", "200")
+                opt(instance, "vd-lavc-film-grain", "cpu")
+                // Independent subtitle geometry: keep dialogue subtitles anchored to viewport, never stretched/cropped.
+                opt(instance, "sub-scale-by-window", "yes")
+                opt(instance, "sub-scale-with-window", "yes")
+                opt(instance, "sub-ass-scale-with-window", "yes")
+                opt(instance, "sub-use-margins", "yes")
+                opt(instance, "sub-ass-force-margins", "no")
+                opt(instance, "sub-margin-y", "0")
+                opt(instance, "sub-margin-x", "24")
+                opt(instance, "sub-ass-override", "no")
+                opt(instance, "idle", "yes")
+                opt(instance, "force-window", "no")
+                instance.addLogObserver(logObserver)
+                instance.addObserver(eventObserver)
+                OBSERVED_PROPERTIES.forEach { (prop, fmt) -> instance.observeProperty(prop, fmt) }
+                instance
+            }.get(5_000L, TimeUnit.MILLISECONDS)
+        }.onFailure { error ->
+            Log.e(TAG, "Spyou-MPV initialization failed", error)
+        }.getOrNull()
+
+        if (created == null) {
             snapshot = snapshot.copy(
                 state = PlayerPlaybackState.Idle,
-                errorMessage = "Native libmpv failed to initialize.",
+                errorMessage = "Spyou-MPV failed to initialize.",
                 errorKind = PlayerErrorKind.DecoderInit,
                 loadingStage = null,
             )
             return false
         }
-        handle = created
+        mpv = created
         val surface = activeSurface
         if (surface != null && surface.isValid) {
-            MpvNative.nativeAttachSurface(created, surface)
-            if (activeSurfaceWidth > 0 && activeSurfaceHeight > 0) {
-                MpvNative.nativeSetSurfaceSize(created, activeSurfaceWidth, activeSurfaceHeight)
-            }
+            attachSurfaceOnWorker(surface, activeSurfaceWidth, activeSurfaceHeight)
         }
         return true
+    }
+
+    private fun attachSurfaceOnWorker(surface: Surface, width: Int, height: Int) = exec { instance ->
+        if (!surface.isValid) return@exec
+        instance.attachSurface(surface)
+        surfaceAttached = true
+        instance.setOptionString("force-window", "yes")
+        instance.setPropertyString("vo", currentVo)
+        if (width > 0 && height > 0) {
+            instance.setPropertyString("android-surface-size", "${width}x$height")
+        }
+    }
+
+    private fun detachSurfaceNow(instance: MPV) {
+        if (!surfaceAttached) return
+        surfaceAttached = false
+        runCatching {
+            try {
+                instance.setPropertyString("vo", "null")
+                instance.setPropertyString("force-window", "no")
+            } finally {
+                instance.detachSurface()
+            }
+        }
     }
 
     fun attachSurface(owner: Any, surface: Surface, width: Int, height: Int) {
@@ -360,12 +423,8 @@ internal class MpvPlayerTransport(
         applySurfaceFrameRate()
         if (width > 0) activeSurfaceWidth = width
         if (height > 0) activeSurfaceHeight = height
-        val h = handle
-        if (h == 0L) return
-        MpvNative.nativeAttachSurface(h, surface)
-        if (width > 0 && height > 0) {
-            MpvNative.nativeSetSurfaceSize(h, width, height)
-        }
+        if (mpv == null) return
+        attachSurfaceOnWorker(surface, width, height)
     }
 
     private fun applySurfaceFrameRate() {
@@ -373,13 +432,16 @@ internal class MpvPlayerTransport(
         val surface = activeSurface?.takeIf { it.isValid } ?: return
         try {
             if (Build.VERSION.SDK_INT >= 31) {
-                surface.setFrameRate(contentFrameRate, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
-                    Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS)
+                surface.setFrameRate(
+                    contentFrameRate,
+                    Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                    Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS,
+                )
             } else {
                 surface.setFrameRate(contentFrameRate, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
             }
         } catch (_: IllegalStateException) {
-            // The surface was detached before the display hint arrived.
+            // Surface was detached before display hint arrived.
         }
     }
 
@@ -387,9 +449,8 @@ internal class MpvPlayerTransport(
         if (activeSurfaceOwner !== owner) return
         if (width > 0) activeSurfaceWidth = width
         if (height > 0) activeSurfaceHeight = height
-        val h = handle
-        if (h == 0L || destroyed.get() || width <= 0 || height <= 0) return
-        MpvNative.nativeSetSurfaceSize(h, width, height)
+        if (mpv == null || destroyed.get() || width <= 0 || height <= 0) return
+        exec { it.setPropertyString("android-surface-size", "${width}x$height") }
     }
 
     fun detachSurface(owner: Any) {
@@ -398,12 +459,13 @@ internal class MpvPlayerTransport(
         activeSurface = null
         activeSurfaceWidth = 0
         activeSurfaceHeight = 0
-        val h = handle
-        if (h == 0L || destroyed.get()) return
-        MpvNative.nativeDetachSurface(h)
+        if (mpv == null || destroyed.get()) return
+        // Android destroys the Surface immediately after surfaceDestroyed returns, so wait synchronously.
+        callSync(timeoutMs = 1_500L) { detachSurfaceNow(it); true }
     }
 
     fun loadMedia(
+        context: Context? = null,
         uri: Uri,
         headers: Map<String, String> = emptyMap(),
         subtitles: List<ExternalPlaybackSubtitle> = emptyList(),
@@ -428,14 +490,16 @@ internal class MpvPlayerTransport(
             )
             return
         }
-        if (!ensureCreated(configDir)) return
+        if (!ensureCreated(context, configDir)) return
 
         this.currentUri = uri
         this.currentCaBundle = caBundlePath
-        primarySubtitleId = null
-        secondarySubtitleId = "no"
+        this.currentConfigDir = configDir
+        this.primarySubtitleId = null
+        this.manualSubtitleSelected = false
+        this.secondarySubtitleId = "no"
         this.currentHeaders = headers
-        lastLoadError = null
+        this.lastLoadError = null
         this.currentSubtitles = subtitles
         this.playbackRestarted = false
         this.videoWidth = 0L
@@ -446,11 +510,13 @@ internal class MpvPlayerTransport(
         this.preferText = preferText
         this.textDisabled = textDisabled
         this.hwdecFallbackAttempted = false
-        this.activeHwdecMode = "mediacodec"
+        this.voFallbackAttempted = false
+        this.activeHwdecMode = "auto"
         this.fileLoaded = false
         this.eofReached = false
         this.completedNotified = false
         this.paused = !playWhenReady
+        this.requestedPlay = playWhenReady
 
         val safeSpeed = sanitizePlaybackSpeed(speed)
         val safeStart = startPositionMs.coerceAtLeast(0L)
@@ -465,74 +531,78 @@ internal class MpvPlayerTransport(
             engine = PlayerEngineKind.LibMpv,
             fallbackAvailable = false,
             loadingStage = "Opening stream",
+            playRequested = playWhenReady,
         )
 
-        val h = handle
-        if (h == 0L) return
-
-        MpvNative.nativeSetPropertyString(h, "hwdec", activeHwdecMode)
-        MpvNative.nativeSetPropertyDouble(h, "speed", safeSpeed.toDouble())
-        requestedPlay = playWhenReady
-        snapshot = snapshot.copy(playRequested = playWhenReady)
-        MpvNative.nativeSetPropertyFlag(h, "pause", !playWhenReady)
-        MpvNative.nativeSetPropertyString(h, "start", if (safeStart > 0L) "+${safeStart / 1000.0}" else "none")
-        MpvNative.nativeSetPropertyString(h, "alang", preferAudio.orEmpty())
-        val decodedTextPref = SubtitlePolicy.decodePreference(preferText)
-        MpvNative.nativeSetPropertyString(h, "slang", decodedTextPref.language.orEmpty())
-        MpvNative.nativeSetPropertyString(h, "secondary-sid", "no")
-        if (textDisabled || decodedTextPref.disabled) {
-            MpvNative.nativeSetPropertyString(h, "sid", "no")
-        } else {
-            MpvNative.nativeSetPropertyString(h, "sid", "auto")
-        }
-
-        if (!caBundlePath.isNullOrBlank()) {
-            MpvNative.nativeSetPropertyString(h, "tls-ca-file", caBundlePath)
-        }
-
         val safeHeaders = PlaybackHeaderPolicy.mpvSafeHeaderProperties(headers)
-        if (!safeHeaders.userAgent.isNullOrBlank()) {
-            MpvNative.nativeSetPropertyString(h, "user-agent", safeHeaders.userAgent)
+        val decodedTextPref = SubtitlePolicy.decodePreference(preferText)
+        val startOpt = if (safeStart > 0L) "+%.3f".format(Locale.US, safeStart / 1000.0) else "none"
+
+        exec { instance ->
+            instance.setPropertyString("hwdec", activeHwdecMode)
+            instance.setPropertyDouble("speed", safeSpeed.toDouble())
+            instance.setPropertyBoolean("pause", !playWhenReady)
+            instance.setPropertyString("start", startOpt)
+            instance.setPropertyString("alang", preferAudio.orEmpty())
+            instance.setPropertyString("slang", decodedTextPref.language.orEmpty())
+            // Keep sid=no during open so libmpv never auto-picks an ASS/SSA track before our policy runs.
+            instance.setPropertyString("secondary-sid", "no")
+            instance.setPropertyString("sid", "no")
+            if (!caBundlePath.isNullOrBlank()) {
+                instance.setOptionString("tls-ca-file", caBundlePath)
+            }
+            if (!safeHeaders.userAgent.isNullOrBlank()) {
+                instance.setOptionString("user-agent", safeHeaders.userAgent)
+            }
+            instance.setOptionString("referrer", safeHeaders.referrer.orEmpty())
+            instance.setOptionString("http-header-fields", safeHeaders.extraHeaderFields)
+
+            applySubtitleStyleOnWorker(instance, subtitleStyle)
+            applyFitModeOnWorker(instance, fitMode)
+
+            val rc = if (safeStart > 0L) {
+                instance.command("loadfile", uri.toString(), "replace", "-1", "start=$startOpt")
+            } else {
+                instance.command("loadfile", uri.toString(), "replace")
+            }
+            if (rc < 0) {
+                mainHandler.post {
+                    if (!destroyed.get()) {
+                        snapshot = snapshot.copy(
+                            state = PlayerPlaybackState.Idle,
+                            errorMessage = "Unable to open stream in Spyou-MPV.",
+                            errorKind = PlayerErrorKind.UnsupportedFormat,
+                            loadingStage = null,
+                        )
+                    }
+                }
+            }
         }
-        MpvNative.nativeSetPropertyString(h, "referrer", safeHeaders.referrer.orEmpty())
-        MpvNative.nativeSetPropertyString(h, "http-header-fields", safeHeaders.extraHeaderFields)
+        currentStyle = subtitleStyle
+        currentFit = fitMode
+    }
 
-        applySubtitleStyle(subtitleStyle)
-        setFitMode(fitMode)
-
-        val rc = MpvNative.nativeCommand(h, arrayOf("loadfile", uri.toString(), "replace"))
-        if (rc < 0) {
-            snapshot = snapshot.copy(
-                state = PlayerPlaybackState.Idle,
-                errorMessage = "Unable to open stream in libmpv.",
-                errorKind = PlayerErrorKind.UnsupportedFormat,
-                loadingStage = null,
-            )
+    private fun applyFitModeOnWorker(instance: MPV, fitMode: PlayerFitMode) {
+        when (fitMode) {
+            PlayerFitMode.Fit -> {
+                instance.setPropertyString("keepaspect", "yes")
+                instance.setPropertyDouble("panscan", 0.0)
+            }
+            PlayerFitMode.Crop -> {
+                instance.setPropertyString("keepaspect", "yes")
+                instance.setPropertyDouble("panscan", 1.0)
+            }
+            PlayerFitMode.Stretch -> {
+                instance.setPropertyString("keepaspect", "no")
+                instance.setPropertyDouble("panscan", 0.0)
+            }
         }
     }
 
     fun setFitMode(fitMode: PlayerFitMode) {
         currentFit = fitMode
-        val h = handle
-        if (h == 0L || destroyed.get()) return
-        when (fitMode) {
-            PlayerFitMode.Fit -> {
-                MpvNative.nativeSetPropertyString(h, "keepaspect", "yes")
-                MpvNative.nativeSetPropertyDouble(h, "panscan", 0.0)
-            }
-            PlayerFitMode.Crop -> {
-                MpvNative.nativeSetPropertyString(h, "keepaspect", "yes")
-                MpvNative.nativeSetPropertyDouble(h, "panscan", 1.0)
-            }
-            PlayerFitMode.Stretch -> {
-                MpvNative.nativeSetPropertyString(h, "keepaspect", "no")
-                MpvNative.nativeSetPropertyDouble(h, "panscan", 0.0)
-            }
-        }
+        exec { applyFitModeOnWorker(it, fitMode) }
     }
-
-    private var subtitleHudLiftPercent = 0
-    private var lastAppliedSubPos = -1
 
     fun setSubtitleHudLift(percent: Int) {
         subtitleHudLiftPercent = percent.coerceIn(0, 55)
@@ -540,8 +610,6 @@ internal class MpvPlayerTransport(
     }
 
     private fun applyEffectiveSubPos() {
-        val h = handle
-        if (h == 0L || destroyed.get()) return
         val effectiveMargin = resolveEffectiveSubtitleBottomMargin(
             userBottomMargin = currentStyle.bottomMargin,
             hudClearanceFraction = subtitleHudLiftPercent / 100f,
@@ -549,35 +617,48 @@ internal class MpvPlayerTransport(
         val subPos = resolveMpvSubPos(effectiveMargin)
         if (subPos != lastAppliedSubPos) {
             lastAppliedSubPos = subPos
-            MpvNative.nativeSetPropertyString(h, "sub-pos", subPos.toString())
+            exec { it.setPropertyString("sub-pos", subPos.toString()) }
         }
+    }
+
+    private fun applySubtitleStyleOnWorker(instance: MPV, style: SubtitleStyleConfig) {
+        val outline = style.edge == SubtitleEdgePreset.Outline || style.edge == SubtitleEdgePreset.Both
+        val shadow = style.edge == SubtitleEdgePreset.DropShadow || style.edge == SubtitleEdgePreset.Both
+        instance.setPropertyString("sub-scale-by-window", "yes")
+        instance.setPropertyString("sub-scale-with-window", "yes")
+        instance.setPropertyString("sub-ass-scale-with-window", "yes")
+        instance.setPropertyString("sub-use-margins", "yes")
+        instance.setPropertyString("sub-ass-force-margins", "no")
+        instance.setPropertyDouble("sub-scale", style.fontScale.toDouble())
+        instance.setPropertyDouble("secondary-sub-scale", style.fontScale.toDouble())
+        instance.setPropertyString("sub-color", style.color.mpvColorHex)
+        instance.setPropertyDouble("sub-border-size", if (outline) 3.0 else 0.0)
+        instance.setPropertyString("sub-border-color", "#FF000000")
+        val hasBox = style.boxOpacity > 0f
+        instance.setPropertyString("sub-border-style", if (hasBox) "background-box" else "outline-and-shadow")
+        instance.setPropertyDouble("sub-shadow-offset", if (hasBox || shadow) 2.0 else 0.0)
+        val background = if (hasBox) "#%08X".format(Locale.US, style.backgroundArgb) else "#AA000000"
+        instance.setPropertyString("sub-back-color", background)
+        // Use sub-pos as the single positioning knob so margin and HUD lift never double-displace.
+        instance.setPropertyString("sub-margin-y", "0")
+        val effectiveMargin = resolveEffectiveSubtitleBottomMargin(
+            userBottomMargin = style.bottomMargin,
+            hudClearanceFraction = subtitleHudLiftPercent / 100f,
+        )
+        val subPos = resolveMpvSubPos(effectiveMargin)
+        lastAppliedSubPos = subPos
+        instance.setPropertyString("sub-pos", subPos.toString())
+        // Default overrideAssStyles=false keeps authored ASS styling intact when manually chosen.
+        val assOverride = if (style.overrideAssStyles) "force" else "no"
+        instance.setPropertyString("sub-ass-override", assOverride)
+        instance.setPropertyString("secondary-sub-ass-override", assOverride)
+        instance.setPropertyDouble("sub-delay", style.delayMs / 1000.0)
+        instance.setPropertyDouble("secondary-sub-delay", style.delayMs / 1000.0)
     }
 
     fun applySubtitleStyle(style: SubtitleStyleConfig) {
         currentStyle = style
-        val h = handle
-        if (h == 0L || destroyed.get()) return
-        val outline = style.edge == SubtitleEdgePreset.Outline || style.edge == SubtitleEdgePreset.Both
-        val shadow = style.edge == SubtitleEdgePreset.DropShadow || style.edge == SubtitleEdgePreset.Both
-        MpvNative.nativeSetPropertyDouble(h, "sub-scale", style.fontScale.toDouble())
-        MpvNative.nativeSetPropertyDouble(h, "secondary-sub-scale", style.fontScale.toDouble())
-        MpvNative.nativeSetPropertyString(h, "sub-color", style.color.mpvColorHex)
-        MpvNative.nativeSetPropertyDouble(h, "sub-border-size", if (outline) 3.0 else 0.0)
-        MpvNative.nativeSetPropertyString(h, "sub-border-color", "#FF000000")
-        val hasBox = style.boxOpacity > 0f
-        MpvNative.nativeSetPropertyString(h, "sub-border-style", if (hasBox) "background-box" else "outline-and-shadow")
-        MpvNative.nativeSetPropertyDouble(h, "sub-shadow-offset", if (hasBox || shadow) 2.0 else 0.0)
-        val background = if (hasBox) "#%08X".format(Locale.US, style.backgroundArgb) else "#AA000000"
-        MpvNative.nativeSetPropertyString(h, "sub-back-color", background)
-        // Use sub-pos as the single positioning knob so margin and HUD lift never double-displace.
-        MpvNative.nativeSetPropertyString(h, "sub-margin-y", "0")
-        lastAppliedSubPos = -1
-        applyEffectiveSubPos()
-        val assOverride = if (style.overrideAssStyles) "force" else "scale"
-        MpvNative.nativeSetPropertyString(h, "sub-ass-override", assOverride)
-        MpvNative.nativeSetPropertyString(h, "secondary-sub-ass-override", assOverride)
-        MpvNative.nativeSetPropertyDouble(h, "sub-delay", style.delayMs / 1000.0)
-        MpvNative.nativeSetPropertyDouble(h, "secondary-sub-delay", style.delayMs / 1000.0)
+        exec { applySubtitleStyleOnWorker(it, style) }
         updateSecondarySubtitle(snapshot.textTracks)
     }
 
@@ -585,22 +666,20 @@ internal class MpvPlayerTransport(
     val wantsToPlay: Boolean get() = requestedPlay
 
     override fun play() {
-        val h = handle
-        if (h == 0L || destroyed.get()) return
-        if (eofReached) {
-            MpvNative.nativeCommand(h, arrayOf("seek", "0", "absolute"))
-        }
+        if (destroyed.get() || mpv == null) return
         requestedPlay = true
         snapshot = snapshot.copy(playRequested = true)
-        MpvNative.nativeSetPropertyFlag(h, "pause", false)
+        exec { instance ->
+            if (eofReached) instance.command("seek", "0", "absolute")
+            instance.setPropertyBoolean("pause", false)
+        }
     }
 
     override fun pause() {
-        val h = handle
-        if (h == 0L || destroyed.get()) return
+        if (destroyed.get() || mpv == null) return
         requestedPlay = false
         snapshot = snapshot.copy(playRequested = false)
-        MpvNative.nativeSetPropertyFlag(h, "pause", true)
+        exec { it.setPropertyBoolean("pause", true) }
     }
 
     override fun togglePlayPause() {
@@ -608,11 +687,10 @@ internal class MpvPlayerTransport(
     }
 
     override fun seekTo(positionMs: Long) {
-        val h = handle
-        if (h == 0L || destroyed.get() || !snapshot.seekable) return
+        if (destroyed.get() || mpv == null || !snapshot.seekable) return
         val target = clampSeekPosition(positionMs, snapshot.durationMs)
-        MpvNative.nativeCommand(h, arrayOf("seek", (target / 1000.0).toString(), "absolute"))
         this.positionMs.longValue = target
+        exec { it.command("seek", "%.3f".format(Locale.US, target / 1000.0), "absolute+exact") }
     }
 
     override fun seekBy(deltaMs: Long) {
@@ -624,27 +702,28 @@ internal class MpvPlayerTransport(
         val safeSpeed = sanitizePlaybackSpeed(speed)
         snapshot = snapshot.copy(speed = safeSpeed)
         onSpeedChanged(safeSpeed)
-        val h = handle
-        if (h != 0L && !destroyed.get()) {
-            MpvNative.nativeSetPropertyDouble(h, "speed", safeSpeed.toDouble())
-        }
+        exec { it.setPropertyDouble("speed", safeSpeed.toDouble()) }
     }
 
     override fun selectTrack(option: PlayerTrackOption) {
-        val h = handle
-        if (h == 0L || destroyed.get()) return
+        if (destroyed.get() || mpv == null) return
         val trackId = option.id.substringAfterLast(':')
         when (option.kind) {
             PlayerTrackKind.Audio -> {
                 preferAudio = option.language
-                MpvNative.nativeSetPropertyString(h, "aid", trackId)
+                exec { it.setPropertyString("aid", trackId) }
             }
             PlayerTrackKind.Text -> {
-                preferText = SubtitlePolicy.encodePreference(option.language, option.label, role = option.subtitleRole)
+                // Only persist non-ASS tracks into preferText so manual ASS selection never silently
+                // re-enables ASS on subsequent episodes when autoSelectAssSubtitles is false.
+                if (!option.isAss || currentStyle.autoSelectAssSubtitles) {
+                    preferText = SubtitlePolicy.encodePreference(option.language, option.label, role = option.subtitleRole)
+                }
                 textDisabled = false
+                manualSubtitleSelected = true
                 primarySubtitleId = trackId
                 setSecondarySubtitle("no")
-                MpvNative.nativeSetPropertyString(h, "sid", trackId)
+                exec { it.setPropertyString("sid", trackId) }
                 updateSecondarySubtitle(snapshot.textTracks, option)
             }
         }
@@ -660,13 +739,11 @@ internal class MpvPlayerTransport(
 
     override fun disableTextTracks() {
         textDisabled = true
+        manualSubtitleSelected = false
         primarySubtitleId = null
         setSecondarySubtitle("no")
         onTrackPreferencesChanged(preferAudio, preferText, true)
-        val h = handle
-        if (h != 0L && !destroyed.get()) {
-            MpvNative.nativeSetPropertyString(h, "sid", "no")
-        }
+        exec { it.setPropertyString("sid", "no") }
         snapshot = snapshot.copy(
             textDisabled = true,
             tracks = snapshot.tracks.map { existing ->
@@ -677,11 +754,11 @@ internal class MpvPlayerTransport(
     }
 
     override fun selectQuality(option: PlayerQualityOption) {
-        // libmpv does not expose ABR quality buckets via ExoPlayer TrackSelectionParameters; no-op.
+        // Spyou-MPV manages adaptive bitrate internally via FFmpeg/mpv.
     }
 
     override fun selectAutoQuality() {
-        // Auto quality is the default behavior in libmpv.
+        // Auto quality is the default behavior in Spyou-MPV.
     }
 
     override fun retry() {
@@ -700,14 +777,14 @@ internal class MpvPlayerTransport(
             subtitleStyle = currentStyle,
             fitMode = currentFit,
             caBundlePath = currentCaBundle,
+            configDir = currentConfigDir,
         )
     }
 
     fun stopForSwitch() {
-        val h = handle
-        if (h != 0L && !destroyed.get()) {
-            MpvNative.nativeSetPropertyFlag(h, "pause", true)
-            MpvNative.nativeCommand(h, arrayOf("stop"))
+        exec { instance ->
+            instance.setPropertyBoolean("pause", true)
+            instance.command("stop")
         }
         currentUri = null
         currentHeaders = emptyMap()
@@ -715,205 +792,27 @@ internal class MpvPlayerTransport(
         fileLoaded = false
         eofReached = false
         playbackRestarted = false
+        manualSubtitleSelected = false
+        primarySubtitleId = null
         videoWidth = 0L
         snapshot = PlayerPlaybackSnapshot(engine = PlayerEngineKind.LibMpv)
     }
 
     fun destroy() {
         if (!destroyed.compareAndSet(false, true)) return
-        val h = handle
-        handle = 0L
-        if (h != 0L) {
-            MpvNative.nativeDestroy(h)
+        val instance = mpv
+        mpv = null
+        if (instance == null) {
+            worker.shutdownNow()
+            return
         }
-    }
-
-    @Keep
-    override fun onPropertyFlag(name: String, value: Boolean) {
-        mainHandler.post {
-            if (destroyed.get()) return@post
-            when (name) {
-                "pause" -> {
-                    paused = value
-                    recomputePlaybackState()
-                }
-                "paused-for-cache" -> {
-                    pausedForCache = value
-                    recomputePlaybackState()
-                }
-                "eof-reached" -> {
-                    eofReached = value
-                    recomputePlaybackState()
-                    if (value && fileLoaded && currentUri != null && !completedNotified) {
-                        completedNotified = true
-                        onEpisodeCompleted(snapshot.durationMs)
-                    }
-                }
-                "seeking" -> {
-                    if (value) {
-                        snapshot = snapshot.copy(loadingStage = "Seeking")
-                    } else if (fileLoaded) {
-                        snapshot = snapshot.copy(loadingStage = null)
-                    }
-                }
-            }
-        }
-    }
-
-    @Keep
-    override fun onPropertyDouble(name: String, value: Double) {
-        mainHandler.post {
-            if (destroyed.get() || !value.isFinite()) return@post
-            when (name) {
-                "duration" -> {
-                    val durMs = (value * 1000.0).toLong().coerceAtLeast(0L)
-                    snapshot = snapshot.copy(durationMs = durMs, seekable = durMs > 0L)
-                }
-                "time-pos" -> {
-                    positionMs.longValue = (value * 1000.0).toLong().coerceAtLeast(0L)
-                }
-                "demuxer-cache-time" -> {
-                    val cachedMs = (value * 1000.0).toLong().coerceAtLeast(0L)
-                    bufferedPositionMs.longValue = (positionMs.longValue + cachedMs)
-                        .let { if (snapshot.durationMs > 0L) it.coerceAtMost(snapshot.durationMs) else it }
-                }
-                "container-fps" -> {
-                    val fps = value.toFloat().takeIf { it in 10f..120f } ?: 0f
-                    if (contentFrameRate != fps) {
-                        contentFrameRate = fps
-                        applySurfaceFrameRate()
-                    }
-                }
-                "speed" -> {
-                    val safe = sanitizePlaybackSpeed(value.toFloat())
-                    snapshot = snapshot.copy(speed = safe)
-                }
-            }
-        }
-    }
-
-    @Keep
-    override fun onPropertyLong(name: String, value: Long) {
-        mainHandler.post {
-            if (destroyed.get()) return@post
-            if (name == "video-params/w") {
-                videoWidth = value
-                recomputePlaybackState()
-            }
-        }
-    }
-
-    @Keep
-    override fun onPropertyString(name: String, value: String) {
-        mainHandler.post {
-            if (destroyed.get()) return@post
-            when (name) {
-                "sub-text" -> {
-                    if (fileLoaded && !textDisabled && value.isNotBlank()) {
-                        snapshot = snapshot.copy(captionReceived = true)
-                    }
-                }
-                "hwdec-current" -> {
-                    val label = if (value.isBlank() || value == "no") "libmpv (software)" else "libmpv ($value)"
-                    snapshot = snapshot.copy(decoderName = label)
-                }
-            }
-        }
-    }
-
-    @Keep
-    override fun onTrackListJson(json: String) {
-        mainHandler.post {
-            if (destroyed.get()) return@post
-            val tracks = parseTrackList(json, textDisabled)
-            snapshot = snapshot.copy(tracks = tracks)
-            applySubtitleTrackPolicy(tracks.filter { it.kind == PlayerTrackKind.Text })
-        }
-    }
-
-    @Keep
-    override fun onMpvEvent(eventId: Int, errorCode: Int, errorMessage: String) {
-        mainHandler.post {
-            if (destroyed.get()) return@post
-            if (currentUri == null) return@post
-            when (eventId) {
-                MPV_EVENT_START_FILE -> {
-                    fileLoaded = false
-                    lastLoadError = null
-                    synchronized(recentErrorLogs) { recentErrorLogs.clear() }
-                    playbackRestarted = false
-                    snapshot = snapshot.copy(
-                        state = PlayerPlaybackState.Buffering,
-                        loadingStage = "Preparing video",
-                        videoOutputReady = false,
-                        errorMessage = null,
-                        errorKind = PlayerErrorKind.None,
-                    )
-                }
-                MPV_EVENT_FILE_LOADED -> {
-                    fileLoaded = true
-                    if (!externalSubtitleAdded && handle != 0L) {
-                        externalSubtitleAdded = true
-                        val preferredIdx = SubtitlePolicy.selectPreferredIndex(
-                            tracks = currentSubtitles,
-                            preferredLanguage = preferText,
-                            textDisabled = textDisabled,
-                        )
-                        currentSubtitles.forEachIndexed { idx, track ->
-                            val role = SubtitlePolicy.classifyRole(track.label, track.language)
-                            val mode = if (preferredIdx == idx) "select" else "auto"
-                            val flags = when (role) {
-                                SubtitleTrackRole.Forced, SubtitleTrackRole.SignsAndSongs -> "$mode+forced"
-                                SubtitleTrackRole.Sdh -> "$mode+hearing-impaired"
-                                SubtitleTrackRole.Standard -> mode
-                            }
-                            val normalizedLang = SubtitlePolicy.normalizeLanguage(track.language) ?: track.language
-                            val rc = MpvNative.nativeCommand(handle, arrayOf(
-                                "sub-add", track.uri.toString(), flags,
-                                track.label, normalizedLang,
-                            ))
-                            if (rc < 0) {
-                                Log.w(TAG, "libmpv sub-add failed rc=$rc lang=$normalizedLang")
-                            }
-                        }
-                        if (textDisabled) {
-                            MpvNative.nativeSetPropertyString(handle, "sid", "no")
-                            setSecondarySubtitle("no")
-                        }
-                    }
-                    applySubtitleTrackPolicy(snapshot.textTracks)
-                    recomputePlaybackState()
-                }
-                MPV_EVENT_PLAYBACK_RESTART -> {
-                    playbackRestarted = true
-                    recomputePlaybackState()
-                }
-                MPV_EVENT_SEEK -> {
-                    recomputePlaybackState()
-                }
-                MPV_EVENT_END_FILE -> {
-                    if (errorCode != 0) {
-                        handleMpvFailure(errorCode, errorMessage)
-                    } else {
-                        eofReached = true
-                        recomputePlaybackState()
-                    }
-                }
-                MPV_EVENT_LOG_MESSAGE -> {
-                    val sanitized = PlaybackDiagnosticBuffer.redactText(errorMessage).trim()
-                    if (sanitized.isNotEmpty()) {
-                        synchronized(recentErrorLogs) {
-                            if (recentErrorLogs.size >= MAX_RECENT_LOG_LINES) recentErrorLogs.removeFirst()
-                            recentErrorLogs.addLast(sanitized.take(240))
-                        }
-                    }
-                    val kind = MpvErrorPolicy.classify(errorMessage)
-                    if (kind != PlayerErrorKind.Unknown && (lastLoadError == null ||
-                            kind == PlayerErrorKind.Unauthorized || kind == PlayerErrorKind.Expired)
-                    ) {
-                        lastLoadError = kind
-                    }
-                }
+        runCatching {
+            worker.execute {
+                runCatching { detachSurfaceNow(instance) }
+                runCatching { instance.removeObserver(eventObserver) }
+                runCatching { instance.removeLogObserver(logObserver) }
+                runCatching { instance.close() }
+                worker.shutdown()
             }
         }
     }
@@ -939,12 +838,221 @@ internal class MpvPlayerTransport(
         )
     }
 
-    private fun handleMpvFailure(code: Int, detail: String) {
+    private val logObserver = object : MPV.LogObserver {
+        override fun logMessage(prefix: String, level: Int, text: String) {
+            val sanitized = PlaybackDiagnosticBuffer.redactText("[$prefix] $text").trim()
+            if (sanitized.isNotEmpty()) {
+                synchronized(recentErrorLogs) {
+                    if (recentErrorLogs.size >= MAX_RECENT_LOG_LINES) recentErrorLogs.removeFirst()
+                    recentErrorLogs.addLast(sanitized.take(240))
+                }
+            }
+            val kind = MpvErrorPolicy.classify(text)
+            if (kind != PlayerErrorKind.Unknown && (lastLoadError == null ||
+                    kind == PlayerErrorKind.Unauthorized || kind == PlayerErrorKind.Expired)
+            ) {
+                lastLoadError = kind
+            }
+        }
+    }
+
+    private val eventObserver = object : MPV.EventObserver {
+        override fun eventProperty(property: String) = Unit
+
+        override fun eventProperty(property: String, value: Boolean) {
+            mainHandler.post {
+                if (destroyed.get()) return@post
+                when (property) {
+                    "pause" -> {
+                        paused = value
+                        recomputePlaybackState()
+                    }
+                    "paused-for-cache" -> {
+                        pausedForCache = value
+                        recomputePlaybackState()
+                    }
+                    "eof-reached" -> {
+                        eofReached = value
+                        recomputePlaybackState()
+                        if (value && fileLoaded && currentUri != null && !completedNotified) {
+                            completedNotified = true
+                            onEpisodeCompleted(snapshot.durationMs)
+                        }
+                    }
+                    "seeking" -> {
+                        if (value) {
+                            snapshot = snapshot.copy(loadingStage = "Seeking")
+                        } else if (fileLoaded) {
+                            snapshot = snapshot.copy(loadingStage = null)
+                        }
+                    }
+                }
+            }
+        }
+
+        override fun eventProperty(property: String, value: Double) {
+            mainHandler.post {
+                if (destroyed.get() || !value.isFinite()) return@post
+                when (property) {
+                    "duration" -> {
+                        val durMs = (value * 1000.0).toLong().coerceAtLeast(0L)
+                        snapshot = snapshot.copy(durationMs = durMs, seekable = durMs > 0L)
+                    }
+                    "time-pos" -> {
+                        positionMs.longValue = (value * 1000.0).toLong().coerceAtLeast(0L)
+                    }
+                    "demuxer-cache-time" -> {
+                        val cachedMs = (value * 1000.0).toLong().coerceAtLeast(0L)
+                        bufferedPositionMs.longValue = (positionMs.longValue + cachedMs)
+                            .let { if (snapshot.durationMs > 0L) it.coerceAtMost(snapshot.durationMs) else it }
+                    }
+                    "container-fps" -> {
+                        val fps = value.toFloat().takeIf { it in 10f..120f } ?: 0f
+                        if (contentFrameRate != fps) {
+                            contentFrameRate = fps
+                            applySurfaceFrameRate()
+                        }
+                    }
+                    "speed" -> {
+                        snapshot = snapshot.copy(speed = sanitizePlaybackSpeed(value.toFloat()))
+                    }
+                }
+            }
+        }
+
+        override fun eventProperty(property: String, value: Long) {
+            mainHandler.post {
+                if (destroyed.get()) return@post
+                if (property == "video-params/w") {
+                    videoWidth = value
+                    recomputePlaybackState()
+                }
+            }
+        }
+
+        override fun eventProperty(property: String, value: String) {
+            mainHandler.post {
+                if (destroyed.get()) return@post
+                when (property) {
+                    "sub-text" -> {
+                        if (fileLoaded && !textDisabled && value.isNotBlank()) {
+                            snapshot = snapshot.copy(captionReceived = true)
+                        }
+                    }
+                    "hwdec-current" -> {
+                        val label = if (value.isBlank() || value == "no") "Spyou-MPV (software)" else "Spyou-MPV ($value)"
+                        snapshot = snapshot.copy(decoderName = label)
+                    }
+                }
+            }
+        }
+
+        override fun eventProperty(property: String, value: MPVNode) {
+            if (property != "track-list") return
+            val json = runCatching { value.toJson() }.getOrDefault("[]")
+            mainHandler.post {
+                if (destroyed.get()) return@post
+                val tracks = parseTrackList(json, textDisabled)
+                snapshot = snapshot.copy(tracks = tracks)
+                applySubtitleTrackPolicy(tracks.filter { it.kind == PlayerTrackKind.Text })
+            }
+        }
+
+        override fun event(eventId: Int, data: MPVNode) {
+            val endReason = if (eventId == MPV.mpvEvent.MPV_EVENT_END_FILE) data["reason"]?.asString().orEmpty() else ""
+            val endError = if (eventId == MPV.mpvEvent.MPV_EVENT_END_FILE) data["file_error"]?.asString().orEmpty() else ""
+            mainHandler.post {
+                if (destroyed.get() || currentUri == null) return@post
+                when (eventId) {
+                    MPV.mpvEvent.MPV_EVENT_START_FILE -> {
+                        fileLoaded = false
+                        lastLoadError = null
+                        synchronized(recentErrorLogs) { recentErrorLogs.clear() }
+                        playbackRestarted = false
+                        snapshot = snapshot.copy(
+                            state = PlayerPlaybackState.Buffering,
+                            loadingStage = "Preparing video",
+                            videoOutputReady = false,
+                            errorMessage = null,
+                            errorKind = PlayerErrorKind.None,
+                        )
+                    }
+                    MPV.mpvEvent.MPV_EVENT_FILE_LOADED -> {
+                        fileLoaded = true
+                        if (!externalSubtitleAdded) {
+                            externalSubtitleAdded = true
+                            val preferredIdx = SubtitlePolicy.selectPreferredIndex(
+                                tracks = currentSubtitles,
+                                preferredLanguage = preferText,
+                                textDisabled = textDisabled,
+                                autoSelectAss = currentStyle.autoSelectAssSubtitles,
+                            )
+                            val subs = currentSubtitles
+                            val disabled = textDisabled
+                            exec { instance ->
+                                subs.forEachIndexed { idx, track ->
+                                    val role = SubtitlePolicy.classifyRole(track.label, track.language)
+                                    val isPreferred = preferredIdx == idx
+                                    val flags = if (isPreferred) {
+                                        when (role) {
+                                            SubtitleTrackRole.Forced, SubtitleTrackRole.SignsAndSongs -> "select+forced"
+                                            SubtitleTrackRole.Sdh -> "select+hearing-impaired"
+                                            SubtitleTrackRole.Standard -> "select"
+                                        }
+                                    } else {
+                                        "auto"
+                                    }
+                                    val normalizedLang = SubtitlePolicy.normalizeLanguage(track.language) ?: track.language
+                                    val rc = instance.command("sub-add", track.uri.toString(), flags, track.label, normalizedLang)
+                                    if (rc < 0) Log.w(TAG, "Spyou-MPV sub-add failed rc=$rc lang=$normalizedLang")
+                                }
+                                if (disabled || preferredIdx == null) {
+                                    // Keep sid=no if disabled or if no non-ASS match existed.
+                                    instance.setPropertyString("sid", "no")
+                                    instance.setPropertyString("secondary-sid", "no")
+                                }
+                            }
+                            if (preferredIdx != null) {
+                                secondarySubtitleId = "no"
+                            }
+                        }
+                        applySubtitleTrackPolicy(snapshot.textTracks)
+                        recomputePlaybackState()
+                    }
+                    MPV.mpvEvent.MPV_EVENT_PLAYBACK_RESTART -> {
+                        playbackRestarted = true
+                        recomputePlaybackState()
+                    }
+                    MPV.mpvEvent.MPV_EVENT_SEEK -> recomputePlaybackState()
+                    MPV.mpvEvent.MPV_EVENT_END_FILE -> {
+                        if (endReason == "error") {
+                            handleMpvFailure(endError.ifBlank { endReason })
+                        } else if (endReason == "eof") {
+                            eofReached = true
+                            recomputePlaybackState()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun handleMpvFailure(detail: String) {
         val kind = lastLoadError ?: MpvErrorPolicy.classify(detail)
         val logsSnapshot = recentLogsSnapshot()
-        Log.w(TAG, "libmpv end-file code=$code kind=$kind logs=${logsSnapshot.size}")
-        if (kind == PlayerErrorKind.DecoderInit && !hwdecFallbackAttempted && activeHwdecMode != "no") {
-            retryWithCopyBackDecoder()
+        Log.w(TAG, "Spyou-MPV end-file kind=$kind detail=$detail logs=${logsSnapshot.size}")
+        if (!fileLoaded && !voFallbackAttempted && currentVo != FALLBACK_VO &&
+            (detail.contains("vo", ignoreCase = true) || kind == PlayerErrorKind.DecoderInit)
+        ) {
+            voFallbackAttempted = true
+            currentVo = FALLBACK_VO
+            retryLoadWithCurrentState("Switching video output to $FALLBACK_VO")
+            return
+        }
+        if (kind == PlayerErrorKind.DecoderInit && !hwdecFallbackAttempted && activeHwdecMode != "mediacodec-copy") {
+            hwdecFallbackAttempted = true
+            activeHwdecMode = "mediacodec-copy"
+            retryLoadWithCurrentState("Retrying with MediaCodec copy-back")
             return
         }
         val message = when (kind) {
@@ -960,7 +1068,7 @@ internal class MpvPlayerTransport(
                 record(
                     PlaybackDiagnosticEvent(
                         timestampMs = System.currentTimeMillis(),
-                        stage = "mpv-log",
+                        stage = "spyou-mpv-log",
                         resourceType = "media",
                         detail = logLine,
                     ),
@@ -969,16 +1077,16 @@ internal class MpvPlayerTransport(
             record(
                 PlaybackDiagnosticEvent(
                     timestampMs = System.currentTimeMillis(),
-                    stage = "mpv-end-file",
+                    stage = "spyou-mpv-end-file",
                     resourceType = "media",
                     redactedUrl = currentUri?.let { PlaybackDiagnosticBuffer.redactUrl(it.toString()) },
-                    detail = "code=$code ${PlaybackDiagnosticBuffer.redactText(detail)}",
+                    detail = PlaybackDiagnosticBuffer.redactText(detail),
                 ),
             )
         }.formatReport(
             engine = PlayerEngineKind.LibMpv,
             errorKind = kind,
-            errorCodeName = "MPV_END_FILE_$code",
+            errorCodeName = "SPYOU_MPV_ERROR",
             message = message,
         )
         snapshot = snapshot.copy(
@@ -991,26 +1099,26 @@ internal class MpvPlayerTransport(
         )
     }
 
-    private fun retryWithCopyBackDecoder() {
+    private fun retryLoadWithCurrentState(stage: String) {
         val uri = currentUri ?: return
-        val h = handle
-        if (h == 0L || destroyed.get()) return
-        hwdecFallbackAttempted = true
         fileLoaded = false
-        snapshot = snapshot.copy(tracks = emptyList())
+        snapshot = snapshot.copy(tracks = emptyList(), loadingStage = stage)
         externalSubtitleAdded = false
         primarySubtitleId = null
+        manualSubtitleSelected = false
         setSecondarySubtitle("no")
-        activeHwdecMode = "mediacodec-copy"
-        try {
-            Log.i(TAG, "Hardware decode failed; retrying libmpv with copy-back decoding (hwdec=mediacodec-copy).")
-        } catch (_: RuntimeException) {
-        }
         val resumePos = positionMs.longValue.coerceAtLeast(0L)
-        MpvNative.nativeSetPropertyString(h, "hwdec", activeHwdecMode)
-        MpvNative.nativeSetPropertyString(h, "sid", if (textDisabled) "no" else "auto")
-        MpvNative.nativeSetPropertyString(h, "start", if (resumePos > 0L) "+${resumePos / 1000.0}" else "none")
-        MpvNative.nativeCommand(h, arrayOf("loadfile", uri.toString(), "replace"))
+        val startOpt = if (resumePos > 0L) "+%.3f".format(Locale.US, resumePos / 1000.0) else "none"
+        exec { instance ->
+            instance.setPropertyString("vo", currentVo)
+            instance.setPropertyString("hwdec", activeHwdecMode)
+            instance.setPropertyString("sid", "no")
+            if (resumePos > 0L) {
+                instance.command("loadfile", uri.toString(), "replace", "-1", "start=$startOpt")
+            } else {
+                instance.command("loadfile", uri.toString(), "replace")
+            }
+        }
     }
 
     private fun recomputePlaybackState() {
@@ -1035,31 +1143,48 @@ internal class MpvPlayerTransport(
     }
 
     private fun setSecondarySubtitle(id: String) {
-        val h = handle
-        if (h == 0L || secondarySubtitleId == id) return
-        if (MpvNative.nativeSetPropertyString(h, "secondary-sid", id) >= 0) secondarySubtitleId = id
+        if (secondarySubtitleId == id) return
+        secondarySubtitleId = id
+        exec { it.setPropertyString("secondary-sid", id) }
     }
 
     private fun applySubtitleTrackPolicy(tracks: List<PlayerTrackOption>) {
-        if (!fileLoaded || textDisabled || SubtitlePolicy.decodePreference(preferText).disabled) return
-        val preferred = SubtitlePolicy.explicitRoleTrack(tracks, preferText)
-        if (primarySubtitleId == null && preferred != null) {
-            val id = preferred.id.substringAfterLast(':')
+        if (!fileLoaded || textDisabled || SubtitlePolicy.decodePreference(preferText).disabled) {
+            exec { it.setPropertyString("sid", "no") }
             setSecondarySubtitle("no")
-            if (MpvNative.nativeSetPropertyString(handle, "sid", id) >= 0) primarySubtitleId = id
+            return
+        }
+        val autoAss = currentStyle.autoSelectAssSubtitles
+        if (!manualSubtitleSelected && primarySubtitleId == null) {
+            val preferred = SubtitlePolicy.selectPreferredTrackOption(
+                tracks = tracks,
+                preferredLanguage = preferText,
+                textDisabled = textDisabled,
+                autoSelectAss = autoAss,
+            )
+            if (preferred != null) {
+                val id = preferred.id.substringAfterLast(':')
+                primarySubtitleId = id
+                setSecondarySubtitle("no")
+                exec { it.setPropertyString("sid", id) }
+            } else {
+                // Keep unselected if only ASS/SSA tracks exist and autoSelectAss is false.
+                exec { it.setPropertyString("sid", "no") }
+                setSecondarySubtitle("no")
+            }
         }
         updateSecondarySubtitle(tracks)
     }
 
     private fun updateSecondarySubtitle(tracks: List<PlayerTrackOption>, explicit: PlayerTrackOption? = null) {
-        val h = handle
-        if (h == 0L || !fileLoaded || textDisabled || !currentStyle.autoPairForcedSigns) {
+        if (!fileLoaded || textDisabled || !currentStyle.autoPairForcedSigns) {
             setSecondarySubtitle("no")
             return
         }
-        val sid = primarySubtitleId ?: MpvNative.nativeGetPropertyString(h, "sid")
+        val sid = primarySubtitleId ?: return
         val primary = explicit ?: tracks.firstOrNull { it.id.substringAfterLast(':') == sid }
-        setSecondarySubtitle(SubtitlePolicy.secondaryTrack(primary, tracks)?.id?.substringAfterLast(':') ?: "no")
+        val paired = SubtitlePolicy.secondaryTrack(primary, tracks, autoSelectAss = currentStyle.autoSelectAssSubtitles)
+        setSecondarySubtitle(paired?.id?.substringAfterLast(':') ?: "no")
     }
 
     private fun parseTrackList(json: String, textDisabled: Boolean): List<PlayerTrackOption> {
@@ -1080,6 +1205,10 @@ internal class MpvPlayerTransport(
                 val title = obj.optString("title").takeIf { it.isNotBlank() }
                 val codec = obj.optString("codec").takeIf { it.isNotBlank() }
                 val label = title ?: lang?.uppercase(Locale.US) ?: codec ?: "Track $idNum"
+                val isAss = kind == PlayerTrackKind.Text && SubtitlePolicy.isAssOrSsaFormat(
+                    codecs = codec,
+                    declaredFormat = obj.optString("external-filename").takeIf { it.isNotBlank() },
+                )
                 val selected = obj.optBoolean("selected", false) &&
                     (kind != PlayerTrackKind.Text || (!textDisabled && idNum.toString() != secondarySubtitleId))
                 result += PlayerTrackOption(
@@ -1090,6 +1219,8 @@ internal class MpvPlayerTransport(
                     selected = selected,
                     subtitleRole = SubtitlePolicy.classifyRole(label, lang, obj.optBoolean("forced")),
                     isDefault = obj.optBoolean("default"),
+                    mimeType = if (isAss) "text/x-ssa" else codec,
+                    isAss = isAss,
                 )
             }
             result
@@ -1160,21 +1291,30 @@ internal object MpvSubtitleFontExporter {
             }
             check(staging.renameTo(font))
         }
+        val cacert = File(directory, "cacert.pem")
+        if (!cacert.exists()) {
+            runCatching {
+                val staging = File(directory, "cacert.pem.tmp")
+                context.assets.open("mpv/cacert.pem").use { input ->
+                    staging.outputStream().use { input.copyTo(it) }
+                }
+                staging.renameTo(cacert)
+            }
+        }
         directory.absolutePath
     }.getOrNull()
 }
 
 /**
  * Exports Android's default [X509TrustManager] root CA certificates to a private
- * PEM bundle in `cacheDir` so libmpv/FFmpeg (MbedTLS) can verify HTTPS streams
- * with `tls-verify=yes`. Regenerates when missing or when `Build.FINGERPRINT` changes.
+ * PEM bundle in `cacheDir` so Spyou-MPV/FFmpeg can verify HTTPS streams with `tls-verify=yes`.
  */
 internal object MpvCaBundleExporter {
     private const val CA_FILENAME = "mpv_cacert.pem"
     private const val FINGERPRINT_FILENAME = "mpv_cacert.pem.fingerprint"
     private val lock = Any()
 
-    fun export(cacheDir: File, fingerprint: String = android.os.Build.FINGERPRINT.orEmpty()): File? =
+    fun export(cacheDir: File, fingerprint: String = Build.FINGERPRINT.orEmpty()): File? =
         synchronized(lock) {
             runCatching {
                 cacheDir.mkdirs()

@@ -336,6 +336,7 @@ internal class StillPreferencesStore internal constructor(
                     bottomMargin = playbackPrefs.getFloat(KEY_SUBTITLE_MARGIN, defaults.subtitleStyle.bottomMargin),
                     autoPairForcedSigns = playbackPrefs.getBoolean(KEY_SUBTITLE_PAIR, defaults.subtitleStyle.autoPairForcedSigns),
                     overrideAssStyles = playbackPrefs.getBoolean(KEY_SUBTITLE_ASS, defaults.subtitleStyle.overrideAssStyles),
+                    autoSelectAssSubtitles = playbackPrefs.getBoolean(KEY_SUBTITLE_AUTO_SELECT_ASS, defaults.subtitleStyle.autoSelectAssSubtitles),
                     delayMs = playbackPrefs.getInt(KEY_SUBTITLE_DELAY, defaults.subtitleStyle.delayMs),
                 ).sanitized(),
             ),
@@ -366,6 +367,7 @@ internal class StillPreferencesStore internal constructor(
             .putFloat(KEY_SUBTITLE_MARGIN, prefs.subtitleStyle.bottomMargin)
             .putBoolean(KEY_SUBTITLE_PAIR, prefs.subtitleStyle.autoPairForcedSigns)
             .putBoolean(KEY_SUBTITLE_ASS, prefs.subtitleStyle.overrideAssStyles)
+            .putBoolean(KEY_SUBTITLE_AUTO_SELECT_ASS, prefs.subtitleStyle.autoSelectAssSubtitles)
             .putInt(KEY_SUBTITLE_DELAY, prefs.subtitleStyle.delayMs)
             .apply()
         playbackPreferencesFlow.value = prefs
@@ -419,6 +421,7 @@ internal class StillPreferencesStore internal constructor(
         private const val KEY_SUBTITLE_MARGIN = "subtitle_bottom_margin"
         private const val KEY_SUBTITLE_PAIR = "subtitle_auto_pair"
         private const val KEY_SUBTITLE_ASS = "subtitle_override_ass"
+        private const val KEY_SUBTITLE_AUTO_SELECT_ASS = "subtitle_auto_select_ass"
         private const val KEY_SUBTITLE_DELAY = "subtitle_delay_ms"
 
         private val VALID_QUALITIES = setOf("auto", "1080p", "720p", "480p")
