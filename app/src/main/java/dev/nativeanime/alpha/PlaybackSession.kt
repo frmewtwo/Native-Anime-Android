@@ -180,6 +180,14 @@ internal class PlaybackSession(
             persist()
         }
         media3Transport.onTrackPreferencesChanged = ::setTrackPreferences
+        media3Transport.onQualityPreferenceChanged = { quality ->
+            val normalized = uniffi.native_anime_core.normalizePlaybackQuality(quality)
+            val current = playbackPrefs
+            if (current.qualityPreference != normalized) {
+                playbackPrefs = current.copy(qualityPreference = normalized)
+                StillPreferencesStore.get(context).setQualityPreference(normalized)
+            }
+        }
         scope.launch {
             while (isActive) {
                 delay(250)
@@ -219,13 +227,18 @@ internal class PlaybackSession(
         val duration = snapshot.durationMs
         val position = active.positionMs.longValue
         if (duration <= 0) return
-        val remaining = ((duration - position).coerceAtLeast(0) / speed.coerceAtLeast(0.25f)).toLong()
-        val maxLead = if (cachedEpisode?.expiresAtMs == null) 12_000L else 35_000L
-        val lead = (recentResolutionMs * 3 + 3_000).coerceIn(8_000L, maxLead)
-        if (position < duration * 0.85 || remaining > lead) {
+        val shouldPrefetch = uniffi.native_anime_core.shouldPrefetchNextEpisode(
+            positionMs = position,
+            durationMs = duration,
+            speed = speed,
+            recentResolutionMs = recentResolutionMs.coerceAtLeast(0L).toULong(),
+            hasExpiry = cachedEpisode?.expiresAtMs != null,
+        )
+        if (!shouldPrefetch) {
             if (prefetch?.result?.isActive == true) clearPrefetch()
             return
         }
+        val remaining = ((duration - position).coerceAtLeast(0) / speed.coerceAtLeast(0.25f)).toLong()
         val nextIndex = nextConsecutivePlaybackEpisode(loadGeneration)?.toInt() ?: return
         val next = request.episodes[nextIndex]
         if (!next.requiresExtensionResolution) return
@@ -677,7 +690,10 @@ internal class PlaybackSession(
         }
         return first.await().also {
             val elapsed = (SystemClock.elapsedRealtime() - resolutionStarted).coerceIn(750L, 15_000L)
-            recentResolutionMs = (recentResolutionMs * 2 + elapsed) / 3
+            recentResolutionMs = uniffi.native_anime_core.updateResolutionEwmaMs(
+                previousMs = recentResolutionMs.coerceAtLeast(0L).toULong(),
+                elapsedMs = elapsed.coerceAtLeast(0L).toULong(),
+            ).toLong()
         }
     }
 

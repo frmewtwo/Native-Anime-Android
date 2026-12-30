@@ -221,6 +221,11 @@ private object SeriesArtCache {
     fun put(animeId: Long, entry: Entry) {
         map[animeId] = entry
     }
+
+    @Synchronized
+    fun clear() {
+        map.clear()
+    }
 }
 
 @Composable
@@ -274,6 +279,9 @@ internal fun CatalogApp(playback: PlaybackSessionModel) {
             connection = artworkFailure(error)
             if (connection == ArtworkConnection.Rejected) validated = false
         }
+    }
+    LaunchedEffect(cacheClearEpoch) {
+        if (cacheClearEpoch > 0L) SeriesArtCache.clear()
     }
     val posters = remember(artworkToken, cacheClearEpoch) {
         VisiblePosters(artworkToken, scope, onError = reportArtworkError)
@@ -875,11 +883,8 @@ internal class VisiblePosters(
     }
 }
 
-private fun parseEpisodeNumber(episodeKey: String, animeId: Long): Int? {
-    val suffix = episodeKey.removePrefix("al-$animeId-ep-")
-    if (suffix == episodeKey) return null
-    return suffix.substringBefore('-').toIntOrNull()
-}
+private fun parseEpisodeNumber(episodeKey: String, animeId: Long): Int? =
+    EpisodeDisplayResolver.parseEpisodeKey(episodeKey, animeId).episodeNumber
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable

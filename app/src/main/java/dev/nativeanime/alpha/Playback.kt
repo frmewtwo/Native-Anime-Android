@@ -290,6 +290,7 @@ internal class Media3PlayerTransport(
     private var preferAudio: String? = null
     private var preferText: String? = null
     private var textDisabled: Boolean = initialTextDisabled
+    private var autoSelectAssSubtitles: Boolean = false
     private var selectedQualityId: String? = null
 
     fun attach(
@@ -565,7 +566,7 @@ internal class Media3PlayerTransport(
         when (option.kind) {
             PlayerTrackKind.Audio -> preferAudio = handle.language
             PlayerTrackKind.Text -> {
-                if (!option.isAss) {
+                if (!option.isAss || autoSelectAssSubtitles) {
                     preferText = SubtitlePolicy.encodePreference(handle.language, option.label, role = option.subtitleRole)
                 }
                 textDisabled = false
@@ -588,6 +589,7 @@ internal class Media3PlayerTransport(
     }
 
     fun applyPreferredSubtitleRole(autoSelectAss: Boolean = false) {
+        this.autoSelectAssSubtitles = autoSelectAss
         val active = engine ?: return
         val hasManualOverride = active.trackSelectionParameters.overrides.values.any {
             it.type == C.TRACK_TYPE_TEXT
@@ -1110,7 +1112,7 @@ internal fun PlaybackScreen(
                 } else {
                     format.sampleMimeType
                 }
-                group.isTrackSelected(index) && sourceMime == MimeTypes.TEXT_SSA
+                group.isTrackSelected(index) && SubtitlePolicy.isAssOrSsaFormat(sourceMime, format.label, null)
             }
         } == true
         val preserveAss = !style.overrideAssStyles && hasSelectedAss

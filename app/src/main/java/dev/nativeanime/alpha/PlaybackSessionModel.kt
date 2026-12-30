@@ -222,4 +222,6 @@ private fun Bundle.readRequest(): PlaybackSessionRequest? {
 
 // Legacy saved requests have portable AniList episode keys only for unambiguous episodes.
 internal fun canResolveLegacyEpisode(animeId: Long, number: Int, key: String): Boolean =
-    animeId in 1L..UInt.MAX_VALUE.toLong() && number > 0 && key == "al-$animeId-ep-$number"
+    animeId in 1L..UInt.MAX_VALUE.toLong() &&
+        number > 0 &&
+        uniffi.native_anime_core.isLegacyCanonicalEpisodeKey(animeId.toUInt(), number.toUInt(), key)

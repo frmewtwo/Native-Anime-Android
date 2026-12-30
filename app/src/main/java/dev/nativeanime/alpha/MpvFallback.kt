@@ -33,6 +33,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import javax.net.ssl.TrustManagerFactory
@@ -358,7 +359,7 @@ internal class MpvPlayerTransport(
     private var externalSubtitleAdded = false
     private var preferAudio: String? = null
     private var preferText: String? = null
-    private var textDisabled: Boolean = initialTextDisabled
+    @Volatile private var textDisabled: Boolean = initialTextDisabled
     private var hwdecFallbackAttempted = false
     private var activeHwdecMode = "auto"
     private var requestedPlay = false
@@ -366,7 +367,7 @@ internal class MpvPlayerTransport(
     private var pausedForCache = false
     private var eofReached = false
     private var fileLoaded = false
-    private var lastLoadError: PlayerErrorKind? = null
+    private val lastLoadError = AtomicReference<PlayerErrorKind?>(null)
     private val recentErrorLogs = ArrayDeque<String>(MAX_RECENT_LOG_LINES)
     private var completedNotified = false
     private var activeSurfaceOwner: Any? = null
@@ -557,8 +558,8 @@ internal class MpvPlayerTransport(
         activeSurfaceWidth = 0
         activeSurfaceHeight = 0
         if (mpv == null || destroyed.get()) return
-        // Android destroys the Surface immediately after surfaceDestroyed returns, so wait synchronously.
-        callSync(timeoutMs = 1_500L) { detachSurfaceNow(it); true }
+        // Android destroys the Surface immediately after surfaceDestroyed returns, so wait briefly without ANRing the UI thread.
+        callSync(timeoutMs = 250L) { detachSurfaceNow(it); true }
     }
 
     fun loadMedia(
@@ -598,7 +599,7 @@ internal class MpvPlayerTransport(
         this.manualSubtitleSelected = false
         this.secondarySubtitleId = "no"
         this.currentHeaders = headers
-        this.lastLoadError = null
+        this.lastLoadError.set(null)
         this.currentSubtitles = subtitles
         this.playbackRestarted = false
         this.videoWidth = 0L
@@ -1010,10 +1011,14 @@ internal class MpvPlayerTransport(
                 }
             }
             val kind = MpvErrorPolicy.classify(text)
-            if (kind != PlayerErrorKind.Unknown && (lastLoadError == null ||
-                    kind == PlayerErrorKind.Unauthorized || kind == PlayerErrorKind.Expired)
-            ) {
-                lastLoadError = kind
+            if (kind != PlayerErrorKind.Unknown) {
+                lastLoadError.updateAndGet { prev ->
+                    if (prev == null || kind == PlayerErrorKind.Unauthorized || kind == PlayerErrorKind.Expired) {
+                        kind
+                    } else {
+                        prev
+                    }
+                }
             }
         }
     }
@@ -1118,11 +1123,11 @@ internal class MpvPlayerTransport(
         override fun eventProperty(property: String, value: MPVNode) {
             if (property != "track-list") return
             val json = runCatching { value.toJson() }.getOrDefault("[]")
+            val parsedTracks = parseTrackList(json, textDisabled)
             mainHandler.post {
                 if (destroyed.get()) return@post
-                val tracks = parseTrackList(json, textDisabled)
-                snapshot = snapshot.copy(tracks = tracks)
-                applySubtitleTrackPolicy(tracks.filter { it.kind == PlayerTrackKind.Text })
+                snapshot = snapshot.copy(tracks = parsedTracks)
+                applySubtitleTrackPolicy(parsedTracks.filter { it.kind == PlayerTrackKind.Text })
             }
         }
 
@@ -1134,7 +1139,7 @@ internal class MpvPlayerTransport(
                 when (eventId) {
                     MPV.mpvEvent.MPV_EVENT_START_FILE -> {
                         fileLoaded = false
-                        lastLoadError = null
+                        lastLoadError.set(null)
                         synchronized(recentErrorLogs) { recentErrorLogs.clear() }
                         playbackRestarted = false
                         snapshot = snapshot.copy(
@@ -1214,7 +1219,7 @@ internal class MpvPlayerTransport(
     }
 
     private fun handleMpvFailure(detail: String) {
-        val kind = lastLoadError ?: MpvErrorPolicy.classify(detail)
+        val kind = lastLoadError.get() ?: MpvErrorPolicy.classify(detail)
         val logsSnapshot = recentLogsSnapshot()
         Log.w(TAG, "Spyou-MPV end-file kind=$kind logs=${logsSnapshot.size}")
         if (!fileLoaded && !voFallbackAttempted && currentVo != FALLBACK_VO &&

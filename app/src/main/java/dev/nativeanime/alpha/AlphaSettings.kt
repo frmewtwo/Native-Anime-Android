@@ -860,7 +860,9 @@ internal fun AlphaSettings(
                                 val loader = SingletonImageLoader.get(context)
                                 val cleared = withContext(Dispatchers.IO) {
                                     loader.diskCache?.clear()
-                                    clearCatalogCache()
+                                    val catalogCleared = clearCatalogCache()
+                                    runCatching { StillDatabase.get(context).clearEpisodeCatalog() }
+                                    catalogCleared
                                 }
                                 loader.memoryCache?.clear()
                                 store.bumpCacheClearEpoch()
