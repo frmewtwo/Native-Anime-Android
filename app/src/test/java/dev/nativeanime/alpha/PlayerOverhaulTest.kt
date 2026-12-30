@@ -75,7 +75,13 @@ class PlayerOverhaulTest {
         assertEquals("", overrideStrings["sub-ass-style-overrides"])
         assertEquals("Plus Jakarta Sans", overrideStrings["sub-font"])
         assertEquals(SubtitleColorPreset.Yellow.mpvColorHex, overrideStrings["sub-color"])
+        assertEquals("#FF000000", overrideStrings["sub-outline-color"])
+        assertNull(overrideStrings["sub-shadow-color"])
         assertEquals("background-box", overrideStrings["sub-border-style"])
+        assertEquals("no", overrideStrings["blend-subtitles"])
+        assertEquals("no", overrideStrings["sub-bold"])
+        assertEquals("no", overrideStrings["sub-italic"])
+        assertEquals("no", overrideStrings["sub-gray"])
         assertEquals("88", overrideStrings["sub-pos"])
         assertEquals("0", overrideStrings["sub-margin-y"])
         assertEquals("yes", overrideStrings["sub-scale-by-window"])
@@ -84,8 +90,9 @@ class PlayerOverhaulTest {
         assertEquals("yes", overrideStrings["sub-use-margins"])
         assertEquals("no", overrideStrings["sub-ass-force-margins"])
         assertEquals(1.3, forcedDoubles["sub-scale"]!!, 0.001)
-        assertEquals(3.0, forcedDoubles["sub-outline-size"]!!, 0.001)
-        assertEquals(2.0, forcedDoubles["sub-shadow-offset"]!!, 0.001)
+        assertEquals(0.0, forcedDoubles["sub-outline-size"]!!, 0.001)
+        assertEquals(4.0, forcedDoubles["sub-shadow-offset"]!!, 0.001)
+        assertEquals(0.0, forcedDoubles["sub-spacing"]!!, 0.001)
         assertEquals(0.25, forcedDoubles["sub-delay"]!!, 0.001)
 
         val authoredPlan = MpvSubtitleStylePolicy.buildProperties(styled.copy(overrideAssStyles = false), subPos = 94)
@@ -94,6 +101,43 @@ class PlayerOverhaulTest {
         assertEquals("no", authoredStrings["sub-ass-override"])
         assertEquals("no", authoredStrings["secondary-sub-ass-override"])
         assertEquals("", authoredStrings["sub-ass-style-overrides"])
+    }
+
+    @Test
+    fun mpvEdgePresetsUseBalancedOutlineAndShadowWithoutAliasCollision() {
+        val drop = MpvSubtitleStylePolicy.buildProperties(SubtitleStyleConfig(edge = SubtitleEdgePreset.DropShadow), 94)
+        assertEquals(0.0, drop.outlineSize, 0.001)
+        assertEquals(1.5, drop.shadowOffset, 0.001)
+        assertEquals("#80000000", drop.backColorHex)
+
+        val outline = MpvSubtitleStylePolicy.buildProperties(SubtitleStyleConfig(edge = SubtitleEdgePreset.Outline), 94)
+        assertEquals(1.5, outline.outlineSize, 0.001)
+        assertEquals(0.0, outline.shadowOffset, 0.001)
+        assertEquals("#00000000", outline.backColorHex)
+
+        val both = MpvSubtitleStylePolicy.buildProperties(SubtitleStyleConfig(edge = SubtitleEdgePreset.Both), 94)
+        assertEquals(1.5, both.outlineSize, 0.001)
+        assertEquals(1.2, both.shadowOffset, 0.001)
+        assertEquals("#70000000", both.backColorHex)
+
+        val none = MpvSubtitleStylePolicy.buildProperties(SubtitleStyleConfig(edge = SubtitleEdgePreset.None, boxOpacity = 0f), 94)
+        assertEquals(0.0, none.outlineSize, 0.001)
+        assertEquals(0.0, none.shadowOffset, 0.001)
+        assertEquals("#00000000", none.backColorHex)
+        assertFalse(none.stringProperties.any { it.first == "sub-shadow-color" })
+    }
+
+    @Test
+    fun mpvColorEquivalenceAndFontsConfEscapePaths() {
+        assertTrue(MpvSubtitleStylePolicy.colorsEquivalent("#FFFFFFFF", "#FFFFFF"))
+        assertTrue(MpvSubtitleStylePolicy.colorsEquivalent("1.0/1.0/1.0/1.0", "#FFFFFFFF"))
+        assertFalse(MpvSubtitleStylePolicy.colorsEquivalent("#80FFFFFF", "#FFFFFFFF"))
+
+        val conf = MpvSubtitleFontExporter.buildFontsConf("/tmp/a&b<fonts>", "/tmp/fc-cache")
+        assertTrue(conf.contains("<dir>/system/fonts/</dir>"))
+        assertTrue(conf.contains("<dir>/tmp/a&amp;b&lt;fonts&gt;</dir>"))
+        assertTrue(conf.contains("<family>Roboto</family>"))
+        assertTrue(conf.contains("<cachedir>/tmp/fc-cache</cachedir>"))
     }
 
     @Test

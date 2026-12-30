@@ -71,11 +71,14 @@ pub fn choose_playback_subtitle(
                     .min_by_key(|(_, track)| track.role.rank())
             }),
         Mode::ExactRole if lang.is_some() && role.is_some() => eligible
-            .filter(|(_, track)| track.language.as_deref() == lang && Some(track.role) == role)
+            .filter(|(_, track)| {
+                (track.language.as_deref() == lang || track.label_language.as_deref() == lang)
+                    && Some(track.role) == role
+            })
             .min_by_key(|(_, track)| !track.default_track),
         Mode::Secondary if lang.is_some() => eligible
             .filter(|(_, track)| {
-                track.language.as_deref() == lang
+                (track.language.as_deref() == lang || track.label_language.as_deref() == lang)
                     && matches!(
                         track.role,
                         PlaybackSubtitleRole::Forced | PlaybackSubtitleRole::Signs
@@ -159,5 +162,46 @@ mod tests {
         assert_eq!(select(tracks.clone()), Some(2));
         tracks[2].eligible = false;
         assert_eq!(select(tracks), Some(1));
+    }
+
+    #[test]
+    fn exact_role_and_secondary_fall_back_to_label_language() {
+        use PlaybackSubtitleRole::*;
+        let tracks = vec![
+            PlaybackSubtitleTrack {
+                language: None,
+                label_language: Some("en".into()),
+                role: Forced,
+                default_track: false,
+                eligible: true,
+            },
+            PlaybackSubtitleTrack {
+                language: None,
+                label_language: Some("en".into()),
+                role: Signs,
+                default_track: false,
+                eligible: true,
+            },
+        ];
+        assert_eq!(
+            choose_playback_subtitle(
+                tracks.clone(),
+                Some("en".into()),
+                Some(Forced),
+                false,
+                PlaybackSubtitleSelection::ExactRole
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            choose_playback_subtitle(
+                tracks,
+                Some("en".into()),
+                None,
+                false,
+                PlaybackSubtitleSelection::Secondary
+            ),
+            Some(1)
+        );
     }
 }

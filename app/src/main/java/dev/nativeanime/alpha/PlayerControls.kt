@@ -1514,6 +1514,7 @@ internal fun PlayerControlsOverlay(
             style = subtitleStyle,
             onChange = preferences::setSubtitleStyle,
             onDismiss = { activeSheet = styleReturnRoute },
+            engineState = snapshot.subtitleEngineState,
         )
 
         PlayerSheetRoute.Quality -> {

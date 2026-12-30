@@ -101,4 +101,42 @@ The report records host verification separately from physical-device checks. The
 - Zangetsu AniKoto v1.2.4 script source was unavailable (static audit referenced `Spyou/zangetsu-providers` v1.0.9); `aesCtrDecrypt`, cookie jar, external `extractVideo` extractors, and WebView/Cloudflare solver remain out of scope.
 - `AniZipClient` stays in Kotlin as requested; Android SQLite (`still_local.db`, schema v4) remains the thin physical store under Rust domain policy.
 
+## Subtitle Reliability Fix (`fix/subtitle-rendering-reliability`)
 
+- **Base commit**: `81af9939b8f922c57004685f2bc2691e2476f35b` (`refactor/phase-3-completion`)
+- **Scope**: Media3 ExoPlayer subtitle disappearance and Spyou-MPV dark/thick-outline/collapsed-spacing rendering regressions. Phase 3 backend, Zangetsu extensions, AniZip, networking/cooldown fixes, SQLite schema v4, and hardware video decoding remain intact.
+
+### Root causes & fixes
+
+- **Media3 ExoPlayer (subtitle disappearance & lifecycle)**:
+  - **ASS-only stream track-type disable (`Playback.kt`)**: Removed the path in `applyPreferredSubtitleRole()` that called `setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)` when only ASS/SSA tracks existed and `autoSelectAssSubtitles` was false. Now only ASS groups are excluded via `TrackSelectionOverride(group, emptyList())` while `C.TRACK_TYPE_TEXT` remains enabled; exclusions automatically clear when `autoSelectAssSubtitles` turns on, on manual selection, or when non-ASS tracks appear.
+  - **Preference & cue replay (`Playback.kt`, `PlaybackSession.kt`)**: Extended `LaunchedEffect` to re-run track selection and cue rendering on Media3 when subtitle style/prefs change. Cached `latestCueGroup` on `PlaybackSession` (reset on `retire()`), replayed it on overlay remount (instead of `media3Player?.currentCues`), and wired live `subtitleOverlayDiagnostics` (reporting the independent overlay `SubtitleView` rather than the intentionally hidden stock `PlayerView.subtitleView`).
+  - **Subtitle pipeline correctness (`Playback.kt`, `PlaybackSession.kt`, `SubtitleProbes.kt`, `SubtitlePolicy.kt`, `PlayerControls.kt`)**: Fixed swapped `isAssOrSsaFormat` args in `renderCues`, removed double bottom-margin clamping on fraction-positioned dialogue cues, aligned Media3 `overrideMode` label to `"strip"`, clamped `ForwardingRenderer.render()` `positionUs >= 0L`, logged `subtitle-dropped` events for unresolved external tracks, appended live `subtitleEngineState` to diagnostics, passed `engineState` into `PlayerSubtitleStyleSheet`, increased sniff window from `512B` to `4096B`, added UTF-16LE/BE BOM decoding, and retried `403`/`405`/`416` `Range` probes without `Range`.
+  - **Authoritative Rust policy (`native/src/playback_policy.rs`, `native/src/playback_tracks.rs`, `SubtitlePolicy.kt`)**: Fixed `"cc"` role matching to require ASCII word boundaries (preventing false positives on `"Accessible"`/`"Accent"`), stripped `#fragment` before `.ass`/`.ssa` suffix checks, updated `ExactRole`/`Secondary` selection to fall back to `label_language`, and delegated Kotlin `normalizeLanguage`, `classifyRole`, `isAssOrSsaFormat`, and `shouldPersistSubtitleSelection` to Rust.
+- **Spyou-MPV (dark fill, heavy outline, collapsed word spacing across all formats)**:
+  - **Video output & blending (`MpvFallback.kt`)**: Switched `DEFAULT_VO` from `"gpu-next"` (`libplacebo`) to classic OpenGL ES `"gpu"` (keeping `"gpu-next"` as `FALLBACK_VO`) to avoid Mali-G615 / Android 16 subtitle alpha/colorspace blending regressions. Explicitly set `blend-subtitles=no`, `sub-bold=no`, `sub-italic=no`, `sub-gray=no`, and `sub-spacing=0`.
+  - **Balanced style defaults & alias fix (`MpvFallback.kt`)**: Removed the duplicate `"sub-shadow-color"` write (which aliases `"sub-back-color"` in `mpv v0.42.0-dev` and overwrote shadow/box alpha). Lowered heavy outlines/shadows (`3.0`/`2.0`) to balanced presets matching mpv defaults (`DropShadow`: `0.0`/`1.5`/`#80000000`; `Outline`: `1.5`/`0.0`/`#00000000`; `Both`: `1.5`/`1.2`/`#70000000`; `None`: `0.0`/`0.0`/`#00000000`; `background-box`: `0.0`/`4.0` matching mpv's `[sub-box]` profile).
+  - **Fonts & fallback (`MpvFallback.kt`)**: Exported `PlusJakartaSans-Regular.ttf` alongside `PlusJakartaSans-SemiBold.ttf` (`SPACE = 0.175 em`) into `fonts/`, and generated an XML-escaped `fontconfig/fonts.conf` pointing to `/system/fonts/`, `/product/fonts/`, and `fonts/` with `Roboto`/`Noto Sans` aliases for `sans-serif` fallback (keeping `assets/mpv/subfont.ttf` intact).
+  - **Engine lifecycle & diagnostics (`MpvFallback.kt`)**: Replaced unverified composite `sub-add` flags (`"select+forced"`, `"select+hearing-impaired"`) with `"select"`/`"auto"` (logging `errorString(rc)`), deferred `applySubtitleTrackPolicy` when `currentSubtitles` is non-empty, fixed `parseTrackList` passing `external-filename` as `uriPath`, made `secondarySubtitleId` `@Volatile`, switched post-init runtime options to checked `setPropertyString`, raised `MAX_RECENT_LOG_LINES` to `20`, and expanded readback verification (`sub-color`, `sub-outline-color`, `sub-outline-size`, `sub-pos`, `sub-ass-override`) with `#RRGGBB`/`#AARRGGBB`/`r/g/b/a` normalization.
+
+### Verification (host vs packaging vs physical device)
+
+- **Host (Rust)**:
+  - `cargo test --manifest-path native/Cargo.toml --locked`: **84 unit tests**, **22 `extension_integration` tests**, **3 `zangetsu_integration` tests** passed (0 failed).
+  - `cargo clippy --manifest-path native/Cargo.toml --locked --all-targets -- -D warnings`: passed (0 warnings).
+- **Host (Kotlin / JVM & Lint)**:
+  - `./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleRelease -PnativeAbi=arm64-v8a` (via temporary scratch Maven Central mirror init script): **BUILD SUCCESSFUL**, **119/119** JVM unit tests passed (0 failures, 0 errors, 0 skipped), `lintDebug` and `lintVitalRelease` passed.
+  - Note: first Gradle invocation timed out after `lintVitalRelease`; second cached invocation completed cleanly in 5m 34s.
+- **Packaging (`scripts/verify-apk.sh`)**:
+  - `Verification successful` — APK Signature Scheme v2 verified (`apksigner`), 16 KiB `zipalign -P 16`, all 13 ARM64 `.so` libraries `ZIP_STORED` with 16 KiB ELF `LOAD` alignment and resolved `NEEDED` deps, `libmpv_still.so` absent, non-empty `assets/mpv/subfont.ttf` (`6,355,284` B), `assets/mpv/cacert.pem` (`200,116` B), license assets (`Apache-2.0.txt`, `GPL-3.0.txt`, `NOTICE.txt`, `PlusJakartaSans-OFL.txt`), and all font TTFs present.
+- **Physical device (NOT executed in this remote environment)**:
+  - POCO X6 Pro (Dimensity 8300 Ultra / Mali-G615 / Android 16 / API 36 / 120 Hz OLED) visual confirmation of Spyou-MPV white glyph fill, balanced outline, normal word spacing, and `sub-ass-override` toggle on SRT/VTT/ASS/SSA; Media3 continuous playback, seek, orientation/mini-player transitions, engine switching, and ASS-only track visibility remain pending on-device verification.
+
+### APK delivery
+
+- **File**: `STILL-Subtitle-Reliability-ARM64-MPV.apk` (`54,950,177` bytes / `52.4 MiB`, ARM64-v8a, R8 minified, resource-shrunk, Media3 ExoPlayer + Spyou-MPV 0.2.2)
+- **Stripped `libnative_anime_core.so`**: `5,920,912` bytes (`5.65 MiB`)
+- **SHA-256**: `255f56fd9c16f37c8fa91076ffdce3293753927b05a7f8cd65dfa91c8d7f11b7`
+- **MD5**: `900f6a3b39835e25b4179afbece91e22`
+- **Download**: [STILL-Subtitle-Reliability-ARM64-MPV.apk on Buzzheavier](https://buzzheavier.com/kh2r6cbj7b5r) (HTTP 201, expires `2027-01-03T14:54:26.993362Z`)
+- **Signing**: Test-signed (APK Signature Scheme v2) with a generated RSA-2048 keystore (`CN=STILL Subtitle Reliability Test, O=STILL, C=US`, cert SHA-256 `1646876c2fec340025c3e3cad3f83cf39fd3b8fb7857a9c02e6afa3198a30643`) because `STILL_KEYSTORE` is absent in this environment. Cannot upgrade differently signed installations in place.

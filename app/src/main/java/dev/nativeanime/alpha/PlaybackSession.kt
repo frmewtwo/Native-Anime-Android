@@ -143,6 +143,9 @@ internal class PlaybackSession(
         private set
     var videoView: PlayerView? = null
     var renderSubtitleCues: ((List<androidx.media3.common.text.Cue>) -> Unit)? = null
+    var latestCueGroup by mutableStateOf(CueGroup.EMPTY_TIME_ZERO)
+        private set
+    var subtitleOverlayDiagnostics: (() -> String)? = null
     var availableSources by mutableStateOf<List<ExtensionSourceOption>>(emptyList())
         private set
     var selectedSourceId by mutableStateOf<String?>(null)
@@ -299,8 +302,10 @@ internal class PlaybackSession(
         val delayUs = prefs.subtitleStyle.delayMs * 1000L
         if (subtitleDelayUs != delayUs) {
             subtitleDelayUs = delayUs
-            // Reset text renderer lookahead when the timing changes during playback.
-            media3Player?.let { it.seekTo(it.currentPosition) }
+            // Reset text renderer lookahead when timing changes during active playback.
+            media3Player?.takeIf {
+                it.playbackState == Player.STATE_READY || it.playbackState == Player.STATE_BUFFERING
+            }?.let { it.seekTo(it.currentPosition.coerceAtLeast(0L)) }
         }
         if (!prefs.autoNext) clearPrefetch()
         if (configured) return
@@ -529,6 +534,7 @@ internal class PlaybackSession(
         if (!keepPrefetch) clearPrefetch()
         prefetchedEpisodeKey = null
         findingSources = false
+        latestCueGroup = CueGroup.EMPTY_TIME_ZERO
         val engine = media3Player
         media3Player = null
         if (engine != null) {
@@ -953,7 +959,7 @@ internal class PlaybackSession(
                     ) {
                         out += object : ForwardingRenderer(TextRenderer(output, outputLooper)) {
                             override fun render(positionUs: Long, elapsedRealtimeUs: Long) {
-                                super.render(positionUs - subtitleDelayUs, elapsedRealtimeUs)
+                                super.render((positionUs - subtitleDelayUs).coerceAtLeast(0L), elapsedRealtimeUs)
                             }
                         }
                     }
@@ -1092,6 +1098,7 @@ internal class PlaybackSession(
 
                     override fun onCues(cueGroup: CueGroup) {
                         if (media3Player !== engine) return
+                        latestCueGroup = cueGroup
                         renderSubtitleCues?.invoke(cueGroup.cues)
                         val count = cueGroup.cues.size
                         if (count > 0) {
@@ -1099,12 +1106,7 @@ internal class PlaybackSession(
                             media3Transport.updateCaptionReceived()
                             if (firstCue || count != lastLoggedCueCount) {
                                 lastLoggedCueCount = count
-                                val sv = videoView?.subtitleView
-                                val bounds = if (sv != null) {
-                                    "vis=${sv.visibility == android.view.View.VISIBLE} size=${sv.width}x${sv.height}"
-                                } else {
-                                    "attached=false"
-                                }
+                                val bounds = subtitleOverlayDiagnostics?.invoke() ?: "attached=false"
                                 diagnosticBuffer.record(
                                     PlaybackDiagnosticEvent(
                                         timestampMs = System.currentTimeMillis(),
@@ -1278,7 +1280,21 @@ internal class PlaybackSession(
                 trace.span("media3-subtitle-prepare", subtitleStarted)
                 trace.increment("subtitle-probe-requests", batch.requests)
                 trace.increment("subtitle-probe-cache-hits", batch.cacheHits)
-                val resolvedSubs = subtitles.zip(batch.formats).filter { (_, resolution) ->
+                val pairedSubs = subtitles.zip(batch.formats)
+                pairedSubs.forEach { (track, resolution) ->
+                    if (resolution.mimeType == null) {
+                        diagnosticBuffer.record(
+                            PlaybackDiagnosticEvent(
+                                timestampMs = System.currentTimeMillis(),
+                                stage = "subtitle-dropped",
+                                resourceType = "subtitle",
+                                redactedUrl = PlaybackDiagnosticBuffer.redactUrl(track.uri.toString()),
+                                detail = "source=${resolution.source} lang=${track.language} label=${track.label}",
+                            ),
+                        )
+                    }
+                }
+                val resolvedSubs = pairedSubs.filter { (_, resolution) ->
                     resolution.mimeType != null
                 }
                 val recognizedFormats = resolvedSubs.mapNotNull { (_, resolution) ->
@@ -1350,12 +1366,11 @@ internal class PlaybackSession(
 
     fun buildDiagnosticsReport(): String {
         val snap = activeTransport.snapshot
-        val subView = videoView?.subtitleView
-        val subViewInfo = if (subView != null) {
-            "visible=${subView.visibility == android.view.View.VISIBLE} size=${subView.width}x${subView.height}"
-        } else {
-            "attached=false"
-        }
+        val subViewInfo = subtitleOverlayDiagnostics?.invoke() ?: "attached=false"
+        val stockSubView = videoView?.subtitleView
+        val stockSubInfo = stockSubView?.let {
+            "visible=${it.visibility == android.view.View.VISIBLE} size=${it.width}x${it.height}"
+        } ?: "attached=false"
         val textTracks = snap.textTracks
         val selectedSub = textTracks.firstOrNull { it.selected }
         return buildString {
@@ -1375,7 +1390,15 @@ internal class PlaybackSession(
                 ),
             )
             appendLine("textTracks=${textTracks.size} selectedSub=${selectedSub?.label ?: "none"}(${selectedSub?.language ?: "-"})")
-            appendLine("textDisabled=$textDisabled cueReceived=${snap.captionReceived} subtitleView=($subViewInfo)")
+            appendLine("textDisabled=$textDisabled cueReceived=${snap.captionReceived} overlayView=($subViewInfo) stockPlayerSubtitleView=($stockSubInfo)")
+            snap.subtitleEngineState?.let { st ->
+                appendLine(
+                    "subtitleEngine=${st.engine.label} override=${st.overrideMode} font=${st.fontFamily} " +
+                        "scale=${st.fontScale} color=${st.colorHex} outline=${st.outlineSize} shadow=${st.shadowOffset} " +
+                        "borderStyle=${st.borderStyle} backColor=${st.backColorHex} subPos=${st.subPos} delayMs=${st.delayMs} " +
+                        "verified=${st.verified} rejected=${st.rejectedProperties.joinToString(",")}",
+                )
+            }
             val mpvLogs = mpvTransport.recentLogsSnapshot()
             if (mpvLogs.isNotEmpty()) {
                 appendLine("mpvRecentLogs:")

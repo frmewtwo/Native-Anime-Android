@@ -139,4 +139,41 @@ class SubtitlePolicyTest {
         assertNull(SubtitlePolicy.selectPreferredTrackIndex(onlySpanish, preferredLanguage = "en", textDisabled = false))
         assertNull(SubtitlePolicy.selectPreferredTrackIndex(onlySpanish, preferredLanguage = null, textDisabled = false))
     }
+
+    @Test
+    fun delegatesRoleWordBoundaryAndFragmentAssDetectionToRust() {
+        assertEquals(SubtitleTrackRole.Standard, SubtitlePolicy.classifyRole("English Accessible", "en"))
+        assertEquals(SubtitleTrackRole.Standard, SubtitlePolicy.classifyRole("English Accent", "en"))
+        assertEquals(SubtitleTrackRole.Sdh, SubtitlePolicy.classifyRole("English (CC)", "en"))
+        assertTrue(SubtitlePolicy.isAssOrSsaFormat(uriPath = "/subs/ep1.ssa#main"))
+        assertTrue(SubtitlePolicy.isAssOrSsaFormat(uriPath = "/subs/ep1.ass?sig=1#top"))
+        assertEquals(false, SubtitlePolicy.isAssOrSsaFormat(mimeType = MimeTypes.TEXT_VTT))
+    }
+
+    @Test
+    fun sniffsLargeCommentPreambleAndDecodesUtf16Boms() {
+        val padding = "; " + "x".repeat(900) + "\n"
+        val assContent = "$padding[Script Info]\nTitle: Long Preamble\n"
+        assertEquals(
+            MimeTypes.TEXT_SSA,
+            SubtitlePolicy.resolveMimeType(contentPrefix = assContent).mimeType,
+        )
+
+        val utf16Le = byteArrayOf(0xFF.toByte(), 0xFE.toByte()) +
+            "[Script Info]\n".toByteArray(Charsets.UTF_16LE)
+        val utf16Be = byteArrayOf(0xFE.toByte(), 0xFF.toByte()) +
+            "WEBVTT\n".toByteArray(Charsets.UTF_16BE)
+        val utf8 = "1\n00:00:01,000 --> 00:00:02,000\nHi\n".toByteArray(Charsets.UTF_8)
+
+        assertEquals(MimeTypes.TEXT_SSA, SubtitlePolicy.mimeFromContentPrefix(SubtitleProbes.decodeSubtitlePrefix(utf16Le)))
+        assertEquals(MimeTypes.TEXT_VTT, SubtitlePolicy.mimeFromContentPrefix(SubtitleProbes.decodeSubtitlePrefix(utf16Be)))
+        assertEquals(MimeTypes.APPLICATION_SUBRIP, SubtitlePolicy.mimeFromContentPrefix(SubtitleProbes.decodeSubtitlePrefix(utf8)))
+    }
+
+    @Test
+    fun manualAssSelectionDoesNotPersistWhenAutoSelectAssIsDisabled() {
+        assertEquals(false, uniffi.native_anime_core.shouldPersistSubtitleSelection(true, false))
+        assertTrue(uniffi.native_anime_core.shouldPersistSubtitleSelection(true, true))
+        assertTrue(uniffi.native_anime_core.shouldPersistSubtitleSelection(false, false))
+    }
 }

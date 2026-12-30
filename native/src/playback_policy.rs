@@ -65,6 +65,24 @@ pub fn normalize_subtitle_language(raw: Option<String>) -> Option<String> {
     Some(mapped.to_owned())
 }
 
+fn contains_ascii_word(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return false;
+    }
+    for i in 0..=(h.len() - n.len()) {
+        if &h[i..i + n.len()] == n {
+            let left_ok = i == 0 || !h[i - 1].is_ascii_alphanumeric();
+            let right_ok = i + n.len() == h.len() || !h[i + n.len()].is_ascii_alphanumeric();
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[uniffi::export]
 pub fn classify_subtitle_role(
     label: Option<String>,
@@ -77,12 +95,16 @@ pub fn classify_subtitle_role(
         language.as_deref().unwrap_or("")
     )
     .to_ascii_lowercase();
-    if text.contains("signs") || text.contains("songs") || text.contains("typeset") {
+    if text.contains("signs")
+        || text.contains("songs")
+        || text.contains("sign/song")
+        || text.contains("typeset")
+    {
         PlaybackSubtitleRole::Signs
     } else if forced || text.contains("forced") {
         PlaybackSubtitleRole::Forced
     } else if text.contains("sdh")
-        || text.contains("cc")
+        || contains_ascii_word(&text, "cc")
         || text.contains("hearing")
         || text.contains("closed caption")
     {
@@ -98,12 +120,27 @@ pub fn is_ass_or_ssa_format(
     label: Option<String>,
     uri_path: Option<String>,
 ) -> bool {
-    let fmt = mime_or_format.unwrap_or_default().to_ascii_lowercase();
-    if fmt.contains("ssa") || fmt.contains("ass") {
+    let fmt = mime_or_format.unwrap_or_default().trim().to_ascii_lowercase();
+    if !fmt.is_empty()
+        && (fmt == "ass"
+            || fmt == "ssa"
+            || fmt == "substation"
+            || fmt.contains("x-ssa")
+            || fmt.contains("x-ass")
+            || fmt.contains("text/ssa")
+            || fmt.contains("text/ass")
+            || fmt.contains("substation"))
+    {
         return true;
     }
-    let path = uri_path.unwrap_or_default().to_ascii_lowercase();
-    if path.ends_with(".ass") || path.ends_with(".ssa") || path.contains(".ass?") || path.contains(".ssa?") {
+    let clean_path = uri_path
+        .unwrap_or_default()
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if clean_path.ends_with(".ass") || clean_path.ends_with(".ssa") {
         return true;
     }
     let lbl = label.unwrap_or_default().to_ascii_lowercase();
@@ -315,11 +352,21 @@ mod tests {
             PlaybackSubtitleRole::Forced
         );
         assert_eq!(
+            classify_subtitle_role(Some("English (CC)".into()), Some("en".into()), false),
+            PlaybackSubtitleRole::Sdh
+        );
+        assert_eq!(
+            classify_subtitle_role(Some("English Accessible".into()), Some("en".into()), false),
+            PlaybackSubtitleRole::Dialogue
+        );
+        assert_eq!(
             classify_subtitle_role(Some("Signs & Songs".into()), Some("en".into()), false),
             PlaybackSubtitleRole::Signs
         );
         assert!(is_ass_or_ssa_format(Some("text/x-ssa".into()), None, None));
         assert!(is_ass_or_ssa_format(None, None, Some("/subs/ep1.ass?token=1".into())));
+        assert!(is_ass_or_ssa_format(None, None, Some("/subs/ep1.ssa#main".into())));
+        assert!(!is_ass_or_ssa_format(Some("text/vtt".into()), None, Some("/subs/ep1.vtt".into())));
         assert!(!should_persist_subtitle_selection(true, false));
         assert!(should_persist_subtitle_selection(true, true));
         assert!(should_persist_subtitle_selection(false, false));

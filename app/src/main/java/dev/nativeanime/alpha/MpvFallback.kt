@@ -285,10 +285,11 @@ internal class MpvPlayerTransport(
 
     companion object {
         private const val TAG = "SpyouMpv"
-        private const val MAX_RECENT_LOG_LINES = 8
+        private const val MAX_RECENT_LOG_LINES = 20
         private val NEXT_ID = AtomicInteger(1)
-        private const val DEFAULT_VO = "gpu-next"
-        private const val FALLBACK_VO = "gpu"
+        // Classic OpenGL ES renderer avoids libplacebo/gpu-next subtitle alpha/colorspace regressions on Mali GPUs.
+        private const val DEFAULT_VO = "gpu"
+        private const val FALLBACK_VO = "gpu-next"
         private val OBSERVED_PROPERTIES = mapOf(
             "pause" to MPV.mpvFormat.MPV_FORMAT_FLAG,
             "paused-for-cache" to MPV.mpvFormat.MPV_FORMAT_FLAG,
@@ -350,7 +351,7 @@ internal class MpvPlayerTransport(
     private var currentFit = PlayerFitMode.Fit
     private var primarySubtitleId: String? = null
     private var manualSubtitleSelected = false
-    private var secondarySubtitleId = "no"
+    @Volatile private var secondarySubtitleId = "no"
     private var currentHeaders: Map<String, String> = emptyMap()
     private var currentSubtitles: List<ExternalPlaybackSubtitle> = emptyList()
     private var playbackRestarted = false
@@ -441,6 +442,11 @@ internal class MpvPlayerTransport(
                         // Independent subtitle geometry: keep dialogue subtitles anchored to viewport, never stretched/cropped.
                         val fontsDir = File(resolvedConfigDir, "fonts").apply { mkdirs() }
                         opt(instance, "fonts-dir", fontsDir.absolutePath)
+                        opt(instance, "blend-subtitles", "no")
+                        opt(instance, "sub-bold", "no")
+                        opt(instance, "sub-italic", "no")
+                        opt(instance, "sub-gray", "no")
+                        opt(instance, "sub-spacing", "0")
                         opt(instance, "sub-scale-by-window", "yes")
                         opt(instance, "sub-scale-with-window", "yes")
                         opt(instance, "sub-ass-scale-with-window", "yes")
@@ -494,8 +500,10 @@ internal class MpvPlayerTransport(
         if (!surface.isValid) return@exec
         instance.attachSurface(surface)
         surfaceAttached = true
-        instance.setOptionString("force-window", "yes")
-        instance.setPropertyString("vo", currentVo)
+        val fwRc = instance.setPropertyString("force-window", "yes")
+        if (fwRc < 0) Log.w(TAG, "mpv property rejected: force-window=yes (status=$fwRc)")
+        val voRc = instance.setPropertyString("vo", currentVo)
+        if (voRc < 0) Log.w(TAG, "mpv property rejected: vo=$currentVo (status=$voRc)")
         if (width > 0 && height > 0) {
             instance.setPropertyString("android-surface-size", "${width}x$height")
         }
@@ -649,13 +657,17 @@ internal class MpvPlayerTransport(
             instance.setPropertyString("secondary-sid", "no")
             instance.setPropertyString("sid", "no")
             if (!caBundlePath.isNullOrBlank()) {
-                instance.setOptionString("tls-ca-file", caBundlePath)
+                val rc = instance.setPropertyString("tls-ca-file", caBundlePath)
+                if (rc < 0) Log.w(TAG, "mpv property rejected: tls-ca-file (status=$rc)")
             }
             if (!safeHeaders.userAgent.isNullOrBlank()) {
-                instance.setOptionString("user-agent", safeHeaders.userAgent)
+                val rc = instance.setPropertyString("user-agent", safeHeaders.userAgent)
+                if (rc < 0) Log.w(TAG, "mpv property rejected: user-agent (status=$rc)")
             }
-            instance.setOptionString("referrer", safeHeaders.referrer.orEmpty())
-            instance.setOptionString("http-header-fields", safeHeaders.extraHeaderFields)
+            val refRc = instance.setPropertyString("referrer", safeHeaders.referrer.orEmpty())
+            if (refRc < 0) Log.w(TAG, "mpv property rejected: referrer (status=$refRc)")
+            val hdrRc = instance.setPropertyString("http-header-fields", safeHeaders.extraHeaderFields)
+            if (hdrRc < 0) Log.w(TAG, "mpv property rejected: http-header-fields (status=$hdrRc)")
 
             applySubtitleStyleOnWorker(instance, subtitleStyle)
             applyFitModeOnWorker(instance, fitMode)
@@ -782,6 +794,8 @@ internal class MpvPlayerTransport(
         val readFont = instance.getPropertyString("sub-font")
         val readScale = instance.getPropertyDouble("sub-scale")
         val readColor = instance.getPropertyString("sub-color")
+        val readOutlineColor = instance.getPropertyString("sub-outline-color")
+            ?: instance.getPropertyString("sub-border-color")
         val readOutline = instance.getPropertyDouble("sub-outline-size")
             ?: instance.getPropertyDouble("sub-border-size")
         val readShadow = instance.getPropertyDouble("sub-shadow-offset")
@@ -791,6 +805,12 @@ internal class MpvPlayerTransport(
         val readDelaySec = instance.getPropertyDouble("sub-delay")
 
         val expectedOverride = plan.overrideMode
+        val colorMatches = readColor != null &&
+            MpvSubtitleStylePolicy.colorsEquivalent(readColor, safe.color.mpvColorHex)
+        val outlineColorMatches = readOutlineColor == null ||
+            MpvSubtitleStylePolicy.colorsEquivalent(readOutlineColor, "#FF000000")
+        val outlineMatches = readOutline != null && kotlin.math.abs(readOutline - plan.outlineSize) < 0.05
+        val posMatches = readPos != null && kotlin.math.abs(readPos - subPos.coerceIn(30, 100)) <= 1
         val applied = SubtitleEngineAppliedState(
             engine = PlayerEngineKind.LibMpv,
             overrideMode = readOverride ?: expectedOverride,
@@ -803,7 +823,12 @@ internal class MpvPlayerTransport(
             backColorHex = readBackColor ?: plan.backColorHex,
             subPos = readPos ?: subPos,
             delayMs = readDelaySec?.let { kotlin.math.round(it * 1000.0).toInt() } ?: safe.delayMs,
-            verified = readOverride == expectedOverride && rejected.isEmpty(),
+            verified = readOverride == expectedOverride &&
+                colorMatches &&
+                outlineColorMatches &&
+                outlineMatches &&
+                posMatches &&
+                rejected.isEmpty(),
             rejectedProperties = rejected,
         )
         mainHandler.post {
@@ -1165,20 +1190,13 @@ internal class MpvPlayerTransport(
                             val disabled = textDisabled
                             exec { instance ->
                                 subs.forEachIndexed { idx, track ->
-                                    val role = SubtitlePolicy.classifyRole(track.label, track.language)
                                     val isPreferred = preferredIdx == idx
-                                    val flags = if (isPreferred) {
-                                        when (role) {
-                                            SubtitleTrackRole.Forced, SubtitleTrackRole.SignsAndSongs -> "select+forced"
-                                            SubtitleTrackRole.Sdh -> "select+hearing-impaired"
-                                            SubtitleTrackRole.Standard -> "select"
-                                        }
-                                    } else {
-                                        "auto"
-                                    }
+                                    val flags = if (isPreferred) "select" else "auto"
                                     val normalizedLang = SubtitlePolicy.normalizeLanguage(track.language) ?: track.language
                                     val rc = instance.command("sub-add", track.uri.toString(), flags, track.label, normalizedLang)
-                                    if (rc < 0) Log.w(TAG, "Spyou-MPV sub-add failed rc=$rc lang=$normalizedLang")
+                                    if (rc < 0) {
+                                        Log.w(TAG, "Spyou-MPV sub-add failed rc=$rc (${instance.errorString(rc)}) lang=$normalizedLang")
+                                    }
                                 }
                                 if (disabled || preferredIdx == null) {
                                     // Keep sid=no if disabled or if no non-ASS match existed.
@@ -1190,7 +1208,9 @@ internal class MpvPlayerTransport(
                                 secondarySubtitleId = "no"
                             }
                         }
-                        applySubtitleTrackPolicy(snapshot.textTracks)
+                        if (currentSubtitles.isEmpty()) {
+                            applySubtitleTrackPolicy(snapshot.textTracks)
+                        }
                         recomputePlaybackState()
                     }
                     MPV.mpvEvent.MPV_EVENT_PLAYBACK_RESTART -> {
@@ -1388,7 +1408,7 @@ internal class MpvPlayerTransport(
                 val label = title ?: lang?.uppercase(Locale.US) ?: codec ?: "Track $idNum"
                 val isAss = kind == PlayerTrackKind.Text && SubtitlePolicy.isAssOrSsaFormat(
                     codecs = codec,
-                    declaredFormat = obj.optString("external-filename").takeIf { it.isNotBlank() },
+                    uriPath = obj.optString("external-filename").takeIf { it.isNotBlank() },
                 )
                 val selected = obj.optBoolean("selected", false) &&
                     (kind != PlayerTrackKind.Text || (!textDisabled && idNum.toString() != secondarySubtitleId))
@@ -1498,15 +1518,49 @@ internal data class MpvSubtitlePropertyPlan(
  * mpv v0.42.0-dev properties (matching `io.github.abdallahmehiz:mpv-android-lib:0.2.2`).
  */
 internal object MpvSubtitleStylePolicy {
+    fun colorsEquivalent(actual: String, expected: String): Boolean {
+        val normActual = normalizeColorToArgb(actual) ?: return false
+        val normExpected = normalizeColorToArgb(expected) ?: return false
+        return normActual == normExpected
+    }
+
+    internal fun normalizeColorToArgb(raw: String): String? {
+        val trimmed = raw.trim()
+        if (trimmed.startsWith("#")) {
+            val hex = trimmed.substring(1).uppercase(Locale.US)
+            return when (hex.length) {
+                6 -> "FF$hex"
+                8 -> hex
+                else -> null
+            }
+        }
+        val parts = trimmed.split('/')
+        if (parts.size == 3 || parts.size == 4) {
+            val vals = parts.map { it.toDoubleOrNull() ?: return null }
+            val r = (vals[0].coerceIn(0.0, 1.0) * 255.0 + 0.5).toInt()
+            val g = (vals[1].coerceIn(0.0, 1.0) * 255.0 + 0.5).toInt()
+            val b = (vals[2].coerceIn(0.0, 1.0) * 255.0 + 0.5).toInt()
+            val a = if (vals.size == 4) (vals[3].coerceIn(0.0, 1.0) * 255.0 + 0.5).toInt() else 255
+            return "%02X%02X%02X%02X".format(Locale.US, a, r, g, b)
+        }
+        return null
+    }
+
     fun buildProperties(style: SubtitleStyleConfig, subPos: Int): MpvSubtitlePropertyPlan {
         val safe = style.sanitized()
-        val outline = safe.edge == SubtitleEdgePreset.Outline || safe.edge == SubtitleEdgePreset.Both
-        val shadow = safe.edge == SubtitleEdgePreset.DropShadow || safe.edge == SubtitleEdgePreset.Both
         val hasBox = safe.boxOpacity > 0f
-        val outlineSize = if (outline) 3.0 else 0.0
-        val shadowOffset = if (hasBox || shadow) 2.0 else 0.0
-        val borderStyle = if (hasBox) "background-box" else "outline-and-shadow"
-        val backColorHex = if (hasBox) "#%08X".format(Locale.US, safe.backgroundArgb) else "#AA000000"
+        val (borderStyle, outlineSize, shadowOffset, backColorHex) = when {
+            hasBox -> Quadruple(
+                "background-box",
+                0.0,
+                4.0,
+                "#%08X".format(Locale.US, safe.backgroundArgb),
+            )
+            safe.edge == SubtitleEdgePreset.DropShadow -> Quadruple("outline-and-shadow", 0.0, 1.5, "#80000000")
+            safe.edge == SubtitleEdgePreset.Outline -> Quadruple("outline-and-shadow", 1.5, 0.0, "#00000000")
+            safe.edge == SubtitleEdgePreset.Both -> Quadruple("outline-and-shadow", 1.5, 1.2, "#70000000")
+            else -> Quadruple("outline-and-shadow", 0.0, 0.0, "#00000000")
+        }
         // Strip authored tags and styles while keeping the subtitle track enabled.
         val overrideMode = if (safe.overrideAssStyles) "strip" else "no"
         val clampedPos = subPos.coerceIn(30, 100)
@@ -1520,6 +1574,11 @@ internal object MpvSubtitleStylePolicy {
             "sub-ass-scale-with-window" to "yes",
             "sub-use-margins" to "yes",
             "sub-ass-force-margins" to "no",
+            // Keep overlay crisp and prevent inherited bold/italic/gray/blending mutations.
+            "blend-subtitles" to "no",
+            "sub-bold" to "no",
+            "sub-italic" to "no",
+            "sub-gray" to "no",
             // Clear previous per-style overrides when toggling authored styling.
             "sub-ass-style-overrides" to "",
             "sub-ass-override" to overrideMode,
@@ -1528,7 +1587,7 @@ internal object MpvSubtitleStylePolicy {
             "sub-color" to safe.color.mpvColorHex,
             "sub-outline-color" to "#FF000000",
             "sub-border-style" to borderStyle,
-            "sub-shadow-color" to "#CC000000",
+            // Do not set sub-shadow-color: in mpv 0.42 it aliases sub-back-color and overwrites box/shadow alpha.
             "sub-back-color" to backColorHex,
             // Single positioning knob (sub-pos) so margin and HUD lift never double-displace.
             "sub-margin-y" to "0",
@@ -1541,6 +1600,7 @@ internal object MpvSubtitleStylePolicy {
             "secondary-sub-scale" to safe.fontScale.toDouble(),
             "sub-outline-size" to outlineSize,
             "sub-shadow-offset" to shadowOffset,
+            "sub-spacing" to 0.0,
             "sub-delay" to delaySec,
             "secondary-sub-delay" to delaySec,
         )
@@ -1554,10 +1614,12 @@ internal object MpvSubtitleStylePolicy {
             doubleProperties = doubleProperties,
         )
     }
+
+    private data class Quadruple<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 }
 
 internal object MpvSubtitleFontExporter {
-    @SuppressLint("ResourceType") // R.font.plus_jakarta_sans_semibold is a raw TTF binary, not an XML font family.
+    @SuppressLint("ResourceType") // R.font.plus_jakarta_sans_* are raw TTF binaries, not XML font families.
     @Synchronized
     fun export(context: Context): String? = runCatching {
         val directory = File(context.cacheDir, "mpv-font-0.2.2").apply { mkdirs() }
@@ -1570,15 +1632,16 @@ internal object MpvSubtitleFontExporter {
             check(staging.renameTo(font))
         }
         val fontsDir = File(directory, "fonts").apply { mkdirs() }
-        val jakartaFont = File(fontsDir, "PlusJakartaSans-SemiBold.ttf")
-        if (!jakartaFont.exists()) {
-            runCatching {
-                val staging = File(fontsDir, "PlusJakartaSans-SemiBold.ttf.tmp")
-                context.resources.openRawResource(R.font.plus_jakarta_sans_semibold).use { input ->
-                    staging.outputStream().use { input.copyTo(it) }
-                }
-                staging.renameTo(jakartaFont)
-            }
+        exportRawFont(context, fontsDir, "PlusJakartaSans-Regular.ttf", R.font.plus_jakarta_sans_regular)
+        exportRawFont(context, fontsDir, "PlusJakartaSans-SemiBold.ttf", R.font.plus_jakarta_sans_semibold)
+        val cacheDir = File(directory, "fc-cache").apply { mkdirs() }
+        val fontconfigDir = File(directory, "fontconfig").apply { mkdirs() }
+        val fontsConf = File(fontconfigDir, "fonts.conf")
+        val confText = buildFontsConf(fontsDir.absolutePath, cacheDir.absolutePath)
+        if (!fontsConf.exists() || runCatching { fontsConf.readText() }.getOrNull() != confText) {
+            val staging = File(fontconfigDir, "fonts.conf.tmp")
+            staging.writeText(confText)
+            staging.renameTo(fontsConf)
         }
         val cacert = File(directory, "cacert.pem")
         if (!cacert.exists()) {
@@ -1592,6 +1655,60 @@ internal object MpvSubtitleFontExporter {
         }
         directory.absolutePath
     }.getOrNull()
+
+    private fun exportRawFont(context: Context, fontsDir: File, fileName: String, resId: Int) {
+        val target = File(fontsDir, fileName)
+        if (target.exists()) return
+        runCatching {
+            val staging = File(fontsDir, "$fileName.tmp")
+            context.resources.openRawResource(resId).use { input ->
+                staging.outputStream().use { input.copyTo(it) }
+            }
+            staging.renameTo(target)
+        }
+    }
+
+    internal fun buildFontsConf(fontsDirPath: String, cacheDirPath: String): String {
+        val escFonts = xmlEscape(fontsDirPath)
+        val escCache = xmlEscape(cacheDirPath)
+        return """
+            <?xml version="1.0"?>
+            <!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+            <fontconfig>
+              <dir>/system/fonts/</dir>
+              <dir>/product/fonts/</dir>
+              <dir>$escFonts</dir>
+              <cachedir>$escCache</cachedir>
+              <alias>
+                <family>sans-serif</family>
+                <prefer>
+                  <family>Roboto</family>
+                  <family>Noto Sans</family>
+                </prefer>
+              </alias>
+              <alias>
+                <family>serif</family>
+                <prefer>
+                  <family>Noto Serif</family>
+                  <family>Droid Serif</family>
+                </prefer>
+              </alias>
+              <alias>
+                <family>monospace</family>
+                <prefer>
+                  <family>Droid Sans Mono</family>
+                  <family>Roboto Mono</family>
+                </prefer>
+              </alias>
+            </fontconfig>
+        """.trimIndent() + "\n"
+    }
+
+    private fun xmlEscape(value: String): String = value
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("\"", "&quot;")
 }
 
 /**

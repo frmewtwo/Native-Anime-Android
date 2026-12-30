@@ -79,7 +79,7 @@ internal object SubtitlePolicy {
     }
 
     fun mimeFromContentPrefix(prefix: String?): String? {
-        val sample = prefix?.trimStart('\uFEFF', ' ', '\t', '\r', '\n')?.take(512).orEmpty()
+        val sample = prefix?.trimStart('\uFEFF', ' ', '\t', '\r', '\n')?.take(4096).orEmpty()
         if (sample.isEmpty()) return null
         val lower = sample.lowercase(Locale.US)
         return when {
@@ -105,50 +105,21 @@ internal object SubtitlePolicy {
     }
 
     /**
-     * Normalizes common ISO 639-1, ISO 639-2/T/B, BCP-47, and English display names
-     * to a canonical lowercase 2-letter code where known.
+     * Delegates ISO 639-1/639-2/BCP-47/display-name normalization to Rust `playback_policy`.
      */
     fun normalizeLanguage(raw: String?): String? {
-        val value = raw?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() } ?: return null
-        val primary = value.substringBefore(':').substringBefore('-').substringBefore('_').trim()
-        return when (primary) {
-            "en", "eng", "english" -> "en"
-            "ja", "jpn", "jp", "japanese" -> "ja"
-            "es", "spa", "spanish" -> "es"
-            "fr", "fra", "fre", "french" -> "fr"
-            "de", "deu", "ger", "german" -> "de"
-            "it", "ita", "italian" -> "it"
-            "pt", "por", "portuguese" -> "pt"
-            "ru", "rus", "russian" -> "ru"
-            "ko", "kor", "korean" -> "ko"
-            "zh", "zho", "chi", "chinese" -> "zh"
-            "ar", "ara", "arabic" -> "ar"
-            "hi", "hin", "hindi" -> "hi"
-            "pl", "pol", "polish" -> "pl"
-            "tr", "tur", "turkish" -> "tr"
-            "vi", "vie", "vietnamese" -> "vi"
-            "id", "ind", "indonesian" -> "id"
-            "th", "tha", "thai" -> "th"
-            else -> if (primary.length in 2..3 && primary.all(Char::isLetter)) primary else null
-        }
+        val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val primaryToken = trimmed.substringBefore(':').trim()
+        return uniffi.native_anime_core.normalizeSubtitleLanguage(primaryToken)
     }
 
-    fun classifyRole(label: String?, language: String? = null, forced: Boolean = false): SubtitleTrackRole {
-        val combined = listOfNotNull(label, language).joinToString(" ").lowercase(Locale.US)
-        return when {
-            combined.contains("signs") ||
-                combined.contains("songs") ||
-                combined.contains("sign/song") ||
-                combined.contains("signs & songs") -> SubtitleTrackRole.SignsAndSongs
-            forced || combined.contains("forced") -> SubtitleTrackRole.Forced
-            combined.contains("sdh") ||
-                combined.contains("[cc]") ||
-                Regex("""\bcc\b""").containsMatchIn(combined) ||
-                combined.contains("closed caption") ||
-                combined.contains("hearing impaired") -> SubtitleTrackRole.Sdh
-            else -> SubtitleTrackRole.Standard
+    fun classifyRole(label: String?, language: String? = null, forced: Boolean = false): SubtitleTrackRole =
+        when (uniffi.native_anime_core.classifySubtitleRole(label, language, forced)) {
+            PlaybackSubtitleRole.DIALOGUE -> SubtitleTrackRole.Standard
+            PlaybackSubtitleRole.SDH -> SubtitleTrackRole.Sdh
+            PlaybackSubtitleRole.FORCED -> SubtitleTrackRole.Forced
+            PlaybackSubtitleRole.SIGNS -> SubtitleTrackRole.SignsAndSongs
         }
-    }
 
     fun encodePreference(
         language: String?,
@@ -183,27 +154,10 @@ internal object SubtitlePolicy {
         uriPath: String? = null,
     ): Boolean {
         val candidates = listOfNotNull(mimeType, codecs, declaredFormat)
-        for (raw in candidates) {
-            val lower = raw.trim().lowercase(Locale.US)
-            if (lower.isEmpty()) continue
-            if (lower == MimeTypes.TEXT_SSA ||
-                lower == "text/x-ass" ||
-                lower == "text/ass" ||
-                lower == "text/ssa" ||
-                lower == "ass" ||
-                lower == "ssa" ||
-                lower == "application/x-ass" ||
-                lower == "application/x-ssa" ||
-                lower == "application/x-substation-alpha" ||
-                lower == "substation" ||
-                lower.contains("x-ssa") ||
-                lower.contains("x-ass") ||
-                lower.contains("substation")
-            ) {
-                return true
-            }
+        if (candidates.any { uniffi.native_anime_core.isAssOrSsaFormat(it, null, null) }) {
+            return true
         }
-        return mimeFromUriPath(uriPath) == MimeTypes.TEXT_SSA
+        return uniffi.native_anime_core.isAssOrSsaFormat(null, null, uriPath)
     }
 
     fun secondaryTrack(

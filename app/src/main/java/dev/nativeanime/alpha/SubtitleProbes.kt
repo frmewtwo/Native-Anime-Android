@@ -120,42 +120,63 @@ internal object SubtitleProbes {
             ?.let { SubtitleResolution(it.mime, "probe-cache") }
     }
 
-    private suspend fun probe(scope: ProbeScope): SubtitleResolution = suspendCancellableCoroutine { continuation ->
-        val request = Request.Builder().url(scope.subtitle).header("Range", "bytes=0-511")
-            .tag(ProbeScope::class.java, scope).build()
-        val call = client.newCall(request)
-        continuation.invokeOnCancellation { call.cancel() }
-        call.enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) {
-                continuation.resume(SubtitleResolution(null, "probe-error"))
-            }
+    private const val MAX_SNIFF_BYTES = 4096L
 
-            override fun onResponse(call: Call, response: Response) {
-                val result = try {
-                    response.use {
-                        if (!it.isSuccessful) return@use SubtitleResolution(null, "probe-http-${it.code}")
-                        val type = it.header("Content-Type")
-                        val declared = SubtitlePolicy.resolveMimeType(contentType = type)
-                        val resolution = if (declared.mimeType != null) declared else {
-                            val source = it.body?.source()
-                            source?.request(512)
-                            val available = source?.buffer?.size?.coerceAtMost(512) ?: 0L
-                            SubtitlePolicy.resolveMimeType(contentPrefix = source?.readUtf8(available))
-                        }
-                        if (!call.isCanceled() && !it.cacheControl.noStore) resolution.mimeType?.let { mime ->
-                            synchronized(cache) {
-                                cache[scope] = CachedFormat(mime, SystemClock.elapsedRealtime() + 300_000)
-                                while (cache.size > 64) cache.remove(cache.keys.first())
-                            }
-                        }
-                        resolution.copy(source = "probe-${resolution.source}")
-                    }
-                } catch (_: IOException) {
-                    SubtitleResolution(null, "probe-error")
+    internal fun decodeSubtitlePrefix(bytes: ByteArray): String = when {
+        bytes.size >= 2 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte() ->
+            String(bytes, 2, bytes.size - 2, Charsets.UTF_16LE)
+        bytes.size >= 2 && bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte() ->
+            String(bytes, 2, bytes.size - 2, Charsets.UTF_16BE)
+        else -> String(bytes, Charsets.UTF_8)
+    }
+
+    private suspend fun probe(scope: ProbeScope, useRange: Boolean = true): SubtitleResolution {
+        val result = suspendCancellableCoroutine<SubtitleResolution> { continuation ->
+            val reqBuilder = Request.Builder().url(scope.subtitle).tag(ProbeScope::class.java, scope)
+            if (useRange) reqBuilder.header("Range", "bytes=0-${MAX_SNIFF_BYTES - 1}")
+            val call = client.newCall(reqBuilder.build())
+            continuation.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    continuation.resume(SubtitleResolution(null, "probe-error"))
                 }
-                continuation.resume(result)
-            }
-        })
+
+                override fun onResponse(call: Call, response: Response) {
+                    val resolution = try {
+                        response.use {
+                            if (!it.isSuccessful) return@use SubtitleResolution(null, "probe-http-${it.code}")
+                            val type = it.header("Content-Type")
+                            val declared = SubtitlePolicy.resolveMimeType(contentType = type)
+                            val sniffed = if (declared.mimeType != null) declared else {
+                                val source = it.body?.source()
+                                source?.request(MAX_SNIFF_BYTES)
+                                val available = source?.buffer?.size?.coerceAtMost(MAX_SNIFF_BYTES)?.toInt() ?: 0
+                                val bytes = if (available > 0 && source != null) {
+                                    source.readByteArray(available.toLong())
+                                } else ByteArray(0)
+                                SubtitlePolicy.resolveMimeType(contentPrefix = decodeSubtitlePrefix(bytes))
+                            }
+                            if (!call.isCanceled() && !it.cacheControl.noStore) sniffed.mimeType?.let { mime ->
+                                synchronized(cache) {
+                                    cache[scope] = CachedFormat(mime, SystemClock.elapsedRealtime() + 300_000)
+                                    while (cache.size > 64) cache.remove(cache.keys.first())
+                                }
+                            }
+                            sniffed.copy(source = "probe-${sniffed.source}")
+                        }
+                    } catch (_: IOException) {
+                        SubtitleResolution(null, "probe-error")
+                    }
+                    continuation.resume(resolution)
+                }
+            })
+        }
+        if (useRange && result.mimeType == null &&
+            result.source in setOf("probe-http-403", "probe-http-405", "probe-http-416")
+        ) {
+            return probe(scope, useRange = false)
+        }
+        return result
     }
 }
 
