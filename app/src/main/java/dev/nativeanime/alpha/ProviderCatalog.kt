@@ -159,15 +159,19 @@ internal object ProviderCatalog {
         .put(providerSnapshotKey).toString()
 
     suspend fun cachedEpisodeCatalog(
-        context: Context, animeId: UInt, foreground: Boolean = true,
+        context: Context,
+        animeId: UInt,
+        foreground: Boolean = true,
+        allowStale: Boolean = false,
     ): ProviderAnimeAvailability? =
         withContext(Dispatchers.IO) {
             val generation = currentAvailabilityGeneration()
             val snapshot = StillExtensionController.getEpisodeProviderSnapshot(context, foreground)
             if (snapshot.providers.isEmpty()) return@withContext null
             val key = persistentAvailabilityKey(animeId, null, snapshot.cacheKey)
+            val earliest = if (allowStale) 0L else System.currentTimeMillis() - EPISODE_CACHE_MAX_AGE_MS
             runCatching {
-                StillDatabase.get(context).readEpisodeCatalog(key, System.currentTimeMillis() - EPISODE_CACHE_MAX_AGE_MS)
+                StillDatabase.get(context).readEpisodeCatalog(key, earliest)
                     ?.let { decodeEpisodeCatalog(it, snapshot.providers) }
             }.getOrNull()?.takeIf { generation == currentAvailabilityGeneration() }
         }
@@ -504,7 +508,7 @@ internal object ProviderCatalog {
                 val baseKey = "al-${anime.id}-ep-$epNum"
                 val uniqueKey = if (numberCounts[ep.number] == 1) baseKey else "$baseKey-${ep.id}"
                 val cleanTitle = ep.title?.trim()?.takeIf { it.isNotEmpty() }
-                    ?: if (isSingle) anime.title.english ?: anime.title.romaji ?: "Full Feature"
+                    ?: if (isSingle) anime.title.english ?: anime.title.romaji ?: "Movie"
                     else "Episode $epNum"
                 ProviderEpisodeItem(
                     key = uniqueKey,

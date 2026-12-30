@@ -36,7 +36,16 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk.abiFilters += nativeAbi
     }
-    packaging.jniLibs.useLegacyPackaging = false
+    androidResources {
+        localeFilters += "en"
+    }
+    packaging {
+        jniLibs.useLegacyPackaging = false
+        resources.excludes += setOf(
+            "DebugProbesKt.bin",
+            "META-INF/*.kotlin_module",
+        )
+    }
     buildFeatures.compose = true
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

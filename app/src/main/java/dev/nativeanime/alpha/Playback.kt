@@ -18,8 +18,17 @@ import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -38,10 +47,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.zIndex
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -359,6 +372,12 @@ internal class Media3PlayerTransport(
 
     fun updateDecoder(decoderName: String) {
         snapshot = snapshot.copy(decoderName = decoderName)
+    }
+
+    fun updateSubtitleEngineState(state: SubtitleEngineAppliedState) {
+        if (snapshot.subtitleEngineState != state) {
+            snapshot = snapshot.copy(subtitleEngineState = state)
+        }
     }
 
     fun updateError(
@@ -773,7 +792,10 @@ private fun PlayerFitMode.toResizeMode(): Int = when (this) {
 }
 
 @OptIn(UnstableApi::class)
-private fun SubtitleStyleConfig.toCaptionStyleCompat(shadowLayer: Boolean = false): CaptionStyleCompat {
+private fun SubtitleStyleConfig.toCaptionStyleCompat(
+    shadowLayer: Boolean = false,
+    typeface: android.graphics.Typeface? = null,
+): CaptionStyleCompat {
     val edgeType = when {
         shadowLayer || edge == SubtitleEdgePreset.DropShadow -> CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW
         edge == SubtitleEdgePreset.Outline || edge == SubtitleEdgePreset.Both -> CaptionStyleCompat.EDGE_TYPE_OUTLINE
@@ -786,7 +808,7 @@ private fun SubtitleStyleConfig.toCaptionStyleCompat(shadowLayer: Boolean = fals
         android.graphics.Color.TRANSPARENT,
         edgeType,
         android.graphics.Color.BLACK,
-        null,
+        typeface,
     )
 }
 
@@ -799,7 +821,13 @@ internal fun Int.toPlayerPlaybackState(): PlayerPlaybackState = when (this) {
 
 @OptIn(UnstableApi::class)
 @Composable
-internal fun PlaybackScreen(session: PlaybackSession, close: () -> Unit) = with(session) {
+internal fun PlaybackScreen(
+    session: PlaybackSession,
+    miniPlayer: MiniPlayerController? = null,
+    onMinimize: (() -> Unit)? = null,
+    onExpand: (() -> Unit)? = null,
+    close: () -> Unit,
+) = with(session) {
     val request = session.request
     val episodes = request.episodes
     if (episodes.isEmpty()) {
@@ -811,6 +839,8 @@ internal fun PlaybackScreen(session: PlaybackSession, close: () -> Unit) = with(
     val activity = LocalActivity.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val playbackPrefs = LocalStillPlaybackPreferences.current
+    val motionEnabled = LocalStillMotionEnabled.current
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
     val database = remember(context.applicationContext) {
         StillDatabase.get(context.applicationContext)
     }
@@ -843,6 +873,13 @@ internal fun PlaybackScreen(session: PlaybackSession, close: () -> Unit) = with(
     var interactionNonce by remember { mutableIntStateOf(0) }
     var scrubbing by remember { mutableStateOf(false) }
     val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+    val ownsFullScreen = miniPlayer == null || miniPlayer.ownsFullScreen
+    val expandFraction = miniPlayer?.effectiveExpandProgress ?: 1f
+    val isMinimized = miniPlayer != null && !ownsFullScreen
+    val isExpanded = ownsFullScreen && expandFraction > 0.96f
+    LaunchedEffect(isLandscape, miniPlayer) {
+        miniPlayer?.setOrientationDestination(isLandscape)
+    }
     val bumpInteraction: () -> Unit = { interactionNonce++ }
     SideEffect { configure(playbackPrefs) }
 
@@ -882,17 +919,19 @@ internal fun PlaybackScreen(session: PlaybackSession, close: () -> Unit) = with(
         }
     }
 
-    BackHandler {
+    BackHandler(enabled = !isMinimized) {
         if (locked) {
             locked = false
             showFeedback("Unlocked")
+        } else if (onMinimize != null) {
+            onMinimize()
         } else {
             close()
         }
     }
 
-    // Apply live subtitle styling and fit mode updates to active engine.
-    LaunchedEffect(playbackPrefs.subtitleStyle, fitMode, activeEngineKind) {
+    // Apply live subtitle styling and fit mode updates to active engine (keyed on mpvTransport so episode/source/engine switches never leave stale options).
+    LaunchedEffect(playbackPrefs.subtitleStyle, fitMode, activeEngineKind, mpvTransport) {
         if (activeEngineKind == PlayerEngineKind.LibMpv) {
             mpvTransport.applySubtitleStyle(playbackPrefs.subtitleStyle)
             mpvTransport.setFitMode(fitMode)
@@ -963,12 +1002,19 @@ internal fun PlaybackScreen(session: PlaybackSession, close: () -> Unit) = with(
         }
     }
 
-    DisposableEffect(context) {
+    // Only hide system bars during expanded landscape playback.
+    // Portrait playback and mini-player states keep transparent edge-to-edge system bars.
+    val hideSystemBars = ownsFullScreen && isLandscape
+    DisposableEffect(context, hideSystemBars) {
         val window = activity?.window
         val controller = window?.let { WindowCompat.getInsetsController(it, it.decorView) }
         val previous = controller?.systemBarsBehavior
-        controller?.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-        controller?.hide(WindowInsetsCompat.Type.systemBars())
+        if (hideSystemBars) {
+            controller?.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller?.hide(WindowInsetsCompat.Type.systemBars())
+        } else {
+            controller?.show(WindowInsetsCompat.Type.systemBars())
+        }
         onDispose {
             controller?.show(WindowInsetsCompat.Type.systemBars())
             if (previous != null) controller.systemBarsBehavior = previous
@@ -1027,10 +1073,21 @@ internal fun PlaybackScreen(session: PlaybackSession, close: () -> Unit) = with(
         }
     }
 
-    val captionStyle = remember(playbackPrefs.subtitleStyle) {
-        playbackPrefs.subtitleStyle.toCaptionStyleCompat()
-    }
     val style = playbackPrefs.subtitleStyle
+    val resolvedTypeface = remember(context, style.font) {
+        when (style.font) {
+            SubtitleFontPreset.Default -> null
+            SubtitleFontPreset.PlusJakarta -> runCatching {
+                androidx.core.content.res.ResourcesCompat.getFont(context, R.font.plus_jakarta_sans_semibold)
+            }.getOrNull()
+            SubtitleFontPreset.SansSerif -> android.graphics.Typeface.SANS_SERIF
+            SubtitleFontPreset.Serif -> android.graphics.Typeface.SERIF
+            SubtitleFontPreset.Monospace -> android.graphics.Typeface.MONOSPACE
+        }
+    }
+    val captionStyle = remember(style, resolvedTypeface) {
+        style.toCaptionStyleCompat(typeface = resolvedTypeface)
+    }
     val fractionalTextSize = SubtitleSizePreset.Medium.fractionalSize * style.fontScale
     var videoHeightPx by remember { mutableIntStateOf(0) }
     var hudClearancePx by remember { mutableIntStateOf(0) }
@@ -1053,7 +1110,7 @@ internal fun PlaybackScreen(session: PlaybackSession, close: () -> Unit) = with(
     val subtitleViews = remember { arrayOfNulls<SubtitleView>(2) }
     fun renderCues(cues: List<Cue>) {
         val primary = subtitleViews[0] ?: return
-        val preserveAss = !style.overrideAssStyles && media3Player?.currentTracks?.groups?.any { group ->
+        val hasSelectedAss = media3Player?.currentTracks?.groups?.any { group ->
             group.type == C.TRACK_TYPE_TEXT && (0 until group.length).any { index ->
                 val format = group.getTrackFormat(index)
                 val sourceMime = if (format.sampleMimeType == MimeTypes.APPLICATION_MEDIA3_CUES) {
@@ -1064,6 +1121,7 @@ internal fun PlaybackScreen(session: PlaybackSession, close: () -> Unit) = with(
                 group.isTrackSelected(index) && sourceMime == MimeTypes.TEXT_SSA
             }
         } == true
+        val preserveAss = !style.overrideAssStyles && hasSelectedAss
         val viewportHeight = primary.height.takeIf { it > 0 } ?: videoHeightPx
         val viewportHudClearance = if (viewportHeight > 0 && videoHeightPx > 0) {
             (hudClearanceFraction.value * videoHeightPx / viewportHeight).coerceIn(0f, 0.55f)
@@ -1093,22 +1151,92 @@ internal fun PlaybackScreen(session: PlaybackSession, close: () -> Unit) = with(
             view.visibility = if (!shadow || both) android.view.View.VISIBLE else android.view.View.GONE
             if (!shadow || both) {
                 view.setApplyEmbeddedStyles(preserveAss)
-                view.setApplyEmbeddedFontSizes(false)
+                view.setApplyEmbeddedFontSizes(preserveAss)
                 view.setFractionalTextSize(fractionalTextSize)
-                view.setStyle(if (shadow) style.toCaptionStyleCompat(shadowLayer = true) else captionStyle)
+                view.setStyle(
+                    if (shadow) style.toCaptionStyleCompat(shadowLayer = true, typeface = resolvedTypeface)
+                    else captionStyle,
+                )
                 view.setBottomPaddingFraction(effectiveBottomMargin)
                 view.setCues(visibleCues)
             }
         }
+        val outline = style.edge == SubtitleEdgePreset.Outline || style.edge == SubtitleEdgePreset.Both
+        val shadow = style.edge == SubtitleEdgePreset.DropShadow || style.edge == SubtitleEdgePreset.Both
+        media3Transport.updateSubtitleEngineState(
+            SubtitleEngineAppliedState(
+                engine = PlayerEngineKind.Media3,
+                overrideMode = if (preserveAss) "no" else "force",
+                fontFamily = style.font.label,
+                fontScale = style.fontScale,
+                colorHex = style.color.mpvColorHex,
+                outlineSize = if (outline) 3.0 else 0.0,
+                shadowOffset = if (shadow) 2.0 else 0.0,
+                borderStyle = if (style.boxOpacity > 0f) "background-box" else "outline-and-shadow",
+                backColorHex = "#%08X".format(java.util.Locale.US, style.backgroundArgb),
+                subPos = resolveMpvSubPos(effectiveBottomMargin),
+                delayMs = style.delayMs,
+                verified = true,
+            ),
+        )
+    }
+
+    var videoZoom by remember { androidx.compose.runtime.mutableFloatStateOf(1f) }
+    var videoPanX by remember { androidx.compose.runtime.mutableFloatStateOf(0f) }
+    var videoPanY by remember { androidx.compose.runtime.mutableFloatStateOf(0f) }
+    var activeVideoCornerPx by remember { androidx.compose.runtime.mutableFloatStateOf(0f) }
+    LaunchedEffect(isLandscape, fitMode, isMinimized) {
+        videoZoom = 1f
+        videoPanX = 0f
+        videoPanY = 0f
     }
 
     val currentVideoContent by rememberUpdatedState<@Composable () -> Unit> {
-        Box(Modifier.fillMaxSize().onSizeChanged { videoHeightPx = it.height }) {
+        val pinchModifier = if (isExpanded && !locked) {
+            Modifier.pointerInput(isExpanded, locked) {
+                awaitEachGesture {
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        if (event.changes.count { it.pressed } >= 2) {
+                            val zoomChange = event.calculateZoom()
+                            val panChange = event.calculatePan()
+                            val nextZoom = (videoZoom * zoomChange).coerceIn(1f, 2.5f)
+                            videoZoom = nextZoom
+                            if (nextZoom > 1.01f) {
+                                val maxPanX = size.width * (nextZoom - 1f) * 0.5f
+                                val maxPanY = size.height * (nextZoom - 1f) * 0.5f
+                                videoPanX = (videoPanX + panChange.x).coerceIn(-maxPanX, maxPanX)
+                                videoPanY = (videoPanY + panChange.y).coerceIn(-maxPanY, maxPanY)
+                            } else {
+                                videoPanX = 0f
+                                videoPanY = 0f
+                            }
+                            event.changes.forEach { it.consume() }
+                        }
+                        if (event.changes.none { it.pressed }) break
+                    }
+                }
+            }
+        } else {
+            Modifier
+        }
+        Box(Modifier.fillMaxSize().onSizeChanged { videoHeightPx = it.height }.then(pinchModifier)) {
+            val videoTransformModifier = if (videoZoom > 1.001f && isExpanded) {
+                Modifier.fillMaxSize().graphicsLayer {
+                    scaleX = videoZoom
+                    scaleY = videoZoom
+                    translationX = videoPanX
+                    translationY = videoPanY
+                }
+            } else {
+                Modifier.fillMaxSize()
+            }
             if (activeEngineKind == PlayerEngineKind.LibMpv) {
                 androidx.compose.runtime.key(mpvTransport) {
                     MpvVideoSurface(
                         transport = mpvTransport,
-                        modifier = Modifier.fillMaxSize(),
+                        modifier = videoTransformModifier,
+                        cornerRadiusPx = activeVideoCornerPx,
                     )
                 }
             } else {
@@ -1122,16 +1250,34 @@ internal fun PlaybackScreen(session: PlaybackSession, close: () -> Unit) = with(
                                 videoView = this
                                 this.player = media3Player
                                 this.resizeMode = resizeMode
+                                if (android.os.Build.VERSION.SDK_INT >= 31) {
+                                    tag = activeVideoCornerPx
+                                    outlineProvider = object : android.view.ViewOutlineProvider() {
+                                        override fun getOutline(view: android.view.View, outline: android.graphics.Outline) {
+                                            val r = (view.tag as? Float ?: 0f).coerceAtLeast(0f)
+                                            outline.setRoundRect(0, 0, view.width, view.height, r)
+                                        }
+                                    }
+                                    clipToOutline = activeVideoCornerPx > 0.5f
+                                }
                                 // Hide stock SubtitleView inside AspectRatioFrameLayout so video resize/crop/stretch
                                 // never transforms subtitle geometry.
                                 subtitleView?.visibility = android.view.View.GONE
                             }
                         },
-                        modifier = Modifier.fillMaxSize(),
+                        modifier = videoTransformModifier,
                         update = {
                             if (it.player !== media3Player) it.player = media3Player
                             if (it.resizeMode != resizeMode) it.resizeMode = resizeMode
                             it.subtitleView?.visibility = android.view.View.GONE
+                            if (android.os.Build.VERSION.SDK_INT >= 31) {
+                                val prev = it.tag as? Float ?: -1f
+                                if (kotlin.math.abs(prev - activeVideoCornerPx) > 0.5f) {
+                                    it.tag = activeVideoCornerPx
+                                    it.clipToOutline = activeVideoCornerPx > 0.5f
+                                    it.invalidateOutline()
+                                }
+                            }
                         },
                         onRelease = {
                             it.player = null
@@ -1141,166 +1287,452 @@ internal fun PlaybackScreen(session: PlaybackSession, close: () -> Unit) = with(
                         },
                     )
                     // Independent subtitle viewport decoupled from video transforms (Fit / Crop / Stretch / zoom / pan).
-                    AndroidView(
-                        factory = { viewContext ->
-                            android.widget.FrameLayout(viewContext).apply {
-                                isClickable = false
-                                isFocusable = false
-                                importantForAccessibility = android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO
-                                for (layer in 1 downTo 0) {
-                                    subtitleViews[layer] = SubtitleView(viewContext).also { view ->
-                                        addView(view, android.widget.FrameLayout.LayoutParams(-1, -1))
+                    // Hidden while minimized so tiny mini-player thumbnails never display unreadable micro-text.
+                    if (expandFraction >= 0.85f) {
+                        AndroidView(
+                            factory = { viewContext ->
+                                android.widget.FrameLayout(viewContext).apply {
+                                    isClickable = false
+                                    isFocusable = false
+                                    importantForAccessibility = android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                                    for (layer in 1 downTo 0) {
+                                        subtitleViews[layer] = SubtitleView(viewContext).also { view ->
+                                            addView(view, android.widget.FrameLayout.LayoutParams(-1, -1))
+                                        }
                                     }
                                 }
-                            }
-                        },
-                        modifier = Modifier.fillMaxSize(),
-                        update = {
-                            renderSubtitleCues = ::renderCues
-                            renderCues(media3Player?.currentCues?.cues.orEmpty())
-                        },
-                        onRelease = {
-                            renderSubtitleCues = null
-                            subtitleViews.fill(null)
-                        },
-                    )
+                            },
+                            modifier = Modifier.fillMaxSize(),
+                            update = {
+                                renderSubtitleCues = ::renderCues
+                                renderCues(media3Player?.currentCues?.cues.orEmpty())
+                            },
+                            onRelease = {
+                                renderSubtitleCues = null
+                                subtitleViews.fill(null)
+                            },
+                        )
+                    }
                 }
             }
         }
     }
     val video = remember { movableContentOf { currentVideoContent() } }
 
-    Box(Modifier.fillMaxSize().background(Color.Black)) {
-        PlayerControlsOverlay(
-            transport = activeTransport,
+    val isMoviePlayback = request.format.equals("MOVIE", ignoreCase = true)
+    val displayEpNum = episode.number.takeIf { it > 0 } ?: (safeIndex + 1)
+    val miniHeaderLabels = remember(request.animeTitle, displayEpNum, episode.title, episodes.size, isMoviePlayback) {
+        EpisodeDisplayResolver.resolvePlayerHeaderLabels(
             animeTitle = request.animeTitle,
-            animeId = request.animeId,
-            episodes = episodeItems,
-            currentIndex = safeIndex,
-            timelineKey = Triple(episode.key, activeEngineKind, media3Player),
-            controlsVisible = controlsVisible,
-            locked = locked,
-            isFullscreen = isLandscape,
-            fitMode = fitMode,
-            seekIntervalSeconds = playbackPrefs.seekIntervalSeconds,
-            doubleTapSeekEnabled = playbackPrefs.doubleTapSeekEnabled,
-            brightnessGestureEnabled = playbackPrefs.brightnessGestureEnabled,
-            volumeGestureEnabled = playbackPrefs.volumeGestureEnabled,
-            enginePreference = request.enginePreference,
-            mpvAvailable = mpvAvailable,
-            blur = false,
-            feedbackMessage = feedbackMessage,
-            feedbackNonce = feedbackNonce,
-            onToggleControls = {
-                controlsVisible = !controlsVisible
-                if (controlsVisible) bumpInteraction()
-            },
-            onUserInteraction = bumpInteraction,
-            onScrubbingChanged = { scrubbing = it },
-            onAdjustBrightness = { deltaFraction ->
-                val window = activity?.window
-                val base = currentBrightness.coerceIn(0.05f, 1f)
-                val next = (base + deltaFraction).coerceIn(0.05f, 1f)
-                currentBrightness = next
-                if (window != null) {
-                    val attrs = window.attributes
-                    attrs.screenBrightness = next
-                    window.attributes = attrs
-                }
-                showFeedback("Brightness ${(next * 100).toInt()}%")
-                next
-            },
-            onAdjustVolume = { deltaFraction ->
-                val manager = audioManager
-                if (manager != null) {
-                    val max = manager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
-                    val current = manager.getStreamVolume(AudioManager.STREAM_MUSIC)
-                    val step = if (deltaFraction > 0f) {
-                        kotlin.math.max(1, (deltaFraction * max).toInt())
-                    } else {
-                        kotlin.math.min(-1, (deltaFraction * max).toInt())
-                    }
-                    val next = (current + step).coerceIn(0, max)
-                    if (next != current) {
-                        manager.setStreamVolume(AudioManager.STREAM_MUSIC, next, 0)
-                    }
-                    val fraction = next.toFloat() / max.toFloat()
-                    showFeedback("Volume ${(fraction * 100).toInt()}%")
-                    fraction
-                } else {
-                    0.5f
-                }
-            },
-            onFeedback = ::showFeedback,
-            onBack = close,
-            onSetFitMode = { mode ->
-                fitMode = mode
-                persist()
-            },
-            onSwitchEngine = { target ->
-                bumpInteraction()
-                switchEngine(target, false)
-            },
-            onToggleLock = {
-                locked = !locked
-                if (!locked) {
-                    controlsVisible = true
-                    bumpInteraction()
-                }
-            },
-            onToggleFullscreen = {
-                controlsVisible = true
-                bumpInteraction()
-                if (activity != null) {
-                    activity.requestedOrientation = if (isLandscape) {
-                        ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-                    } else {
-                        ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                    }
-                    orientationOverride = activity.requestedOrientation
-                    persist()
-                } else {
-                    showFeedback("Rotate device for landscape")
-                }
-            },
-            onSelectEpisode = { nextIndex ->
-                bumpInteraction()
-                selectEpisode(nextIndex)
-            },
-            onSwitchToFallbackEngine = {
-                bumpInteraction()
-                switchEngine(PlayerEngineKind.LibMpv, true)
-            },
-            onTogglePlayback = ::togglePlayback,
-            pendingPlayRequested = pendingPlayRequested,
-            hasSources = episode.extensionProviderId != null,
-            currentSource = availableSources.firstOrNull { it.id == selectedSourceId },
-            sourceSheetOpen = sourceSheetOpen,
-            onModalChanged = { playerModalOpen = it },
-            onSubtitleClearanceChanged = { hudClearancePx = it },
-            onOpenSources = {
-                bumpInteraction()
-                sourceSheetOpen = true
-            },
-            onBuildDiagnostics = { buildDiagnosticsReport() },
-            video = video,
+            episodeNumber = displayEpNum,
+            episodeTitle = episode.title,
+            totalEpisodes = episodes.size,
+            isMovie = isMoviePlayback,
+        )
+    }
+    val miniEpisodeLabel = miniHeaderLabels.secondaryTitle
+
+    val expandedChromeAlpha = if (miniPlayer == null) 1f else ((expandFraction - 0.25f) / 0.75f).coerceIn(0f, 1f)
+    val miniChromeAlpha = if (miniPlayer == null) 0f else (1f - (expandFraction / 0.55f)).coerceIn(0f, 1f)
+    val palette = LocalStillPalette.current
+
+    val expandedVideoCornerDp = if (isLandscape) 0.dp else 22.dp
+    val videoCornerDp = if (miniPlayer == null) {
+        expandedVideoCornerDp
+    } else {
+        MiniPlayerPhysics.interpolateRadius(
+            mini = MiniPlayerVideoCornerRadius,
+            expanded = expandedVideoCornerDp,
+            fraction = expandFraction,
+        )
+    }
+
+    androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxSize()) {
+        val density = androidx.compose.ui.platform.LocalDensity.current
+        val layoutDirection = androidx.compose.ui.platform.LocalLayoutDirection.current
+        val rootWidthPx = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
+        val rootHeightPx = with(density) { maxHeight.toPx() }.coerceAtLeast(1f)
+
+        val safeInsets = WindowInsets.safeDrawing.asPaddingValues()
+        val bottomInsetPx = with(density) { safeInsets.calculateBottomPadding().toPx() }
+        val leftInsetPx = with(density) { safeInsets.calculateLeftPadding(layoutDirection).toPx() }
+        val rightInsetPx = with(density) { safeInsets.calculateRightPadding(layoutDirection).toPx() }
+        val topInsetPx = with(density) { safeInsets.calculateTopPadding().toPx() }
+
+        val miniCardHeightPx = with(density) { MiniPlayerCardHeight.toPx() }
+        val miniMarginPx = with(density) { MiniPlayerHorizontalMargin.toPx() }
+        val miniBottomClearancePx = bottomInsetPx + with(density) { 82.dp.toPx() }
+        val miniCardRect = MiniPlayerPhysics.resolveMiniCardBounds(
+            measured = miniPlayer?.measuredMiniCardBounds,
+            rootWidthPx = rootWidthPx,
+            rootHeightPx = rootHeightPx,
+            horizontalMarginPx = miniMarginPx,
+            cardHeightPx = miniCardHeightPx,
+            bottomClearancePx = miniBottomClearancePx,
+        )
+        val miniVideoRect = MiniPlayerPhysics.resolveMiniVideoBounds(
+            cardBounds = miniCardRect,
+            measuredVideo = miniPlayer?.measuredMiniVideoBounds,
+            insetPx = with(density) { MiniPlayerVideoInset.toPx() },
+            videoWidthPx = with(density) { MiniPlayerVideoWidth.toPx() },
+            videoHeightPx = with(density) { MiniPlayerVideoHeight.toPx() },
         )
 
-        if (sourceSheetOpen) {
-            SourceSelectorSheet(
-                sources = availableSources,
-                selectedId = selectedSourceId,
-                providers = sourceProviders,
-                outcomes = sourceOutcomes,
-                loading = findingSources,
-                onSelect = { chosen ->
-                    sourceSheetOpen = false
-                    selectSource(chosen)
-                },
-                onTryProvider = ::tryProvider,
-                onRetry = ::retryResolution,
-                onDismiss = { sourceSheetOpen = false },
+        val measuredExpanded = miniPlayer?.measuredExpandedVideoBounds
+        val validExpanded = measuredExpanded != null &&
+            measuredExpanded.width >= 160f &&
+            measuredExpanded.height >= 90f &&
+            measuredExpanded.right <= rootWidthPx + 4f &&
+            measuredExpanded.bottom <= rootHeightPx + 4f &&
+            if (isLandscape) {
+                measuredExpanded.height >= rootHeightPx * 0.7f
+            } else {
+                measuredExpanded.height < rootHeightPx * 0.75f
+            }
+        val expandedVideoRect = if (validExpanded) {
+            measuredExpanded
+        } else if (isLandscape) {
+            androidx.compose.ui.geometry.Rect(0f, 0f, rootWidthPx, rootHeightPx)
+        } else {
+            MiniPlayerPhysics.computeDefaultPortraitVideoRect(
+                rootWidthPx = rootWidthPx,
+                leftInsetPx = leftInsetPx,
+                rightInsetPx = rightInsetPx,
+                topInsetPx = topInsetPx,
+                horizontalPaddingPx = with(density) { 12.dp.toPx() },
+                verticalPaddingPx = with(density) { 10.dp.toPx() },
+                headerHeightPx = with(density) { 52.dp.toPx() },
+                sectionSpacingPx = with(density) { 10.dp.toPx() },
             )
+        }
+
+        val activeVideoRect = if (miniPlayer == null || expandFraction >= 0.999f) {
+            expandedVideoRect
+        } else {
+            MiniPlayerPhysics.interpolateRect(miniVideoRect, expandedVideoRect, expandFraction)
+        }
+        val dragTravelPx = (miniVideoRect.top - expandedVideoRect.top).let { kotlin.math.abs(it) }.coerceAtLeast(with(density) { 180.dp.toPx() })
+        val dismissFactor = if (miniPlayer == null) 0f else (1f - (expandFraction / 0.15f)).coerceIn(0f, 1f)
+        val dismissX = (miniPlayer?.effectiveDismissX ?: 0f) * dismissFactor
+        val dismissY = (miniPlayer?.effectiveDismissY ?: 0f) * dismissFactor
+        val dismissAlpha = if (miniPlayer == null) 1f else if (expandFraction < 0.25f) miniPlayer.effectiveDismissAlpha else 1f
+        val cornerPx = with(density) { videoCornerDp.toPx() }
+        SideEffect { activeVideoCornerPx = cornerPx }
+
+        val dragDownToMinimizeModifier = if (miniPlayer != null && onMinimize != null && !locked && !playerModalOpen && ownsFullScreen) {
+            Modifier.pointerInput(motionEnabled, locked, playerModalOpen, ownsFullScreen, dragTravelPx) {
+                val touchSlop = viewConfiguration.touchSlop
+                val tracker = androidx.compose.ui.input.pointer.util.VelocityTracker()
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val inTopZone = down.position.y < (if (isLandscape) size.height * 0.22f else expandedVideoRect.bottom)
+                    if (!inTopZone) return@awaitEachGesture
+                    var dragging = false
+                    var totalDx = 0f
+                    var totalDy = 0f
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == down.id }
+                        if (change == null) {
+                            if (dragging) miniPlayer.cancelDrag(scope, motionEnabled)
+                            break
+                        }
+                        if (!change.pressed) {
+                            if (dragging) {
+                                val velY = tracker.calculateVelocity().y
+                                miniPlayer.endExpandDrag(
+                                    scope = scope,
+                                    motionEnabled = motionEnabled,
+                                    velocityY = velY,
+                                    travelPx = dragTravelPx,
+                                    onMinimizeStart = {
+                                        activity?.let { act ->
+                                            if (isLandscape) act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                                        }
+                                    },
+                                    onExpandStart = { onExpand?.invoke() },
+                                )
+                            }
+                            break
+                        }
+                        totalDx = change.position.x - down.position.x
+                        totalDy = change.position.y - down.position.y
+                        if (!dragging) {
+                            if (kotlin.math.abs(totalDx) > touchSlop && kotlin.math.abs(totalDx) > kotlin.math.abs(totalDy)) break
+                            if (totalDy > touchSlop * 1.4f && totalDy > kotlin.math.abs(totalDx) * 1.4f) {
+                                dragging = true
+                                miniPlayer.beginDrag()
+                                tracker.resetTracking()
+                                tracker.addPosition(change.uptimeMillis, change.position)
+                            }
+                        }
+                        if (dragging) {
+                            change.consume()
+                            tracker.addPosition(change.uptimeMillis, change.position)
+                            val progress = MiniPlayerPhysics.computeExpandProgressAfterDrag(
+                                startProgress = 1f,
+                                deltaY = totalDy.coerceAtLeast(0f),
+                                dragRangePx = dragTravelPx,
+                            )
+                            miniPlayer.dragExpandProgressTo(progress)
+                        }
+                    }
+                }
+            }
+        } else {
+            Modifier
+        }
+
+        // Layer 0: Fullscreen backdrop scrim; consumes touches immediately while expanding/expanded so Home never leaks input.
+        if (miniPlayer == null || expandFraction > 0.01f || ownsFullScreen) {
+            val blockHome = miniPlayer == null || ownsFullScreen || expandFraction > 0.12f
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .zIndex(0f)
+                    .graphicsLayer { alpha = if (miniPlayer == null) 1f else expandFraction.coerceIn(0f, 1f) }
+                    .background(if (isLandscape) Color.Black else palette.background)
+                    .then(
+                        if (blockHome) {
+                            Modifier.pointerInput(Unit) {
+                                awaitEachGesture {
+                                    awaitFirstDown(requireUnconsumed = false)
+                                }
+                            }
+                        } else {
+                            Modifier
+                        },
+                    ),
+            )
+        }
+
+        // Layer 1: Floating mini-player card chrome (background, text, controls, progress bar) without duplicating video.
+        if (miniPlayer != null && miniChromeAlpha > 0.01f) {
+            MiniPlayerCardChrome(
+                title = request.animeTitle,
+                episodeLabel = miniEpisodeLabel,
+                isPlaying = activeTransport.snapshot.isPlaying,
+                isBuffering = activeTransport.snapshot.state == PlayerPlaybackState.Buffering,
+                positionMs = activeTransport.positionMs,
+                bufferedPositionMs = activeTransport.bufferedPositionMs,
+                durationMs = activeTransport.snapshot.durationMs,
+                controller = miniPlayer,
+                onExpand = { onExpand?.invoke() },
+                onTogglePlayback = ::togglePlayback,
+                onClose = close,
+                onVideoSlotPositioned = { bounds -> miniPlayer.measuredMiniVideoBounds = bounds },
+                dragTravelPx = dragTravelPx,
+                modifier = Modifier
+                    .zIndex(1f)
+                    .graphicsLayer {
+                        translationX = miniCardRect.left
+                        translationY = miniCardRect.top
+                    }
+                    .then(
+                        with(density) {
+                            Modifier.size(miniCardRect.width.toDp(), miniCardRect.height.toDp())
+                        },
+                    ),
+                alpha = miniChromeAlpha,
+            )
+        }
+
+        // Layer 2: SINGLE live video viewport placed directly at activeVideoRect (no whole-screen scaleX/scaleY, no duplicate SurfaceView).
+        val miniVideoTapModifier = if (miniPlayer != null && !ownsFullScreen && !miniPlayer.isDismissing && expandFraction < 0.2f) {
+            Modifier.pointerInput(onExpand) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val startPos = down.position
+                    val touchSlop = viewConfiguration.touchSlop
+                    var moved = false
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                        if (!change.pressed) {
+                            if (!moved) onExpand?.invoke()
+                            break
+                        }
+                        if ((change.position - startPos).getDistance() > touchSlop) moved = true
+                    }
+                }
+            }
+        } else {
+            Modifier
+        }
+        Box(
+            modifier = Modifier
+                .zIndex(2f)
+                .graphicsLayer {
+                    translationX = activeVideoRect.left + dismissX
+                    translationY = activeVideoRect.top + dismissY
+                    alpha = dismissAlpha
+                    if (cornerPx > 0.5f) {
+                        clip = true
+                        shape = androidx.compose.foundation.shape.RoundedCornerShape(videoCornerDp)
+                    }
+                }
+                .then(
+                    with(density) {
+                        Modifier.size(
+                            activeVideoRect.width.coerceAtLeast(1f).toDp(),
+                            activeVideoRect.height.coerceAtLeast(1f).toDp(),
+                        )
+                    },
+                )
+                .background(Color.Black)
+                .then(miniVideoTapModifier),
+        ) {
+            video()
+        }
+
+        // Layer 3: Expanded player chrome & portrait episode browser (transparent video slot so Layer 2 stays visible).
+        if (miniPlayer == null || expandFraction > 0.04f) {
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .zIndex(3f)
+                    .graphicsLayer { alpha = expandedChromeAlpha }
+                    .then(dragDownToMinimizeModifier),
+            ) {
+                PlayerControlsOverlay(
+                    transport = activeTransport,
+                    animeTitle = request.animeTitle,
+                    animeId = request.animeId,
+                    episodes = episodeItems,
+                    currentIndex = safeIndex,
+                    timelineKey = Triple(episode.key, activeEngineKind, media3Player),
+                    controlsVisible = controlsVisible,
+                    locked = locked,
+                    isFullscreen = isLandscape,
+                    fitMode = fitMode,
+                    seekIntervalSeconds = playbackPrefs.seekIntervalSeconds,
+                    doubleTapSeekEnabled = playbackPrefs.doubleTapSeekEnabled,
+                    brightnessGestureEnabled = playbackPrefs.brightnessGestureEnabled,
+                    volumeGestureEnabled = playbackPrefs.volumeGestureEnabled,
+                    enginePreference = request.enginePreference,
+                    mpvAvailable = mpvAvailable,
+                    blur = false,
+                    feedbackMessage = feedbackMessage,
+                    feedbackNonce = feedbackNonce,
+                    onToggleControls = {
+                        controlsVisible = !controlsVisible
+                        if (controlsVisible) bumpInteraction()
+                    },
+                    onUserInteraction = bumpInteraction,
+                    onScrubbingChanged = { scrubbing = it },
+                    onAdjustBrightness = { deltaFraction ->
+                        val window = activity?.window
+                        val base = currentBrightness.coerceIn(0.05f, 1f)
+                        val next = (base + deltaFraction).coerceIn(0.05f, 1f)
+                        currentBrightness = next
+                        if (window != null) {
+                            val attrs = window.attributes
+                            attrs.screenBrightness = next
+                            window.attributes = attrs
+                        }
+                        showFeedback("Brightness ${(next * 100).toInt()}%")
+                        next
+                    },
+                    onAdjustVolume = { deltaFraction ->
+                        val manager = audioManager
+                        if (manager != null) {
+                            val max = manager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                            val current = manager.getStreamVolume(AudioManager.STREAM_MUSIC)
+                            val step = if (deltaFraction > 0f) {
+                                kotlin.math.max(1, (deltaFraction * max).toInt())
+                            } else {
+                                kotlin.math.min(-1, (deltaFraction * max).toInt())
+                            }
+                            val next = (current + step).coerceIn(0, max)
+                            if (next != current) {
+                                manager.setStreamVolume(AudioManager.STREAM_MUSIC, next, 0)
+                            }
+                            val fraction = next.toFloat() / max.toFloat()
+                            showFeedback("Volume ${(fraction * 100).toInt()}%")
+                            fraction
+                        } else {
+                            0.5f
+                        }
+                    },
+                    onFeedback = ::showFeedback,
+                    onBack = onMinimize ?: close,
+                    onSetFitMode = { mode ->
+                        fitMode = mode
+                        persist()
+                    },
+                    onSwitchEngine = { target ->
+                        bumpInteraction()
+                        switchEngine(target, false)
+                    },
+                    onToggleLock = {
+                        locked = !locked
+                        if (!locked) {
+                            controlsVisible = true
+                            bumpInteraction()
+                        }
+                    },
+                    onToggleFullscreen = {
+                        controlsVisible = true
+                        bumpInteraction()
+                        if (activity != null) {
+                            val target = if (isLandscape) {
+                                ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                            } else {
+                                ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                            }
+                            activity.requestedOrientation = target
+                            orientationOverride = target
+                            miniPlayer?.setOrientationDestination(!isLandscape)
+                            persist()
+                        } else {
+                            showFeedback("Rotate device for landscape")
+                        }
+                    },
+                    onSelectEpisode = { nextIndex ->
+                        bumpInteraction()
+                        selectEpisode(nextIndex)
+                    },
+                    onSwitchToFallbackEngine = {
+                        bumpInteraction()
+                        switchEngine(PlayerEngineKind.LibMpv, true)
+                    },
+                    onTogglePlayback = ::togglePlayback,
+                    pendingPlayRequested = pendingPlayRequested,
+                    hasSources = episode.extensionProviderId != null,
+                    currentSource = availableSources.firstOrNull { it.id == selectedSourceId },
+                    sourceSheetOpen = sourceSheetOpen,
+                    onModalChanged = { playerModalOpen = it },
+                    onSubtitleClearanceChanged = { hudClearancePx = it },
+                    onOpenSources = {
+                        bumpInteraction()
+                        sourceSheetOpen = true
+                    },
+                    onBuildDiagnostics = { buildDiagnosticsReport() },
+                    onMinimize = onMinimize,
+                    minimized = miniPlayer != null && expandFraction < 0.85f,
+                    externalVideoHost = true,
+                    onVideoBoundsChanged = { bounds -> miniPlayer?.measuredExpandedVideoBounds = bounds },
+                    isMovie = isMoviePlayback,
+                    video = {},
+                )
+
+                if (sourceSheetOpen) {
+                    SourceSelectorSheet(
+                        sources = availableSources,
+                        selectedId = selectedSourceId,
+                        providers = sourceProviders,
+                        outcomes = sourceOutcomes,
+                        loading = findingSources,
+                        onSelect = { chosen ->
+                            sourceSheetOpen = false
+                            selectSource(chosen)
+                        },
+                        onTryProvider = ::tryProvider,
+                        onRetry = ::retryResolution,
+                        onDismiss = { sourceSheetOpen = false },
+                    )
+                }
+            }
         }
     }
 }

@@ -36,7 +36,9 @@ path = "src/bin/generate_bindings.rs"
 required-features = ["bindgen"]
 
 [profile.release]
-lto = "thin"
+opt-level = "s"
+lto = "fat"
 codegen-units = 1
-strip = "debuginfo"
+strip = "none"
+debug = "line-tables-only"
 panic = "unwind"

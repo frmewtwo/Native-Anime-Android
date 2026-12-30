@@ -117,9 +117,13 @@ class MainActivity : ComponentActivity() {
                 if (!view.isInEditMode) {
                     val isDark = palette.isDark
                     val bgArgb = palette.background.toArgb()
-                    val inPlayback = playback.session != null
-                    androidx.compose.runtime.LaunchedEffect(isDark, bgArgb, inPlayback) {
-                        if (!inPlayback) {
+                    val isLandscape = androidx.compose.ui.platform.LocalConfiguration.current.orientation ==
+                        android.content.res.Configuration.ORIENTATION_LANDSCAPE
+                    val immersivePlayback = playback.session != null &&
+                        playback.miniPlayer.ownsFullScreen &&
+                        isLandscape
+                    androidx.compose.runtime.LaunchedEffect(isDark, bgArgb, immersivePlayback) {
+                        if (!immersivePlayback) {
                             val barStyle = if (isDark) {
                                 SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
                             } else {
@@ -142,7 +146,7 @@ class MainActivity : ComponentActivity() {
                         nativeSmoke -> FoundationStatus()
                         smokeBuild && playback.session?.request?.animeId == 0L -> {
                             playback.session?.let { session ->
-                                PlaybackScreen(session) { playback.close(this@MainActivity) }
+                                PlaybackScreen(session, close = { playback.close(this@MainActivity) })
                             }
                         }
                         else -> CatalogApp(playback)

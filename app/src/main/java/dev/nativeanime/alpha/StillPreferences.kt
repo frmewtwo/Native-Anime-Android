@@ -357,9 +357,12 @@ internal class StillPreferencesStore internal constructor(
         val orientationKey = playbackPrefs.getString(KEY_DEFAULT_ORIENTATION, defaults.defaultOrientation.key)
         val audio = playbackPrefs.getString(KEY_PREFERRED_AUDIO, defaults.preferredAudio) ?: defaults.preferredAudio
         val subtitle = playbackPrefs.getString(KEY_PREFERRED_SUBTITLE, defaults.preferredSubtitle) ?: defaults.preferredSubtitle
+        val subFontKey = playbackPrefs.getString(KEY_SUBTITLE_FONT, defaults.subtitleStyle.font.key)
         val subSizeKey = playbackPrefs.getString(KEY_SUBTITLE_SIZE, defaults.subtitleStyle.size.key)
         val subColorKey = playbackPrefs.getString(KEY_SUBTITLE_COLOR, defaults.subtitleStyle.color.key)
         val subEdgeKey = playbackPrefs.getString(KEY_SUBTITLE_EDGE, defaults.subtitleStyle.edge.key)
+        val subFont = SubtitleFontPreset.entries.firstOrNull { it.key == subFontKey }
+            ?: defaults.subtitleStyle.font
         val subSize = SubtitleSizePreset.entries.firstOrNull { it.key.equals(subSizeKey, true) }
             ?: defaults.subtitleStyle.size
         val subEdge = SubtitleEdgePreset.entries.firstOrNull { it.key == subEdgeKey }
@@ -386,6 +389,7 @@ internal class StillPreferencesStore internal constructor(
                 preferredAudio = audio,
                 preferredSubtitle = subtitle,
                 subtitleStyle = SubtitleStyleConfig(
+                    font = subFont,
                     size = subSize,
                     color = SubtitleColorPreset.entries.firstOrNull { it.key == subColorKey }
                         ?: defaults.subtitleStyle.color,
@@ -425,6 +429,7 @@ internal class StillPreferencesStore internal constructor(
             .putString(KEY_DEFAULT_ORIENTATION, prefs.defaultOrientation.key)
             .putString(KEY_PREFERRED_AUDIO, prefs.preferredAudio)
             .putString(KEY_PREFERRED_SUBTITLE, prefs.preferredSubtitle)
+            .putString(KEY_SUBTITLE_FONT, prefs.subtitleStyle.font.key)
             .putString(KEY_SUBTITLE_SIZE, prefs.subtitleStyle.size.key)
             .putString(KEY_SUBTITLE_COLOR, prefs.subtitleStyle.color.key)
             .putString(KEY_SUBTITLE_EDGE, prefs.subtitleStyle.edge.key)
@@ -491,6 +496,7 @@ internal class StillPreferencesStore internal constructor(
         private const val KEY_DEFAULT_ORIENTATION = "default_player_orientation"
         private const val KEY_PREFERRED_AUDIO = "audio"
         private const val KEY_PREFERRED_SUBTITLE = "subtitles"
+        private const val KEY_SUBTITLE_FONT = "subtitle_font"
         private const val KEY_SUBTITLE_SIZE = "subtitle_size"
         private const val KEY_SUBTITLE_COLOR = "subtitle_color"
         private const val KEY_SUBTITLE_EDGE = "subtitle_edge"

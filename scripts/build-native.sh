@@ -23,6 +23,24 @@ if [ -n "${ANDROID_NDK_HOME:-}" ] && [ -z "${LIBCLANG_PATH:-}" ]; then
 fi
 CARGO_NDK_PLATFORM=28 cargo ndk -t "$abi" -o "$generated/jniLibs" build --locked --release --lib
 
+# Retain separate debug symbols before stripping the packaged Rust library.
+symbols_dir="$project/app/build/outputs/native-debug-symbols/$abi"
+mkdir -p "$symbols_dir"
+rust_so="$generated/jniLibs/$abi/libnative_anime_core.so"
+if [ -f "$rust_so" ]; then
+    cp -f "$rust_so" "$symbols_dir/libnative_anime_core.so"
+    strip_bin=""
+    if [ -n "${ANDROID_NDK_HOME:-}" ] && [ -x "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" ]; then
+        strip_bin="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
+    elif command -v llvm-strip >/dev/null 2>&1; then
+        strip_bin=$(command -v llvm-strip)
+    fi
+    if [ -n "$strip_bin" ]; then
+        "$strip_bin" --strip-all "$rust_so"
+        echo "Retained debug symbols at $symbols_dir/libnative_anime_core.so and stripped packaged binary."
+    fi
+fi
+
 if [ "${STILL_SKIP_MPV:-0}" != "1" ]; then
     "$project/scripts/build-mpv.sh" "$abi"
 fi

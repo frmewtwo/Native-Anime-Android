@@ -440,8 +440,8 @@ internal object StillSettingsIndex {
             prefKey = "about.licenses",
             category = SettingsPage.About,
             title = "Open source licenses",
-            subtitle = "Inspect Apache-2.0, MIT and LGPL-2.1+ notices",
-            keywords = "open source licenses apache mit lgpl legal notices",
+            subtitle = "Inspect GPL-3.0, Apache-2.0, MIT and LGPL-2.1+ notices",
+            keywords = "open source licenses gpl gplv3 apache mit lgpl legal source code notices",
         ),
     )
 
@@ -1612,7 +1612,7 @@ private fun AppearanceSheetContent(
         SettingsText(
             when (config.titleArtworkMode) {
                 TitleArtworkMode.TextOnly -> "Always display the anime title as text."
-                TitleArtworkMode.WhereverAppropriate -> "Display title logos wherever supported."
+                TitleArtworkMode.WhereverAppropriate -> "Display title logos in Home and Details heroes."
                 TitleArtworkMode.HomeAndDetails -> "Display title logos only in Home and Details heroes."
             },
             size = 13,
@@ -1938,8 +1938,9 @@ private fun AboutSheetContent(
         SettingsText("Credits & attributions", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
         SettingsText("Anime catalog, airing schedule, and default artwork powered by AniList.", size = 12.5f.toInt(), color = palette.muted)
         SettingsText("This product uses the TMDB API but is not endorsed or certified by TMDB.", size = 12.5f.toInt(), color = palette.muted)
-        SettingsText("Video playback powered by AndroidX Media3 and optional LGPL libmpv / FFmpeg.", size = 12.5f.toInt(), color = palette.muted)
+        SettingsText("Video playback powered by AndroidX Media3 and GPL-3.0 libmpv / FFmpeg (mpv-android-lib).", size = 12.5f.toInt(), color = palette.muted)
         SettingsText("Frosted glass effects by Haze · Image loading & caching by Coil 3.", size = 12.5f.toInt(), color = palette.muted)
+        SettingsText("Source code: https://github.com/frmewtwo/Native-Anime-Android", size = 12f.toInt(), color = palette.muted)
     }
 
     SettingRowBlock("about.licenses", highlightedKey, index = 2, count = 3) {
@@ -1974,14 +1975,15 @@ private fun AboutSheetContent(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 val notices = listOf(
+                    "STILL (Native-Anime-Android)" to "GNU GPL v3.0",
                     "AndroidX & Jetpack Compose" to "Apache License 2.0",
                     "AndroidX Media3 ExoPlayer" to "Apache License 2.0",
                     "Coil 3 Image Loader & OkHttp" to "Apache License 2.0",
                     "Haze Blur" to "Apache License 2.0",
                     "Material Symbols Rounded" to "Apache License 2.0",
-                    "Rust core & UniFFI bindings" to "Mozilla Public License 2.0 / Apache-2.0 / MIT",
+                    "Rust core & UniFFI bindings" to "MPL-2.0 / Apache-2.0 / MIT",
                     "QuickJS-NG & rquickjs runtime" to "MIT License",
-                    "mpv & FFmpeg (optional LGPL build)" to "LGPL-2.1+ / MIT wrapper",
+                    "mpv-android-lib, mpv & FFmpeg" to "GPL-3.0 (enable-gpl, version3)",
                 )
                 notices.forEach { (lib, license) ->
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {

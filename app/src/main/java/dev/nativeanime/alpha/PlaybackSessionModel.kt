@@ -23,20 +23,41 @@ internal class PlaybackSessionModel(private val state: SavedStateHandle) : ViewM
     var session by mutableStateOf<PlaybackSession?>(null)
         private set
 
+    val miniPlayer = MiniPlayerController()
+
     fun restore(activity: Activity) {
         if (session == null) {
             state.get<Bundle>("request")?.readRequest()?.let { request ->
                 create(activity, request)
             }
         }
-        session?.orientationOverride?.let { orientation ->
-            if (activity.requestedOrientation != orientation) activity.requestedOrientation = orientation
+        val active = session
+        if (active != null && miniPlayer.destination.isExpanded) {
+            active.orientationOverride?.let { orientation ->
+                if (activity.requestedOrientation != orientation) activity.requestedOrientation = orientation
+            }
         }
     }
 
     fun open(activity: Activity, request: PlaybackSessionRequest) {
-        if (request.episodes.isEmpty() || session != null) return
-        state["orientation"] = activity.requestedOrientation
+        if (request.episodes.isEmpty()) return
+        val existing = session
+        if (existing != null) {
+            val sameAnime = existing.request.animeId == request.animeId && request.animeId > 0L
+            val sameEpisode = sameAnime &&
+                existing.request.episodes.getOrNull(existing.index)?.key ==
+                request.episodes.getOrNull(request.initialIndex)?.key
+            if (sameEpisode) {
+                expandToPortraitOrientation(activity)
+                return
+            }
+            existing.close()
+            session = null
+            state.remove<Bundle>("request")
+            state.remove<Bundle>("options")
+            state.remove<Int>("orientation")
+        }
+        state["orientation"] = existing?.initialOrientation ?: activity.requestedOrientation
         state.remove<Bundle>("options")
         state["request"] = request.saveRequest()
         create(activity, request)
@@ -50,6 +71,46 @@ internal class PlaybackSessionModel(private val state: SavedStateHandle) : ViewM
                 active.orientationOverride = target
                 active.persist()
             }
+        }
+    }
+
+    fun initialDestinationFor(activity: Activity): PlayerDestination {
+        val active = session ?: return PlayerDestination.ExpandedPortrait
+        val override = active.orientationOverride
+        if (override == ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE ||
+            override == ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE ||
+            override == ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE
+        ) {
+            return PlayerDestination.ExpandedLandscape
+        }
+        val isLandscapeNow = activity.resources.configuration.orientation ==
+            android.content.res.Configuration.ORIENTATION_LANDSCAPE
+        return if (isLandscapeNow) PlayerDestination.ExpandedLandscape else PlayerDestination.ExpandedPortrait
+    }
+
+    fun minimizeOrientation(activity: Activity) {
+        val active = session ?: return
+        val isPhone = activity.resources.configuration.smallestScreenWidthDp < 600
+        if (!isPhone || activity.isInMultiWindowMode) return
+        val target = ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+        if (activity.requestedOrientation != target && active.initialOrientation != ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE) {
+            activity.requestedOrientation = target
+        }
+    }
+
+    /**
+     * Expanding from the mini-player ALWAYS targets dedicated portrait playback.
+     * Fullscreen landscape is only entered when the user explicitly selects fullscreen.
+     */
+    fun expandToPortraitOrientation(activity: Activity) {
+        val active = session ?: return
+        val isPhone = activity.resources.configuration.smallestScreenWidthDp < 600
+        if (!isPhone || activity.isInMultiWindowMode) return
+        val target = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        active.orientationOverride = target
+        active.persist()
+        if (activity.requestedOrientation != target) {
+            activity.requestedOrientation = target
         }
     }
 
