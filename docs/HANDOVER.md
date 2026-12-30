@@ -58,3 +58,47 @@ The report records host verification separately from physical-device checks. The
 - **Download**: [STILL-Zangetsu-Extensions-ARM64-MPV.apk on Buzzheavier](https://buzzheavier.com/o7oqxk5phu99) (expires `2027-01-03T12:37:40Z`)
 - **Signing**: Test-signed with a generated RSA-2048 keystore (`CN=STILL Test Build, O=STILL, C=US`) because no production signing keystore (`STILL_KEYSTORE`) is present in this environment. Cannot upgrade installations signed with a different key in place.
 
+## Phase 3 Final Completion (`refactor/phase-3-completion`)
+
+- **Base commit**: `4c8b7c258c4997a812067131fe8895b53970c1f1` (`feat/zangetsu-extension-compatibility`)
+- **Upstream extensions update**: `frmewtwo/still-extensions` `main` (`fa0904092d6dab06d31d4c1dee9ad5d0d5fb79ba`) merged PR #1 after the earlier Phase 3 report, publishing Miruro `1.0.3` (`02319057...`) and AniKoto `1.0.5` (`8a9409aa...`).
+
+### Key changes
+
+- **Cooldown & request management replacement** (`native/src/extensions/network_bridge.rs`, `discovery.rs`, `ExtensionsSettings.kt`, `ExtensionManager.kt`):
+  - Fixed the self-extending feedback loop where `ExtensionError::RateLimited` triggered `record_outcome(false)` and escalated cooldowns `15s → 30s → 60s → 120s → 240s`.
+  - Removed universal `DEFAULT_PROVIDER_RPM = 30`, `FAILURE_COOLDOWN_THRESHOLD = 3`, synthetic cooldown short-circuiting, double-counted failures in `discovery.rs`, and the manual `"Clear cooldown"` chip.
+  - Added bounded concurrency (global 6, per-host 3), host-scoped `(provider_id, host)` upstream `HTTP 429` / `503 + Retry-After` honoring (clamped `1..=300s`, non-recursive, automatic expiry recovery), and advisory-only separate search/playback health tracking.
+- **Zangetsu compatibility hardening** (`native/src/extensions/zangetsu.rs`, `runtime.rs`, `manager.rs`):
+  - Delegated Zangetsu candidate matching to Rust `matching::evaluate_candidate` via `globalThis.__still.matchAnime`.
+  - Bounded `resolveAnime` to 2 normalized unique queries with a 5-minute positive in-memory search cache.
+  - Skipped redundant `dub` `getDetail` calls when `sub` explicitly reports `dubCount === 0` or inline dub metadata.
+  - Stripped JS comments before `extract_permitted_domains`; rejected `browser: true` / `cf: true` with an accurate unsupported-challenge error; tuned `warm_up_provider` inner/outer budgets to `1800ms` / `2500ms`.
+- **Authoritative Rust playback policies & core FSM** (`native/src/playback_policy.rs`, `native/src/playback_core.rs`, `PlaybackSession.kt`, `PlaybackSessionModel.kt`, `Playback.kt`, `MpvFallback.kt`):
+  - Added unified `playback_policy.rs` (subtitle language/role/ASS/persistence, mpv v0.42 ASS override properties with `sub-ass-style-overrides=""`, canonical episode keys, monotonic vs wall-clock freshness, prefetch trigger & EWMA, URL/redaction, error messages, quality/resume normalization).
+  - Added `playback_core.rs` command/effect/snapshot coordinator managing revision-stamped session FSM, candidate merging/expiry pruning, single-shot prefetch triggering, engine selection with origin-scoping guard, and bounded MPV `vo`/`hwdec` fallback retries.
+  - Fixed MPV `lastLoadError` data race (`AtomicReference`), capped `detachSurface` sync wait (`250ms`), moved `track-list` JSON parsing off the main thread, aligned Media3 ASS persistence with MPV, unified `renderCues` ASS check, wired `onQualityPreferenceChanged`, decoupled `ExtensionManager.signalScope`, unified Storage cache clear (`SeriesArtCache` + `episode_catalog_cache`), removed dead legacy SQLite cache methods (preserving schema v4 untouched), and delegated `parseEpisodeNumber` / `canResolveLegacyEpisode` / prefetch / EWMA to canonical owners.
+
+### Verification
+
+- `cargo test --manifest-path native/Cargo.toml --locked`: **83 unit tests**, **22 `extension_integration` tests**, **3 `zangetsu_integration` tests** passed (0 failed).
+- `cargo clippy --manifest-path native/Cargo.toml --locked --all-targets -- -D warnings`: passed (0 warnings).
+- `./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleRelease -PnativeAbi=arm64-v8a` (with temporary scratch Maven Central mirror init script): **BUILD SUCCESSFUL**, **114/114** Kotlin/JVM unit tests passed, Lint Debug & Release Lint Vital passed (0 errors).
+- `scripts/verify-apk.sh STILL-Phase3-Final-ARM64-MPV.apk arm64-v8a`: **Verification successful** — v1/v2/v3 signed, 16 KiB `zipalign -P 16`, all 13 ARM64 `.so` libraries `ZIP_STORED` with 16 KiB ELF `LOAD` alignment and resolved `NEEDED` deps, `libmpv_still.so` absent, non-empty `assets/mpv/subfont.ttf` and `assets/mpv/cacert.pem`, and license assets verified.
+
+### APK delivery
+
+- **File**: `STILL-Phase3-Final-ARM64-MPV.apk` (`54,956,314` bytes, ARM64-v8a, R8 minified, resource-shrunk, Media3 ExoPlayer + Spyou-MPV 0.2.2)
+- **Stripped `libnative_anime_core.so`**: `5,919,824` bytes (`5.65 MiB`)
+- **SHA-256**: `a5fb72ab46436e82d30c8a6138983139e33476032d9215f58e7e2c51121b27a0`
+- **MD5**: `a7ed87fcc37a4459cd4987deb5b7ed2b`
+- **Download**: [STILL-Phase3-Final-ARM64-MPV.apk on Buzzheavier](https://buzzheavier.com/r47rj67yje8z) (expires `2027-01-03T13:35:00.479956Z`)
+- **Signing**: Test-signed with a generated RSA-2048 keystore (`CN=STILL Test Build, O=STILL, C=US`, cert SHA-256 `87b433c2fbf6dea66c2bf2441e82bfd2ac25b2ce1926796799d9505c4d396e6d`). `STILL_KEYSTORE` is absent in this environment, so this build cannot upgrade differently signed installations in place.
+
+### Remaining limitations
+
+- Physical POCO X6 Pro device checks (120 Hz pacing, live codec switching, ASS visual rendering, thermal/battery, real cold-start TTFS/TTFF) were not executed in this remote environment.
+- Zangetsu AniKoto v1.2.4 script source was unavailable (static audit referenced `Spyou/zangetsu-providers` v1.0.9); `aesCtrDecrypt`, cookie jar, external `extractVideo` extractors, and WebView/Cloudflare solver remain out of scope.
+- `AniZipClient` stays in Kotlin as requested; Android SQLite (`still_local.db`, schema v4) remains the thin physical store under Rust domain policy.
+
+

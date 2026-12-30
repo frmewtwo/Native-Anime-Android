@@ -101,3 +101,21 @@ The authorized Phase 2.1 keystore was unavailable in this environment. The Phase
 | Kotlin/JVM tests passed | 109 | 112 | 113 |
 
 The Phase 1 APK is the pre-merge `5d0265f` artifact recorded in its handover. The Phase 1 test counts describe the post-merge review on `d5855dd`. Phase 3 is 163,840 bytes larger than Phase 2.1. The stripped Rust library grew by 97,304 bytes.
+
+## Phase 3 final completion update (`refactor/phase-3-completion`)
+
+- Base: `4c8b7c258c4997a812067131fe8895b53970c1f1` (`feat/zangetsu-extension-compatibility`).
+- `frmewtwo/still-extensions` `main` (`fa0904092d6dab06d31d4c1dee9ad5d0d5fb79ba`) merged PR #1 after the initial report: Miruro is now `1.0.3` (`023190573d3703aee0eb2d3b352fbe97244559dd61e890c01ee1956230e632d1`) and AniKoto is `1.0.5` (`8a9409aa31a21c7de49fc3eeafeaedf536f213c76e7ff19b5f0b27b5151f0b8e`).
+
+| Metric | Phase 3 | Zangetsu Compat | Phase 3 Final (`refactor/phase-3-completion`) |
+| --- | ---: | ---: | ---: |
+| APK bytes | 54,720,801 | 54,776,096 | 54,956,314 |
+| Stripped `libnative_anime_core.so` bytes | 5,768,632 | Unrecorded | 5,919,824 |
+| Rust unit + integration tests passed | 92 | 98 | 108 (83 + 22 + 3) |
+| Kotlin/JVM tests passed | 113 | Unrecorded | 114 |
+
+- `STILL-Phase3-Final-ARM64-MPV.apk` SHA-256: `a5fb72ab46436e82d30c8a6138983139e33476032d9215f58e7e2c51121b27a0`
+- Test certificate SHA-256: `87b433c2fbf6dea66c2bf2441e82bfd2ac25b2ce1926796799d9505c4d396e6d`
+- Buzzheavier: [STILL-Phase3-Final-ARM64-MPV.apk](https://buzzheavier.com/r47rj67yje8z) (expires `2027-01-03T13:35:00.479956Z`)
+- Physical-device acceptance (POCO X6 Pro, Android 16 / API 36, 120 Hz OLED) and in-place upgrade signing with `STILL_KEYSTORE` remain open.
+
