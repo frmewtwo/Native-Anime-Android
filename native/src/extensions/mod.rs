@@ -10,6 +10,7 @@ pub mod scheduler;
 pub mod security;
 pub mod storage;
 pub mod types;
+pub mod zangetsu;
 
 pub use types::*;
 

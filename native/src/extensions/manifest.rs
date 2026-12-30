@@ -96,6 +96,16 @@ pub fn parse_and_validate_repo_manifest(
     Ok(repo)
 }
 
+pub fn parse_and_validate_repo_manifest_for_url(
+    raw_json: &str,
+    repo_url: &str,
+) -> Result<RepositoryManifest, ExtensionError> {
+    if crate::extensions::zangetsu::is_zangetsu_repo_json(raw_json) {
+        return crate::extensions::zangetsu::parse_zangetsu_repo_manifest(raw_json, repo_url);
+    }
+    parse_and_validate_repo_manifest(raw_json)
+}
+
 pub fn verify_extension_package(
     manifest: &ExtensionManifest,
     script_bytes: &[u8],

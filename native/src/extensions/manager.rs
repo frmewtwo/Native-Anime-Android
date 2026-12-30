@@ -8,8 +8,8 @@ use crate::extensions::discovery::{
 use crate::extensions::latency::{self, Metric};
 use crate::extensions::manifest::{
     active_script_path, atomic_install_script, atomic_write_json, backup_script_path,
-    check_update_allowed, parse_and_validate_repo_manifest, resolve_entry_url, rollback_script,
-    script_dir_for, verify_extension_package,
+    check_update_allowed, parse_and_validate_repo_manifest_for_url, resolve_entry_url,
+    rollback_script, script_dir_for, verify_extension_package,
 };
 use crate::extensions::matching::{build_bounded_search_queries, evaluate_candidate};
 use crate::extensions::network_bridge::{ExtensionNetworkBridge, HttpRequest};
@@ -1073,7 +1073,7 @@ impl ExtensionManager {
         raw_manifest_json: &str,
         trusted: bool,
     ) -> Result<RepositoryRecord, ExtensionError> {
-        let manifest = parse_and_validate_repo_manifest(raw_manifest_json)?;
+        let manifest = parse_and_validate_repo_manifest_for_url(raw_manifest_json, &url)?;
         let trust_state = if trusted {
             ExtensionTrustState::Trusted
         } else {
@@ -1185,7 +1185,7 @@ impl ExtensionManager {
                 &format!("repo:{host}"),
                 &perms,
                 HttpRequest {
-                    url,
+                    url: url.clone(),
                     method: "GET".to_owned(),
                     headers: vec![],
                     body: None,
@@ -1197,7 +1197,7 @@ impl ExtensionManager {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         match fetch_res {
             Ok(resp) if (200..300).contains(&resp.status) => {
-                let manifest = parse_and_validate_repo_manifest(&resp.body)?;
+                let manifest = parse_and_validate_repo_manifest_for_url(&resp.body, &url)?;
                 for ext in &manifest.extensions {
                     if let Some(inst) = guard.installed.get_mut(&ext.id)
                         && compare_versions(&ext.version, &inst.manifest.version)
@@ -1447,9 +1447,19 @@ impl ExtensionManager {
                 detail: format!("Failed downloading extension (HTTP {})", resp.status),
             });
         }
+        let (install_manifest, install_bytes) =
+            if crate::extensions::zangetsu::is_zangetsu_pending_entry(&manifest) {
+                crate::extensions::zangetsu::prepare_zangetsu_install(
+                    manifest,
+                    resp.body.as_bytes(),
+                    self.allow_loopback_tests,
+                )?
+            } else {
+                (manifest, resp.body.into_bytes())
+            };
         self.install_extension_bytes(
-            manifest,
-            resp.body.as_bytes(),
+            install_manifest,
+            &install_bytes,
             Some(repo_id.to_owned()),
             trust_state,
             pinned_key.as_deref(),
