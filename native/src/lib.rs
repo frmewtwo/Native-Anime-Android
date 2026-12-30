@@ -4,7 +4,9 @@ mod cache;
 pub mod extensions;
 mod network;
 mod playback;
+mod playback_core;
 mod playback_data;
+mod playback_policy;
 mod playback_tracks;
 
 use std::sync::atomic::{AtomicU32, Ordering};

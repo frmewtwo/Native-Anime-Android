@@ -40,4 +40,68 @@ class PlaybackNativeBridgeTest {
         }
         assertNull(beginPlaybackLoad(current))
     }
+
+    @Test
+    fun playbackCoreAndPoliciesRoundTripThroughUniFfi() {
+        val core = checkNotNull(
+            uniffi.native_anime_core.playbackCoreCreateSession(
+                episodes = listOf(
+                    PlaybackEpisodeIdentity("al-1-ep-1", 1),
+                    PlaybackEpisodeIdentity("al-1-ep-2", 2),
+                ),
+                initialIndex = 0u,
+                restoredKey = null,
+                preferredEngine = uniffi.native_anime_core.PlaybackEngineKind.SPYOU_MPV,
+                manualEngine = false,
+                speed = 1.0f,
+            ),
+        )
+        val sid = core.load.sessionId
+        try {
+            val selected = uniffi.native_anime_core.playbackCoreDispatch(
+                sid,
+                uniffi.native_anime_core.PlaybackCoreCommand.SelectEpisode(
+                    index = 0u,
+                    resumePositionMs = 0L,
+                    preferredProvider = null,
+                ),
+            )
+            val load = checkNotNull(selected.snapshot).load
+            val vo = uniffi.native_anime_core.playbackCoreDispatch(
+                sid,
+                uniffi.native_anime_core.PlaybackCoreCommand.ReportMpvFailure(
+                    load = load,
+                    kind = uniffi.native_anime_core.PlaybackErrorCategory.DECODER_INIT,
+                    httpStatus = null,
+                    fileLoaded = false,
+                    voFallbackAvailable = true,
+                    hwdecFallbackAvailable = true,
+                ),
+            )
+            assertTrue(vo.effects.single() is uniffi.native_anime_core.PlaybackCoreEffect.RetryMpvVo)
+            val hw = uniffi.native_anime_core.playbackCoreDispatch(
+                sid,
+                uniffi.native_anime_core.PlaybackCoreCommand.ReportMpvFailure(
+                    load = load,
+                    kind = uniffi.native_anime_core.PlaybackErrorCategory.DECODER_INIT,
+                    httpStatus = null,
+                    fileLoaded = false,
+                    voFallbackAvailable = true,
+                    hwdecFallbackAvailable = true,
+                ),
+            )
+            assertTrue(hw.effects.single() is uniffi.native_anime_core.PlaybackCoreEffect.RetryMpvHwdec)
+            assertTrue(uniffi.native_anime_core.isLegacyCanonicalEpisodeKey(154587u, 1u, "al-154587-ep-1"))
+            assertFalse(uniffi.native_anime_core.shouldPersistSubtitleSelection(isAss = true, autoSelectAss = false))
+            assertTrue(uniffi.native_anime_core.shouldPersistSubtitleSelection(isAss = true, autoSelectAss = true))
+            val assProps = uniffi.native_anime_core.mpvAssOverrideProperties(true).associate { it.name to it.value }
+            org.junit.Assert.assertEquals("strip", assProps["sub-ass-override"])
+            org.junit.Assert.assertEquals("strip", assProps["secondary-sub-ass-override"])
+            org.junit.Assert.assertEquals("", assProps["sub-ass-style-overrides"])
+            assertTrue(uniffi.native_anime_core.shouldPrefetchNextEpisode(92_000L, 100_000L, 1.0f, 3_000uL, false))
+            assertFalse(uniffi.native_anime_core.shouldPrefetchNextEpisode(40_000L, 100_000L, 1.0f, 3_000uL, false))
+        } finally {
+            uniffi.native_anime_core.playbackCoreCloseSession(sid)
+        }
+    }
 }
