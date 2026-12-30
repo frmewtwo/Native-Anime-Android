@@ -54,6 +54,14 @@ internal object StartupLatency {
         }
     }
 
+    fun traceById(id: Long): Trace? = synchronized(lock) {
+        if (id <= 0L) null else recent.lastOrNull { it.id == id }
+    }
+
+    fun incrementCounter(counter: String, amount: Int = 1) = synchronized(lock) {
+        counts[counter] = (counts[counter] ?: 0L) + amount
+    }
+
     fun recentTraces(): String = synchronized(lock) {
         recent.takeLast(12).joinToString("\n") { it.format() }
     }

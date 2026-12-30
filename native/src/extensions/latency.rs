@@ -33,9 +33,15 @@ pub enum Metric {
     Match,
     Parse,
     UniffiCallback,
+    TimeoutScheduler,
+    TimeoutRuntime,
+    TimeoutUpstream,
+    SpeculativePromoted,
+    CancelledCount,
+    ProviderFailure,
 }
 
-const LABELS: [&str; 25] = [
+const LABELS: [&str; 31] = [
     "queueUs",
     "quickJsColdUs",
     "quickJsWarmUs",
@@ -61,11 +67,19 @@ const LABELS: [&str; 25] = [
     "matchUs",
     "parseUs",
     "uniffiCallbackUs",
+    "timeoutScheduler",
+    "timeoutRuntime",
+    "timeoutUpstream",
+    "speculativePromoted",
+    "cancelled",
+    "providerFailure",
 ];
 
 pub struct ProviderTrace {
     id: u64,
     operation: &'static str,
+    provider_id: Mutex<Option<String>>,
+    outcome: Mutex<Option<&'static str>>,
     metrics: [AtomicU64; LABELS.len()],
 }
 
@@ -80,6 +94,8 @@ pub async fn measure<T>(id: u64, operation: &'static str, future: impl Future<Ou
     let trace = Arc::new(ProviderTrace {
         id,
         operation,
+        provider_id: Mutex::new(None),
+        outcome: Mutex::new(None),
         metrics: Default::default(),
     });
     {
@@ -97,6 +113,29 @@ pub async fn measure<T>(id: u64, operation: &'static str, future: impl Future<Ou
 
 pub fn current() -> Option<Arc<ProviderTrace>> {
     ACTIVE.try_with(Clone::clone).ok().flatten()
+}
+
+pub fn set_provider(provider_id: &str) {
+    let _ = ACTIVE.try_with(|trace| {
+        if let Some(trace) = trace {
+            let safe = provider_id
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+                .take(64)
+                .collect::<String>();
+            if !safe.is_empty() {
+                *trace.provider_id.lock().unwrap_or_else(|e| e.into_inner()) = Some(safe);
+            }
+        }
+    });
+}
+
+pub fn set_outcome(outcome: &'static str) {
+    let _ = ACTIVE.try_with(|trace| {
+        if let Some(trace) = trace {
+            *trace.outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
+        }
+    });
 }
 
 pub fn with_worker<T>(trace: Option<Arc<ProviderTrace>>, work: impl FnOnce() -> T) -> T {
@@ -148,20 +187,30 @@ pub fn report() -> String {
         .rev()
         .take(24)
         .map(|trace| {
-            let values: Vec<_> = LABELS
-                .iter()
-                .zip(&trace.metrics)
-                .filter_map(|(label, value)| {
-                    let value = value.load(Ordering::Relaxed);
-                    (value > 0).then(|| format!("{label}={value}"))
-                })
-                .collect();
+            let mut parts = Vec::with_capacity(LABELS.len() + 2);
+            if let Some(provider) = trace
+                .provider_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_deref()
+            {
+                parts.push(format!("provider={provider}"));
+            }
+            if let Some(outcome) = *trace.outcome.lock().unwrap_or_else(|e| e.into_inner()) {
+                parts.push(format!("outcome={outcome}"));
+            }
+            for (label, value) in LABELS.iter().zip(&trace.metrics) {
+                let value = value.load(Ordering::Relaxed);
+                if value > 0 {
+                    parts.push(format!("{label}={value}"));
+                }
+            }
             format!(
                 "request_id={} nativeTrace={} operation={} {}",
                 trace.id,
                 trace.id,
                 trace.operation,
-                values.join(" ")
+                parts.join(" ")
             )
         })
         .collect::<Vec<_>>()

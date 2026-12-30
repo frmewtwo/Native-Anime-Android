@@ -42,6 +42,7 @@ import uniffi.native_anime_core.StreamPreferences
 import uniffi.native_anime_core.StreamTransport
 import uniffi.native_anime_core.TaskPriority
 import uniffi.native_anime_core.addExtensionRepository
+import uniffi.native_anime_core.cancelExtensionRequest
 import uniffi.native_anime_core.clearExtensionCache
 import uniffi.native_anime_core.clearExtensionMatchPin
 import uniffi.native_anime_core.configureExtensionDevice
@@ -327,9 +328,19 @@ internal class StartupSingleFlight(private val scope: CoroutineScope) {
     }
 }
 
+internal enum class ExtensionRegistryState {
+    Idle,
+    Initializing,
+    Ready,
+    Failed,
+}
+
 internal object StillExtensionController {
     @Volatile
     private var initialized = false
+
+    private val _registryState = MutableStateFlow(ExtensionRegistryState.Idle)
+    val registryState: StateFlow<ExtensionRegistryState> = _registryState.asStateFlow()
 
     private val _uiState = MutableStateFlow(ExtensionUiSnapshot())
     val uiState: StateFlow<ExtensionUiSnapshot> = _uiState.asStateFlow()
@@ -363,6 +374,7 @@ internal object StillExtensionController {
         if (initialized) return
         val app = context.applicationContext
         initialization.await {
+            _registryState.value = ExtensionRegistryState.Initializing
             val trace = StartupLatency.begin()
             val started = android.os.SystemClock.elapsedRealtime()
             try {
@@ -379,14 +391,17 @@ internal object StillExtensionController {
                 cachedSdkVersion = runCatching { extensionSdkVersion() }.getOrDefault("1.0.0")
                 lastInitError = null
                 initialized = true
+                _registryState.value = ExtensionRegistryState.Ready
                 if (startupMemoryPressure > 0) notifyExtensionMemoryPressure(startupMemoryPressure.toUInt())
                 if (startupThermalSevere) uniffi.native_anime_core.setExtensionThermalSevere(true)
                 trace.span("extension-native-initialize", started)
                 true
             } catch (cancelled: CancellationException) {
+                if (!initialized) _registryState.value = ExtensionRegistryState.Idle
                 throw cancelled
             } catch (error: Exception) {
                 lastInitError = ExtensionSourcePolicy.formatExtensionError(error)
+                _registryState.value = ExtensionRegistryState.Failed
                 android.util.Log.w("StillExtensions", "Extension runtime initialization failed", error)
                 false
             }
@@ -527,6 +542,7 @@ internal object StillExtensionController {
                 repoId,
                 if (trusted) ExtensionTrustState.TRUSTED else ExtensionTrustState.UNVERIFIED,
             )
+            ProviderCatalog.invalidateAvailability()
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
@@ -540,6 +556,7 @@ internal object StillExtensionController {
         updateNotices(errorMessage = null)
         try {
             removeExtensionRepository(repoId)
+            ProviderCatalog.invalidateAvailability()
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
@@ -575,6 +592,7 @@ internal object StillExtensionController {
         updateNotices(errorMessage = null)
         try {
             setInstalledExtensionEnabled(extensionId, enabled)
+            ProviderCatalog.invalidateAvailability()
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
@@ -588,6 +606,7 @@ internal object StillExtensionController {
         updateNotices(errorMessage = null)
         try {
             setInstalledExtensionPriority(extensionId, priority)
+            ProviderCatalog.invalidateAvailability()
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
@@ -601,6 +620,7 @@ internal object StillExtensionController {
         updateNotices(errorMessage = null)
         try {
             reorderExtensionPriorities(orderedIds)
+            ProviderCatalog.invalidateAvailability()
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
@@ -614,6 +634,7 @@ internal object StillExtensionController {
         updateNotices(errorMessage = null)
         try {
             val rec = rollbackInstalledExtension(extensionId)
+            ProviderCatalog.invalidateAvailability()
             updateNotices(statusMessage = "Rolled back ${rec.manifest.name} to v${rec.manifest.version}", errorMessage = null)
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -628,6 +649,7 @@ internal object StillExtensionController {
         updateNotices(errorMessage = null)
         try {
             removeInstalledExtension(extensionId)
+            ProviderCatalog.invalidateAvailability()
             updateNotices(statusMessage = "Removed extension", errorMessage = null)
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -642,6 +664,7 @@ internal object StillExtensionController {
         updateNotices(errorMessage = null)
         try {
             setInstalledExtensionSettings(extensionId, settingsJson)
+            ProviderCatalog.invalidateAvailability()
             updateNotices(statusMessage = "Saved extension settings", errorMessage = null)
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -700,23 +723,34 @@ internal object StillExtensionController {
             preferredQuality = preferredQuality,
             serverId = null,
         )
-        if (onUpdate != null || requiredEpisodeId != null || forceRefresh || episodeHint != null) {
-            discoverExtensionSourcesProgressively(
-                ProgressiveDiscoveryRequest(
-                    requestKey, preferredProviderId, query, episodeNumber, preferences, priority,
-                    requiredEpisodeId, forceRefresh, episodeHint,
-                ),
-                object : ExtensionDiscoveryListener {
-                    override fun onProviderResult(update: DiscoveryUpdate) { onUpdate?.invoke(update) }
-                },
-            )
-        } else {
-            discoverExtensionSources(requestKey, preferredProviderId, query, episodeNumber, preferences, priority)
+        var completed = false
+        try {
+            val result = if (onUpdate != null || requiredEpisodeId != null || forceRefresh || episodeHint != null) {
+                discoverExtensionSourcesProgressively(
+                    ProgressiveDiscoveryRequest(
+                        requestKey, preferredProviderId, query, episodeNumber, preferences, priority,
+                        requiredEpisodeId, forceRefresh, episodeHint,
+                    ),
+                    object : ExtensionDiscoveryListener {
+                        override fun onProviderResult(update: DiscoveryUpdate) { onUpdate?.invoke(update) }
+                    },
+                )
+            } else {
+                discoverExtensionSources(requestKey, preferredProviderId, query, episodeNumber, preferences, priority)
+            }
+            completed = true
+            result
+        } finally {
+            if (!completed) cancelDiscovery(requestKey)
         }
     }
 
     fun promoteDiscovery(requestKey: String) {
         if (initialized) runCatching { uniffi.native_anime_core.promoteExtensionRequest(requestKey) }
+    }
+
+    fun cancelDiscovery(requestKey: String) {
+        if (initialized) runCatching { cancelExtensionRequest(requestKey) }
     }
 
     fun startupDiagnostics(): String =
@@ -735,7 +769,7 @@ internal object StillExtensionController {
         ensureInitialized(context)
         if (!initialized) {
             return@withContext Result.failure(
-                ExtensionException.InitFailed("Extension runtime is not initialized"),
+                ExtensionException.InitFailed(lastInitError ?: "Extension runtime is not initialized"),
             )
         }
         try {
@@ -784,6 +818,7 @@ internal object StillExtensionController {
     internal data class EpisodeProviderSnapshot(
         val providers: List<Pair<String, String>>,
         val cacheKey: String,
+        val initError: String? = null,
     )
 
     suspend fun getEnabledExtensionSummaries(context: Context): List<Pair<String, String>> =
@@ -802,24 +837,40 @@ internal object StillExtensionController {
             if (foreground) promoteStartupWarmup()
             ensureInitialized(context)
             if (foreground) promoteStartupWarmup()
+            if (!initialized) {
+                return@withContext EpisodeProviderSnapshot(
+                    providers = emptyList(),
+                    cacheKey = "",
+                    initError = lastInitError ?: "Extension runtime failed to initialize",
+                )
+            }
             episodeSnapshotMutex.withLock {
                 val generation = ProviderCatalog.currentAvailabilityGeneration()
-                val registryGen = if (initialized) runCatching { getExtensionRegistryGeneration().toLong() }.getOrDefault(-1L) else -1L
-                episodeSnapshot?.takeIf {
-                    it.availabilityGeneration == generation && it.registryGeneration == registryGen
-                }?.snapshot?.let { return@withLock it }
-                val installed = if (initialized) runCatching { listInstalledExtensions() }.getOrNull() else null
-                val providers = installed.orEmpty().filter { it.enabled && it.trustState == ExtensionTrustState.TRUSTED }
+                val registryGen = runCatching { getExtensionRegistryGeneration().toLong() }.getOrDefault(-1L)
+                if (registryGen >= 0L) {
+                    episodeSnapshot?.takeIf {
+                        it.availabilityGeneration == generation && it.registryGeneration == registryGen
+                    }?.snapshot?.let { return@withLock it }
+                }
+                val installed = runCatching { listInstalledExtensions() }.getOrNull()
+                if (installed == null) {
+                    return@withLock EpisodeProviderSnapshot(
+                        providers = emptyList(),
+                        cacheKey = "",
+                        initError = "Could not read installed extensions",
+                    )
+                }
+                val providers = installed.filter { it.enabled && it.trustState == ExtensionTrustState.TRUSTED }
                     .sortedWith(compareBy({ it.priority }, { it.manifest.id }))
                 val digest = java.security.MessageDigest.getInstance("SHA-256")
                 val fingerprint = org.json.JSONArray(providers.map {
                     org.json.JSONArray(listOf(it.manifest.id, it.manifest.version, it.settingsJson))
                 }).toString()
                 val snapshot = EpisodeProviderSnapshot(
-                    providers.map { it.manifest.id to it.manifest.name },
-                    digest.digest(fingerprint.toByteArray()).joinToString("") { "%02x".format(it) },
+                    providers = providers.map { it.manifest.id to it.manifest.name },
+                    cacheKey = digest.digest(fingerprint.toByteArray()).joinToString("") { "%02x".format(it) },
                 )
-                if (installed != null) {
+                if (registryGen >= 0L) {
                     episodeSnapshot = VersionedEpisodeSnapshot(generation, registryGen, snapshot)
                 }
                 snapshot
@@ -845,9 +896,10 @@ internal object StillExtensionController {
         if (priority != TaskPriority.LOW) promoteStartupWarmup()
         if (!initialized) {
             return@withContext Result.failure(
-                ExtensionException.InitFailed("Extension runtime is not initialized"),
+                ExtensionException.InitFailed(lastInitError ?: "Extension runtime is not initialized"),
             )
         }
+        var completed = false
         try {
             val episodes = uniffi.native_anime_core.getExtensionEpisodes(
                 providerId = providerId,
@@ -864,11 +916,14 @@ internal object StillExtensionController {
                 traceId = traceId,
                 requestKey = requestKey,
             )
+            completed = true
             Result.success(episodes)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
             Result.failure(error)
+        } finally {
+            if (!completed && requestKey != null) cancelDiscovery(requestKey)
         }
     }
 

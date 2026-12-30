@@ -261,6 +261,17 @@ pub async fn load_provider_episodes(
     per_provider_timeout: Duration,
     force_refresh: bool,
 ) -> Result<(AnimeMatch, Vec<ExtensionEpisode>), ExtensionError> {
+    let deadline = Instant::now() + per_provider_timeout;
+    let remaining_for = |stage: &str| -> Result<Duration, ExtensionError> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            latency::add(Metric::TimeoutRuntime, 1);
+            return Err(ExtensionError::Timeout {
+                detail: format!("Episode lookup timed out (stage={stage})"),
+            });
+        }
+        Ok(left)
+    };
     let al_id = query.anilist_id.unwrap_or(0);
     let map_key = mapping_key(provider, query);
     let missing_key = format!("{map_key}:missing");
@@ -282,6 +293,7 @@ pub async fn load_provider_episodes(
                 detail: "Provider has no exact anime match".to_owned(),
             });
         }
+        let budget = remaining_for("resolve-anime")?;
         let arg = serde_json::to_string(query).unwrap_or_else(|_| "{}".to_owned());
         let (raw, _) = runtime
             .call_json(
@@ -292,10 +304,23 @@ pub async fn load_provider_episodes(
                 "resolveAnime",
                 arg,
                 None,
-                per_provider_timeout,
+                budget,
                 cancel.clone(),
             )
-            .await?;
+            .await
+            .map_err(|err| match err {
+                ExtensionError::Timeout { .. } => {
+                    latency::add(Metric::TimeoutRuntime, 1);
+                    ExtensionError::Timeout {
+                        detail: "Episode lookup timed out (stage=resolve-anime)".to_owned(),
+                    }
+                }
+                ExtensionError::NetworkTimeout { detail } => {
+                    latency::add(Metric::TimeoutUpstream, 1);
+                    ExtensionError::NetworkTimeout { detail }
+                }
+                other => other,
+            })?;
         let matched: Option<AnimeMatch> =
             serde_json::from_str(&raw).map_err(|_| ExtensionError::AnimeNotFound {
                 detail: format!("{} returned invalid anime match", provider.manifest.name),
@@ -341,6 +366,7 @@ pub async fn load_provider_episodes(
         if !force_refresh && let Some(cached) = cache.get_episodes(&ep_key) {
             cached
         } else {
+            let budget = remaining_for("get-episodes")?;
             let arg = serde_json::to_string(&resolved_match).unwrap_or_else(|_| "{}".to_owned());
             let (raw, _) = runtime
                 .call_json(
@@ -351,10 +377,23 @@ pub async fn load_provider_episodes(
                     "getEpisodes",
                     arg,
                     None,
-                    per_provider_timeout,
+                    budget,
                     cancel.clone(),
                 )
-                .await?;
+                .await
+                .map_err(|err| match err {
+                    ExtensionError::Timeout { .. } => {
+                        latency::add(Metric::TimeoutRuntime, 1);
+                        ExtensionError::Timeout {
+                            detail: "Episode lookup timed out (stage=get-episodes)".to_owned(),
+                        }
+                    }
+                    ExtensionError::NetworkTimeout { detail } => {
+                        latency::add(Metric::TimeoutUpstream, 1);
+                        ExtensionError::NetworkTimeout { detail }
+                    }
+                    other => other,
+                })?;
             let list: Vec<ExtensionEpisode> =
                 serde_json::from_str(&raw).map_err(|_| ExtensionError::EpisodeUnavailable {
                     detail: format!("{} returned invalid episode list", provider.manifest.name),
@@ -442,6 +481,17 @@ pub async fn resolve_single_provider_streams(
         .acquire_for(Some(&provider.manifest.id), priority, cancel.clone())
         .await?;
     let started = Instant::now();
+    let deadline = started + per_provider_timeout;
+    let remaining_for = |stage: &str| -> Result<Duration, ExtensionError> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            latency::add(Metric::TimeoutRuntime, 1);
+            return Err(ExtensionError::Timeout {
+                detail: format!("Stream lookup timed out (stage={stage})"),
+            });
+        }
+        Ok(left)
+    };
 
     // A refresh or equivalent lookup may have completed while this request was
     // waiting for the same provider's worker.
@@ -456,6 +506,7 @@ pub async fn resolve_single_provider_streams(
         latency::add(Metric::EpisodesHit, 1);
         reference
     } else {
+        let budget = remaining_for("episode-resolve")?;
         let (resolved_match, episodes) = load_provider_episodes(
             provider,
             query,
@@ -463,7 +514,7 @@ pub async fn resolve_single_provider_streams(
             cache,
             &permit,
             cancel.clone(),
-            per_provider_timeout,
+            budget,
             false,
         )
         .await?;
@@ -508,6 +559,7 @@ pub async fn resolve_single_provider_streams(
         });
     }
 
+    let stream_budget = remaining_for("get-streams")?;
     let ep_arg = serde_json::to_string(&target_ep).unwrap_or_else(|_| "{}".to_owned());
     let pref_arg = serde_json::to_string(prefs).unwrap_or_else(|_| "{}".to_owned());
     let (raw_streams, _) = runtime
@@ -519,7 +571,7 @@ pub async fn resolve_single_provider_streams(
             "getStreams",
             ep_arg,
             Some(pref_arg),
-            per_provider_timeout,
+            stream_budget,
             cancel.clone(),
         )
         .await?;

@@ -67,6 +67,15 @@ pub struct ExtensionManager {
     active_cancels: Mutex<HashMap<String, CancelHandle>>,
     allow_loopback_tests: bool,
     low_ram_device: AtomicBool,
+    warmup_active: AtomicBool,
+}
+
+struct ResetBoolOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for ResetBoolOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 struct DiscoveryCancellation<'a> {
@@ -106,6 +115,7 @@ impl ExtensionManager {
             active_cancels: Mutex::new(HashMap::new()),
             allow_loopback_tests,
             low_ram_device: AtomicBool::new(false),
+            warmup_active: AtomicBool::new(false),
         })
     }
 
@@ -1141,7 +1151,14 @@ impl ExtensionManager {
     }
 
     pub fn promote_warmup(&self) {
-        self.promote_request(WARMUP_KEY);
+        if self.warmup_active.load(Ordering::Acquire) {
+            // Warmup already holds the worker slot; let its bounded init finish so foreground
+            // reuses the warm QuickJS runtime instead of double-compiling.
+            self.promote_request(WARMUP_KEY);
+        } else {
+            // Warmup is still queued; cancel it so foreground takes the worker slot immediately.
+            self.cancel_request(WARMUP_KEY);
+        }
     }
 
     pub async fn warm_up_provider(&self) -> Result<bool, ExtensionError> {
@@ -1184,13 +1201,16 @@ impl ExtensionManager {
                     cancel.clone(),
                 )
                 .await?;
+            self.warmup_active.store(true, Ordering::Release);
+            let _warmup_guard = ResetBoolOnDrop(&self.warmup_active);
             if cancel.is_cancelled()
                 || !self.scheduler.can_warm_up()
                 || generation != self.provider_generation.load(Ordering::Acquire)
             {
                 return Ok(false);
             }
-            self.ensure_runtime()
+            match self
+                .ensure_runtime()
                 .call_json(
                     &permit,
                     provider.manifest,
@@ -1200,33 +1220,59 @@ impl ExtensionManager {
                     String::new(),
                     None,
                     Duration::from_millis(750),
-                    cancel,
+                    cancel.clone(),
                 )
-                .await?;
-            Ok(true)
+                .await
+            {
+                Ok(_) => Ok(true),
+                Err(_) if cancel.is_cancelled() => Ok(false),
+                Err(err) => Err(err),
+            }
         })
         .await
         .unwrap_or(Ok(false))
     }
 
     pub fn cancel_request(&self, request_key: &str) {
-        if let Some(handle) = self
-            .active_cancels
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(request_key)
-        {
+        let prefix = format!("{request_key}|");
+        let handles: Vec<CancelHandle> = {
+            let mut requests = self
+                .active_cancels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let keys: Vec<String> = requests
+                .keys()
+                .filter(|k| k.as_str() == request_key || k.starts_with(&prefix))
+                .cloned()
+                .collect();
+            keys.into_iter().filter_map(|k| requests.remove(&k)).collect()
+        };
+        if !handles.is_empty() {
+            latency::add(Metric::CancelledCount, handles.len() as u64);
+        }
+        for handle in handles {
             handle.cancel();
         }
     }
 
     pub fn promote_request(&self, request_key: &str) {
-        let active = self
-            .active_cancels
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(cancel) = active.get(request_key) {
-            self.scheduler.promote_request(cancel);
+        let prefix = format!("{request_key}|");
+        let handles: Vec<CancelHandle> = {
+            let active = self
+                .active_cancels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            active
+                .iter()
+                .filter(|(k, _)| k.as_str() == request_key || k.starts_with(&prefix))
+                .map(|(_, h)| h.clone())
+                .collect()
+        };
+        if !handles.is_empty() {
+            latency::add(Metric::SpeculativePromoted, handles.len() as u64);
+        }
+        for cancel in handles {
+            self.scheduler.promote_request(&cancel);
         }
     }
 
@@ -1262,15 +1308,22 @@ impl ExtensionManager {
         force_refresh: bool,
         request_key: Option<&str>,
     ) -> Result<(AnimeMatch, ExtensionEpisodeCatalog), ExtensionError> {
+        const EPISODE_LOOKUP_BUDGET: Duration = Duration::from_secs(12);
+        latency::set_provider(provider_id);
+        let deadline = Instant::now() + EPISODE_LOOKUP_BUDGET;
+        let stage = std::sync::atomic::AtomicU8::new(0); // 0=snapshot, 1=scheduler-queue, 2=provider-exec
         tokio::time::timeout(
-            DEFAULT_EXEC_TIMEOUT,
+            EPISODE_LOOKUP_BUDGET,
             self.cache.track_generation(async {
                 let provider = self
                     .load_enabled_providers(Some(provider_id))?
                     .into_iter()
                     .next()
-                    .ok_or_else(|| ExtensionError::ProviderUnavailable {
-                        detail: format!("Extension '{provider_id}' is not enabled or trusted"),
+                    .ok_or_else(|| {
+                        latency::set_outcome("unavailable");
+                        ExtensionError::ProviderUnavailable {
+                            detail: format!("Extension '{provider_id}' is not enabled or trusted"),
+                        }
                     })?;
                 let cached = (!force_refresh)
                     .then(|| cached_provider_episodes(&provider, &query, &self.cache))
@@ -1278,6 +1331,7 @@ impl ExtensionManager {
                 let (matched, episodes) = if let Some(cached) = cached {
                     latency::add(Metric::MappingHit, 1);
                     latency::add(Metric::EpisodesHit, 1);
+                    latency::set_outcome("cache-hit");
                     cached
                 } else {
                     let (cancel, _registration) = if let Some(key) = request_key {
@@ -1316,10 +1370,27 @@ impl ExtensionManager {
                             crate::extensions::cache::MAPPING_TTL,
                         );
                     }
+                    stage.store(1, Ordering::Release);
                     let permit = self
                         .scheduler
                         .acquire_for(Some(provider_id), priority, cancel.clone())
                         .await?;
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        latency::add(Metric::TimeoutScheduler, 1);
+                        latency::set_outcome("timeout-scheduler");
+                        return Err(ExtensionError::Timeout {
+                            detail: "Episode lookup timed out waiting for worker (stage=scheduler-queue)".to_owned(),
+                        });
+                    }
+                    if cancel.is_cancelled() {
+                        latency::add(Metric::CancelledCount, 1);
+                        latency::set_outcome("cancelled");
+                        return Err(ExtensionError::Cancelled {
+                            detail: "Episode lookup cancelled before execution".to_owned(),
+                        });
+                    }
+                    stage.store(2, Ordering::Release);
                     let prev_state = self
                         .lifecycle_states
                         .lock()
@@ -1337,12 +1408,13 @@ impl ExtensionManager {
                         &self.cache,
                         &permit,
                         cancel,
-                        DEFAULT_EXEC_TIMEOUT,
+                        remaining,
                         force_refresh && pinned.is_none(),
                     )
                     .await;
                     match &load_res {
                         Ok(_) => {
+                            latency::set_outcome("ok");
                             self.set_lifecycle_state(provider_id, ExtensionLifecycleState::Ready);
                         }
                         Err(
@@ -1352,9 +1424,41 @@ impl ExtensionManager {
                             | ExtensionError::MemoryLimit { .. }
                             | ExtensionError::IntegrityMismatch { .. },
                         ) => {
+                            latency::add(Metric::ProviderFailure, 1);
+                            latency::set_outcome("init-failed");
                             self.set_lifecycle_state(provider_id, ExtensionLifecycleState::Failed);
                         }
+                        Err(ExtensionError::Cancelled { .. }) => {
+                            latency::add(Metric::CancelledCount, 1);
+                            latency::set_outcome("cancelled");
+                            if prev_state == ExtensionLifecycleState::Registered {
+                                self.set_lifecycle_state(
+                                    provider_id,
+                                    ExtensionLifecycleState::Registered,
+                                );
+                            }
+                        }
+                        Err(ExtensionError::Timeout { .. }) => {
+                            latency::set_outcome("timeout-runtime");
+                            if prev_state == ExtensionLifecycleState::Registered {
+                                self.set_lifecycle_state(
+                                    provider_id,
+                                    ExtensionLifecycleState::Registered,
+                                );
+                            }
+                        }
+                        Err(ExtensionError::NetworkTimeout { .. }) => {
+                            latency::set_outcome("timeout-upstream");
+                            if prev_state == ExtensionLifecycleState::Registered {
+                                self.set_lifecycle_state(
+                                    provider_id,
+                                    ExtensionLifecycleState::Registered,
+                                );
+                            }
+                        }
                         Err(_) => {
+                            latency::add(Metric::ProviderFailure, 1);
+                            latency::set_outcome("error");
                             if prev_state == ExtensionLifecycleState::Registered {
                                 self.set_lifecycle_state(
                                     provider_id,
@@ -1379,8 +1483,18 @@ impl ExtensionManager {
         )
         .await
         .unwrap_or_else(|_| {
+            let (origin, metric) = match stage.load(Ordering::Acquire) {
+                0 => ("snapshot", Metric::TimeoutRuntime),
+                1 => ("scheduler-queue", Metric::TimeoutScheduler),
+                _ => ("provider-exec", Metric::TimeoutRuntime),
+            };
+            latency::add(metric, 1);
+            latency::set_outcome(match origin {
+                "scheduler-queue" => "timeout-scheduler",
+                _ => "timeout-runtime",
+            });
             Err(ExtensionError::Timeout {
-                detail: "Provider episode lookup exceeded its deadline".to_owned(),
+                detail: format!("Episode lookup exceeded its deadline (stage={origin})"),
             })
         })
     }

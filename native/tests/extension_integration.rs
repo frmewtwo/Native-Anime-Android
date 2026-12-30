@@ -1036,3 +1036,210 @@ fn unsigned_extension_rejected_when_repo_pins_publisher_key() {
 
     let _ = fs::remove_dir_all(storage.parent().unwrap());
 }
+
+#[test]
+fn cold_start_warmup_cancellation_prefix_keys_and_recovery_work() {
+    let (storage, cache) = temp_dirs("phase1-1-cold-start");
+    let manager = std::sync::Arc::new(ExtensionManager::new(true).unwrap());
+    manager.configure_dirs(storage.clone(), cache).unwrap();
+
+    let script = r#"
+        export default {
+            resolveAnime(q) {
+                if (q.anilist_id === 999) {
+                    throw new Error("transient upstream failure");
+                }
+                return {
+                    provider_id: "cold.miruro",
+                    provider_anime_id: "show-1",
+                    anilist_id: q.anilist_id,
+                    title: q.title,
+                    season: q.season,
+                    format: q.format,
+                    release_year: q.release_year
+                };
+            },
+            getEpisodes() {
+                return [{ id: "ep-1", number: 1, title: "Pilot", has_sub: true, has_dub: false }];
+            },
+            getStreams() { return []; }
+        };
+    "#;
+    let gen0 = manager.registry_generation();
+    manager
+        .install_extension_bytes(
+            make_manifest("cold.miruro", "1.0.0", script, vec![], false),
+            script.as_bytes(),
+            None,
+            ExtensionTrustState::Trusted,
+            None,
+            false,
+        )
+        .unwrap();
+    assert!(manager.registry_generation() > gen0);
+
+    // Promote warmup immediately cancels warmup rather than blocking foreground lookup.
+    manager.promote_warmup();
+
+    let bad_query = AnimeQuery {
+        anilist_id: Some(999),
+        title: "Transient Fail".to_owned(),
+        title_hints: vec![],
+        season: Some(1),
+        format: Some("TV".to_owned()),
+        release_year: Some(2025),
+    };
+    let good_query = AnimeQuery {
+        anilist_id: Some(1000),
+        title: "Healthy Show".to_owned(),
+        title_hints: vec![],
+        season: Some(1),
+        format: Some("TV".to_owned()),
+        release_year: Some(2025),
+    };
+
+    // Transient failure must not poison lifecycle state to Failed or prevent immediate retry.
+    let err = test_rt()
+        .block_on(manager.get_episode_catalog(
+            "cold.miruro",
+            bad_query,
+            TaskPriority::High,
+            false,
+            Some("episode:1:999|cold.miruro"),
+        ))
+        .unwrap_err();
+    assert!(matches!(err, ExtensionError::ProviderUnavailable { .. }));
+    let after_fail = manager
+        .list_installed()
+        .into_iter()
+        .find(|r| r.manifest.id == "cold.miruro")
+        .unwrap();
+    assert_ne!(
+        after_fail.lifecycle_state,
+        native_anime_core::extensions::types::ExtensionLifecycleState::Failed
+    );
+
+    // Immediate foreground episode discovery succeeds on first attempt.
+    let (_, catalog) = test_rt()
+        .block_on(manager.get_episode_catalog(
+            "cold.miruro",
+            good_query.clone(),
+            TaskPriority::High,
+            false,
+            Some("episode:2:1000|cold.miruro"),
+        ))
+        .unwrap();
+    assert_eq!(catalog.episodes.len(), 1);
+    assert_eq!(catalog.episodes[0].id, "ep-1");
+
+    // Prefix cancel/promote cleanly handles per-provider keys without cancelling unrelated requests.
+    manager.cancel_request("episode:3:1000");
+
+    // Enable/disable immediately bumps registry_generation and invalidates cache.
+    let gen_before_toggle = manager.registry_generation();
+    manager.set_extension_enabled("cold.miruro", false).unwrap();
+    assert!(manager.registry_generation() > gen_before_toggle);
+    manager.set_extension_enabled("cold.miruro", true).unwrap();
+    let gen_after_toggle = manager.registry_generation();
+    assert!(gen_after_toggle > gen_before_toggle + 1);
+
+    let (_, catalog_after) = test_rt()
+        .block_on(manager.get_episode_catalog(
+            "cold.miruro",
+            good_query,
+            TaskPriority::High,
+            false,
+            Some("episode:4:1000|cold.miruro"),
+        ))
+        .unwrap();
+    assert_eq!(catalog_after.episodes.len(), 1);
+
+    let _ = fs::remove_dir_all(storage.parent().unwrap());
+}
+
+#[test]
+fn prefix_cancel_cancels_all_matching_provider_handles_and_releases_workers() {
+    let mgr = ExtensionManager::new(true).unwrap();
+    let (storage, cache) = temp_dirs("phase1-1-prefix-cancel");
+    mgr.configure_dirs(storage.clone(), cache).unwrap();
+
+    let slow_script = r#"
+        export default {
+            resolveAnime() {
+                const start = Date.now();
+                while (Date.now() - start < 4000) {}
+                return null;
+            },
+            getEpisodes() { return []; },
+            getStreams() { return []; }
+        };
+    "#;
+    mgr.install_extension_bytes(
+        make_manifest("slow.a", "1.0.0", slow_script, vec![], false),
+        slow_script.as_bytes(),
+        None,
+        ExtensionTrustState::Trusted,
+        None,
+        false,
+    )
+    .unwrap();
+    mgr.install_extension_bytes(
+        make_manifest("slow.b", "1.0.0", slow_script, vec![], false),
+        slow_script.as_bytes(),
+        None,
+        ExtensionTrustState::Trusted,
+        None,
+        false,
+    )
+    .unwrap();
+
+    let mgr = std::sync::Arc::new(mgr);
+    let mgr_cancel = std::sync::Arc::clone(&mgr);
+    let rt = test_rt();
+    let query = AnimeQuery {
+        anilist_id: Some(77),
+        title: "Slow Show".to_owned(),
+        title_hints: vec![],
+        season: Some(1),
+        format: Some("TV".to_owned()),
+        release_year: Some(2025),
+    };
+    let q_a = query.clone();
+    let q_b = query;
+    let mgr_a = std::sync::Arc::clone(&mgr);
+    let mgr_b = std::sync::Arc::clone(&mgr);
+
+    let (res_a, res_b) = rt.block_on(async move {
+        let task_a = tokio::spawn(async move {
+            mgr_a
+                .get_episode_catalog(
+                    "slow.a",
+                    q_a,
+                    TaskPriority::High,
+                    false,
+                    Some("episode:55:77|slow.a"),
+                )
+                .await
+        });
+        let task_b = tokio::spawn(async move {
+            mgr_b
+                .get_episode_catalog(
+                    "slow.b",
+                    q_b,
+                    TaskPriority::High,
+                    false,
+                    Some("episode:55:77|slow.b"),
+                )
+                .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        mgr_cancel.cancel_request("episode:55:77");
+        (task_a.await.unwrap(), task_b.await.unwrap())
+    });
+
+    assert!(matches!(res_a, Err(ExtensionError::Cancelled { .. })));
+    assert!(matches!(res_b, Err(ExtensionError::Cancelled { .. })));
+    assert_eq!(mgr.pool_stats().active_workers, 0);
+    let _ = fs::remove_dir_all(storage.parent().unwrap());
+}
+
