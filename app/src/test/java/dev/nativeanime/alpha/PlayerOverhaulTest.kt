@@ -45,11 +45,12 @@ class PlayerOverhaulTest {
     }
 
     @Test
-    fun subtitleDefaultsDisableAutoAssAndAssStyleOverrides() {
+    fun subtitleDefaultsOverrideAssStylesAndDisableAutoAssSelection() {
         val defaults = SubtitleStyleConfig()
         assertFalse(defaults.autoSelectAssSubtitles)
-        assertFalse(defaults.overrideAssStyles)
+        assertTrue(defaults.overrideAssStyles)
         assertFalse(defaults.autoPairForcedSigns)
+        assertFalse(SubtitleStudioPreset.Fansub.style.overrideAssStyles)
     }
 
     @Test

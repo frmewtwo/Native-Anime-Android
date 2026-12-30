@@ -120,8 +120,8 @@ class PlaybackHotfixTest {
                 isExternalSubtitle = false,
             ),
         )
-        // Cross-origin HTTPS external subtitle may receive safe non-credential playback headers.
-        assertTrue(
+        // Cross-origin HTTPS external subtitle must NOT receive media-context headers.
+        assertFalse(
             PlaybackHeaderPolicy.shouldAttachHeader(
                 headerName = "Referer",
                 headerValue = "https://provider.example/",
@@ -134,7 +134,7 @@ class PlaybackHotfixTest {
                 isExternalSubtitle = true,
             ),
         )
-        assertTrue(
+        assertFalse(
             PlaybackHeaderPolicy.shouldAttachHeader(
                 headerName = "User-Agent",
                 headerValue = "Still/1.0",
@@ -147,7 +147,49 @@ class PlaybackHotfixTest {
                 isExternalSubtitle = true,
             ),
         )
-        // Cross-origin external subtitle must NEVER receive Authorization or Cookie.
+        assertFalse(
+            PlaybackHeaderPolicy.shouldAttachHeader(
+                headerName = "Origin",
+                headerValue = "https://provider.example",
+                requestScheme = "https",
+                requestHost = "subs.other.example",
+                requestPort = 443,
+                mediaScheme = "https",
+                mediaHost = "manifest.example",
+                mediaPort = 443,
+                isExternalSubtitle = true,
+            ),
+        )
+        // Explicitly authorized non-sensitive subtitle-specific header is permitted on HTTPS.
+        assertTrue(
+            PlaybackHeaderPolicy.shouldAttachHeader(
+                headerName = "Accept-Language",
+                headerValue = "en-US",
+                requestScheme = "https",
+                requestHost = "subs.other.example",
+                requestPort = 443,
+                mediaScheme = "https",
+                mediaHost = "manifest.example",
+                mediaPort = 443,
+                isExternalSubtitle = true,
+                isAuthorizedSubtitleHeader = true,
+            ),
+        )
+        // Same-origin subtitle requests still receive valid media headers.
+        assertTrue(
+            PlaybackHeaderPolicy.shouldAttachHeader(
+                headerName = "Referer",
+                headerValue = "https://provider.example/",
+                requestScheme = "https",
+                requestHost = "manifest.example",
+                requestPort = 443,
+                mediaScheme = "https",
+                mediaHost = "manifest.example",
+                mediaPort = 443,
+                isExternalSubtitle = true,
+            ),
+        )
+        // Cross-origin external subtitle must NEVER receive Authorization or Cookie, even if marked authorized.
         assertFalse(
             PlaybackHeaderPolicy.shouldAttachHeader(
                 headerName = "Authorization",
@@ -159,6 +201,7 @@ class PlaybackHotfixTest {
                 mediaHost = "manifest.example",
                 mediaPort = 443,
                 isExternalSubtitle = true,
+                isAuthorizedSubtitleHeader = true,
             ),
         )
         assertFalse(
@@ -185,6 +228,20 @@ class PlaybackHotfixTest {
                 mediaScheme = "https",
                 mediaHost = "manifest.example",
                 mediaPort = 443,
+            ),
+        )
+        assertFalse(
+            PlaybackHeaderPolicy.shouldAttachHeader(
+                headerName = "Accept-Language",
+                headerValue = "en-US",
+                requestScheme = "http",
+                requestHost = "subs.other.example",
+                requestPort = 80,
+                mediaScheme = "https",
+                mediaHost = "manifest.example",
+                mediaPort = 443,
+                isExternalSubtitle = true,
+                isAuthorizedSubtitleHeader = true,
             ),
         )
     }
