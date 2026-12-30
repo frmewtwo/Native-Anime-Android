@@ -157,6 +157,13 @@ const TRUSTED_BOOTSTRAP_JS: &str = r#"
       remove: (k) => host.storageRemove(String(k || "")),
     },
     settings: JSON.parse(host.settingsJson() || "{}"),
+    matchAnime: (queryObj, candidates) => {
+      const res = host.matchAnime(
+        JSON.stringify(queryObj || {}),
+        JSON.stringify(Array.isArray(candidates) ? candidates : [])
+      );
+      return res === "" ? null : JSON.parse(res);
+    },
     console: globalThis.console,
   };
   globalThis.__hasMethod = function(method) {
@@ -1259,6 +1266,43 @@ fn install_host_bridge<'js>(
     host.set(
         "storageRemove",
         Function::new(ctx.clone(), move |key: String| st_rm.remove(&ext_id, &key)),
+    )
+    .map_err(|e| ExtensionError::InitFailed {
+        detail: e.to_string(),
+    })?;
+
+    host.set(
+        "matchAnime",
+        Function::new(ctx.clone(), move |query_json: String, candidates_json: String| {
+            let Ok(query) = serde_json::from_str::<crate::extensions::types::AnimeQuery>(&query_json)
+            else {
+                return String::new();
+            };
+            let Ok(candidates) =
+                serde_json::from_str::<Vec<crate::extensions::types::AnimeMatch>>(&candidates_json)
+            else {
+                return String::new();
+            };
+            let mut best: Option<(f64, crate::extensions::types::AnimeMatch)> = None;
+            for mut candidate in candidates {
+                let scored = crate::extensions::matching::evaluate_candidate(&query, &candidate);
+                if matches!(
+                    scored.confidence,
+                    crate::extensions::types::MatchConfidence::Verified
+                        | crate::extensions::types::MatchConfidence::High
+                        | crate::extensions::types::MatchConfidence::Medium
+                ) && best.as_ref().is_none_or(|(s, _)| scored.score > *s)
+                {
+                    candidate.confidence = Some(scored.confidence);
+                    if candidate.anilist_id.is_none() {
+                        candidate.anilist_id = query.anilist_id;
+                    }
+                    best = Some((scored.score, candidate));
+                }
+            }
+            best.and_then(|(_, m)| serde_json::to_string(&m).ok())
+                .unwrap_or_default()
+        }),
     )
     .map_err(|e| ExtensionError::InitFailed {
         detail: e.to_string(),

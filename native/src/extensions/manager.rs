@@ -1853,7 +1853,7 @@ impl ExtensionManager {
         else {
             return Ok(false);
         };
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(Duration::from_millis(2500), async {
             let permit = self
                 .scheduler
                 .acquire_for(
@@ -1880,7 +1880,7 @@ impl ExtensionManager {
                     "",
                     String::new(),
                     None,
-                    Duration::from_millis(750),
+                    Duration::from_millis(1800),
                     cancel.clone(),
                 )
                 .await

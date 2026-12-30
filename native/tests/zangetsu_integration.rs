@@ -364,3 +364,88 @@ function getVideoSources() { return []; }
 
     let _ = fs::remove_dir_all(storage.parent().unwrap());
 }
+
+#[test]
+fn zangetsu_avoids_redundant_dub_detail_and_caches_search() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (storage, cache) = temp_dirs("budget");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://127.0.0.1:{}", addr.port());
+    let detail_hits = std::sync::Arc::new(AtomicUsize::new(0));
+    let search_hits = std::sync::Arc::new(AtomicUsize::new(0));
+    let d_hits = std::sync::Arc::clone(&detail_hits);
+    let s_hits = std::sync::Arc::clone(&search_hits);
+
+    let provider_js = format!(
+        r#"
+var SITE = '{base_url}';
+function getInfo() {{ return {{ name: 'BudgetMock', lang: 'en', baseUrl: SITE, type: 'anime', version: '1.0.0' }}; }}
+function search(q, p, o) {{
+  return fetch(SITE + '/api/search?q=' + encodeURIComponent(q)).then(function(r) {{ return r.json(); }});
+}}
+function getDetail(url, o) {{
+  var cat = (o && o.category) || 'sub';
+  return fetch(SITE + '/api/detail?cat=' + cat).then(function(r) {{ return r.json(); }});
+}}
+function getVideoSources(epUrl) {{ return []; }}
+"#
+    );
+    let repo_json = r#"{
+  "name": "Budget Test Repo",
+  "sources": [
+    { "id": "budgetmock", "name": "BudgetMock", "version": "1.0.0", "type": "anime", "lang": "en", "file": "providers/budget.js" }
+  ]
+}"#;
+    let _server = thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut stream = stream;
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            if n == 0 { continue; }
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
+            let (status, ct, body) = if path == "/index.json" {
+                ("200 OK", "application/json", repo_json.to_owned())
+            } else if path == "/providers/budget.js" {
+                ("200 OK", "application/javascript", provider_js.clone())
+            } else if path.starts_with("/api/search") {
+                s_hits.fetch_add(1, Ordering::SeqCst);
+                ("200 OK", "application/json", r#"[{"id":"show-1","title":"Cowboy Bebop","url":"https://budget.example/show-1","type":"anime","year":1998}]"#.to_owned())
+            } else if path.starts_with("/api/detail") {
+                d_hits.fetch_add(1, Ordering::SeqCst);
+                ("200 OK", "application/json", r#"{"id":"show-1","title":"Cowboy Bebop","subCount":1,"dubCount":0,"episodes":[{"id":"ep1","number":1,"url":"https://budget.example/ep1"}]}"#.to_owned())
+            } else {
+                ("404 Not Found", "text/plain", "nope".to_owned())
+            };
+            let resp = format!("HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let mgr = ExtensionManager::new(true).unwrap();
+    mgr.configure_dirs(storage.clone(), cache).unwrap();
+    let repo = rt.block_on(mgr.add_repository(format!("{base_url}/index.json"), true)).unwrap();
+    rt.block_on(mgr.install_from_repository(&repo.id, "zangetsu.budgetmock")).unwrap();
+
+    let query = AnimeQuery {
+        anilist_id: Some(1),
+        title: "Cowboy Bebop".to_owned(),
+        title_hints: vec!["Cowboy Bebop!".to_owned(), "Extra Unused Hint".to_owned(), "Fourth Hint".to_owned()],
+        season: None,
+        format: Some("TV".to_owned()),
+        release_year: Some(1998),
+    };
+    let (_m, eps) = rt.block_on(mgr.get_episodes_for_provider("zangetsu.budgetmock", query, TaskPriority::High)).unwrap();
+    assert_eq!(eps.len(), 1);
+    assert!(eps[0].has_sub);
+    assert!(!eps[0].has_dub);
+    assert_eq!(search_hits.load(Ordering::SeqCst), 1, "normalized search should hit once");
+    assert_eq!(detail_hits.load(Ordering::SeqCst), 1, "dubCount=0 must skip redundant dub getDetail");
+
+    let _ = fs::remove_dir_all(storage.parent().unwrap());
+}
+

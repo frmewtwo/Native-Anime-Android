@@ -314,16 +314,99 @@ fn reject_unsupported_extension_source(raw_js: &str) -> Result<(), ExtensionErro
     Ok(())
 }
 
+fn strip_js_comments(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_template = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            out.push(b as char);
+            if b == b'\\' && i + 1 < bytes.len() {
+                out.push(bytes[i + 1] as char);
+                i += 2;
+                continue;
+            }
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            out.push(b as char);
+            if b == b'\\' && i + 1 < bytes.len() {
+                out.push(bytes[i + 1] as char);
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_template {
+            out.push(b as char);
+            if b == b'\\' && i + 1 < bytes.len() {
+                out.push(bytes[i + 1] as char);
+                i += 2;
+                continue;
+            }
+            if b == b'`' {
+                in_template = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            out.push(' ');
+            continue;
+        }
+        if b == b'\'' {
+            in_single = true;
+        } else if b == b'"' {
+            in_double = true;
+        } else if b == b'`' {
+            in_template = true;
+        }
+        if let Some(ch) = src[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
 /// Extracts explicit public HTTPS (and loopback when allowed for tests)
-/// hostnames referenced inside the Zangetsu JS script so STILL's strict domain
-/// allowlist remains enforced without wildcards.
+/// hostnames referenced inside non-comment Zangetsu JS code so STILL's strict
+/// domain allowlist remains enforced without wildcards.
 pub fn extract_permitted_domains(raw_js: &str, allow_loopback_tests: bool) -> Vec<String> {
+    let stripped = strip_js_comments(raw_js);
     let mut domains = BTreeSet::new();
-    let bytes = raw_js.as_bytes();
+    let bytes = stripped.as_bytes();
     let mut i = 0usize;
 
     while i < bytes.len() {
-        let slice = &raw_js[i..];
+        let slice = &stripped[i..];
         let matched = if slice.starts_with("https://") {
             Some(8)
         } else if allow_loopback_tests && slice.starts_with("http://") {
@@ -345,7 +428,7 @@ pub fn extract_permitted_domains(raw_js: &str, allow_loopback_tests: bool) -> Ve
                     break;
                 }
             }
-            let candidate = &raw_js[start..end];
+            let candidate = &stripped[start..end];
             if let Ok(parsed) = Url::parse(candidate)
                 && let Some(host) = parsed.host_str()
             {
@@ -497,6 +580,9 @@ function __zBytesToB64(bytes) {{
 
 function __zFetch(url, opts) {{
   opts = opts || {{}};
+  if (opts.browser === true || opts.cf === true) {{
+    return Promise.reject(new Error('Requires interactive browser challenge (unsupported in STILL)'));
+  }}
   var reqOpts = {{
     method: (opts.method || 'GET').toUpperCase(),
     headers: opts.headers || {{}},
@@ -600,69 +686,33 @@ function __zExtractYear(title) {{
 }}
 
 function __zPickBestMatch(query, candidates) {{
-  var titles = [query.title].concat(Array.isArray(query.title_hints) ? query.title_hints : [])
-    .filter(Boolean)
-    .map(__zNormTitle)
-    .filter(Boolean);
-  var expectedSeason = query.season != null ? Number(query.season) : null;
-  var expectedYear = query.release_year != null ? Number(query.release_year) : null;
-  var best = null;
-  var bestScore = -1;
-
+  if (!Array.isArray(candidates) || candidates.length === 0) return null;
+  var normalized = [];
   for (var i = 0; i < candidates.length; i++) {{
     var c = candidates[i];
     if (!c || (!c.url && !c.id)) continue;
     if (c.type && String(c.type).toLowerCase() !== 'anime') continue;
-
-    var candTitle = String(c.title || '');
-    var candNorm = __zNormTitle(candTitle);
-    var candEngNorm = c.englishTitle ? __zNormTitle(c.englishTitle) : '';
-    if (!candNorm && !candEngNorm) continue;
-
-    var candSeason = __zExtractSeason(candTitle) || (c.season != null ? Number(c.season) : null);
+    var candTitle = String(c.title || c.englishTitle || '');
+    if (!candTitle) continue;
+    var candSeason = c.season != null ? Number(c.season) : __zExtractSeason(candTitle);
     var candYear = c.year != null ? Number(c.year) : (c.releaseYear != null ? Number(c.releaseYear) : __zExtractYear(candTitle));
-
-    // Reject explicit season or year mismatches.
-    if (expectedSeason != null && candSeason != null && expectedSeason !== candSeason) continue;
-    if (expectedYear != null && candYear != null && expectedYear !== candYear) continue;
-
-    var score = 0;
-    for (var t = 0; t < titles.length; t++) {{
-      var target = titles[t];
-      if (candNorm === target || (candEngNorm && candEngNorm === target)) {{
-        score = Math.max(score, 100);
-      }} else if (target.length >= 4 && (candNorm.indexOf(target) === 0 || (candEngNorm && candEngNorm.indexOf(target) === 0))) {{
-        score = Math.max(score, 80);
-      }} else if (target.length >= 4) {{
-        var targetWords = target.split(' ').filter(function(w) {{ return w.length > 1; }});
-        var candWords = candNorm.split(' ').filter(function(w) {{ return w.length > 1; }});
-        if (targetWords.length > 0 && candWords.length > 0) {{
-          var common = 0;
-          for (var w = 0; w < targetWords.length; w++) {{
-            if (candWords.indexOf(targetWords[w]) !== -1) common++;
-          }}
-          var ratio = common / Math.max(targetWords.length, candWords.length);
-          if (ratio >= 0.75) score = Math.max(score, Math.round(ratio * 90));
-        }}
-      }}
-    }}
-
-    if (score >= 70 && score > bestScore) {{
-      bestScore = score;
-      best = {{
-        provider_id: 'zangetsu.' + __Z_SOURCE_ID,
-        provider_anime_id: String(c.url || c.id),
-        anilist_id: query.anilist_id || null,
-        title: candTitle || String(c.id),
-        season: candSeason != null ? candSeason : (expectedSeason != null ? expectedSeason : null),
-        format: query.format || null,
-        release_year: candYear != null ? candYear : (expectedYear != null ? expectedYear : null),
-        confidence: score >= 95 ? 'Verified' : (score >= 85 ? 'High' : 'Medium'),
-        is_pinned: false
-      }};
-    }}
+    normalized.push({{
+      provider_id: 'zangetsu.' + __Z_SOURCE_ID,
+      provider_anime_id: String(c.url || c.id),
+      anilist_id: c.anilistId != null ? Number(c.anilistId) : (c.anilist_id != null ? Number(c.anilist_id) : null),
+      title: candTitle,
+      season: candSeason != null && isFinite(candSeason) ? Math.floor(candSeason) : null,
+      format: query.format || null,
+      release_year: candYear != null && isFinite(candYear) ? Math.floor(candYear) : null,
+      confidence: 'Low',
+      is_pinned: false
+    }});
   }}
-  return best;
+  if (normalized.length === 0) return null;
+  if (__stillRef && typeof __stillRef.matchAnime === 'function') {{
+    return __stillRef.matchAnime(query, normalized);
+  }}
+  return null;
 }}
 
 function __zNormalizeTransport(url, container) {{
@@ -787,14 +837,38 @@ export default {{
     if (typeof __zProvider.search !== 'function') {{
       return Promise.reject(new Error('Zangetsu extension does not implement search()'));
     }}
-    var qList = [query.title].concat(Array.isArray(query.title_hints) ? query.title_hints : [])
-      .filter(function(s, i, a) {{ return s && a.indexOf(s) === i; }});
+    globalThis.__zSearchCache = globalThis.__zSearchCache || {{}};
+    var rawQueries = [query.title].concat(Array.isArray(query.title_hints) ? query.title_hints : []);
+    var seenNorm = {{}};
+    var qList = [];
+    for (var qi = 0; qi < rawQueries.length && qList.length < 2; qi++) {{
+      var candidate = String(rawQueries[qi] || '').trim();
+      if (!candidate) continue;
+      var norm = __zNormTitle(candidate);
+      if (!norm || seenNorm[norm]) continue;
+      seenNorm[norm] = true;
+      qList.push({{ raw: candidate, norm: norm }});
+    }}
+    var now = Date.now();
+    var ttlMs = 5 * 60 * 1000;
     var idx = 0;
     function tryNext() {{
       if (idx >= qList.length) return Promise.resolve(null);
-      var q = qList[idx++];
-      return Promise.resolve(__zProvider.search(q, 1, {{ category: 'sub' }})).then(function(rows) {{
-        var arr = Array.isArray(rows) ? rows : [];
+      var item = qList[idx++];
+      var cacheKey = __Z_SOURCE_ID + '::' + item.norm;
+      var cached = globalThis.__zSearchCache[cacheKey];
+      var fetchRows = (cached && (now - cached.at) < ttlMs)
+        ? Promise.resolve(cached.rows)
+        : Promise.resolve(__zProvider.search(item.raw, 1, {{ category: 'sub' }})).then(function(rows) {{
+            var arr = Array.isArray(rows) ? rows : [];
+            if (arr.length > 0) {{
+              var keys = Object.keys(globalThis.__zSearchCache);
+              if (keys.length >= 64) delete globalThis.__zSearchCache[keys[0]];
+              globalThis.__zSearchCache[cacheKey] = {{ at: Date.now(), rows: arr }};
+            }}
+            return arr;
+          }});
+      return fetchRows.then(function(arr) {{
         var best = __zPickBestMatch(query, arr);
         return best ? best : tryNext();
       }});
@@ -809,31 +883,45 @@ export default {{
     function fetchForCategory(cat) {{
       if (typeof __zProvider.getDetail === 'function') {{
         return Promise.resolve(__zProvider.getDetail(targetUrl, {{ category: cat }})).then(function(detail) {{
+          var dubCount = (detail && detail.dubCount != null) ? Number(detail.dubCount) : null;
+          var dubInline = (detail && Array.isArray(detail.dubEpisodes)) ? detail.dubEpisodes : null;
           if (detail && Array.isArray(detail.episodes) && detail.episodes.length > 0) {{
-            return {{ episodes: detail.episodes, dubCount: detail.dubCount || 0, subCount: detail.subCount || detail.episodes.length }};
+            return {{ episodes: detail.episodes, dubEpisodes: dubInline, dubCount: dubCount, subCount: detail.subCount || detail.episodes.length }};
           }}
           if (typeof __zProvider.getEpisodes === 'function') {{
             return Promise.resolve(__zProvider.getEpisodes(targetUrl, {{ category: cat }})).then(function(eps) {{
               var list = Array.isArray(eps) ? eps : [];
-              return {{ episodes: list, dubCount: (detail && detail.dubCount) || 0, subCount: list.length }};
+              return {{ episodes: list, dubEpisodes: dubInline, dubCount: dubCount, subCount: list.length }};
             }});
           }}
-          return {{ episodes: [], dubCount: (detail && detail.dubCount) || 0, subCount: 0 }};
+          return {{ episodes: [], dubEpisodes: dubInline, dubCount: dubCount, subCount: 0 }};
         }});
       }}
       if (typeof __zProvider.getEpisodes === 'function') {{
         return Promise.resolve(__zProvider.getEpisodes(targetUrl, {{ category: cat }})).then(function(eps) {{
           var list = Array.isArray(eps) ? eps : [];
-          return {{ episodes: list, dubCount: 0, subCount: list.length }};
+          return {{ episodes: list, dubEpisodes: null, dubCount: null, subCount: list.length }};
         }});
       }}
-      return Promise.resolve({{ episodes: [], dubCount: 0, subCount: 0 }});
+      return Promise.resolve({{ episodes: [], dubEpisodes: null, dubCount: 0, subCount: 0 }});
     }}
 
     return fetchForCategory('sub').then(function(subRes) {{
-      var dubPromise = (subRes.dubCount > 0 || subRes.episodes.length === 0)
-        ? fetchForCategory('dub').catch(function() {{ return {{ episodes: [], dubCount: 0, subCount: 0 }}; }})
-        : Promise.resolve({{ episodes: [], dubCount: 0, subCount: 0 }});
+      var inlineDub = Array.isArray(subRes.dubEpisodes) && subRes.dubEpisodes.length > 0;
+      var anySubHasDubUrl = false;
+      for (var si = 0; si < subRes.episodes.length; si++) {{
+        var sep = subRes.episodes[si];
+        if (sep && (sep.dubUrl || sep.hasDub === true)) {{ anySubHasDubUrl = true; break; }}
+      }}
+      var shouldFetchDub = !inlineDub && !anySubHasDubUrl && (
+        (subRes.dubCount != null && subRes.dubCount > 0) ||
+        subRes.episodes.length === 0
+      );
+      var dubPromise = inlineDub
+        ? Promise.resolve({{ episodes: subRes.dubEpisodes }})
+        : (shouldFetchDub
+            ? fetchForCategory('dub').catch(function() {{ return {{ episodes: [] }}; }})
+            : Promise.resolve({{ episodes: [] }}));
 
       return dubPromise.then(function(dubRes) {{
         var byNum = {{}};
@@ -859,6 +947,10 @@ export default {{
           }} else {{
             byNum[num].subUrl = String(ep.url);
             byNum[num].has_sub = true;
+            if (ep.dubUrl) {{
+              byNum[num].dubUrl = String(ep.dubUrl);
+              byNum[num].has_dub = true;
+            }}
           }}
         }}
         for (var i = 0; i < subRes.episodes.length; i++) addEp(subRes.episodes[i], 'sub');
@@ -1032,6 +1124,8 @@ mod tests {
     #[test]
     fn extracts_only_explicit_public_https_domains() {
         let js = r#"
+          // Example docs: https://comment-only.example.com/ignored
+          /* Block comment https://block-comment.example.net/ignored */
           var API = 'https://api.allanime.day/api';
           var SITE = 'https://allanime.to';
           var BAD = 'http://evil.example.com';
