@@ -67,7 +67,7 @@ The app implementation was built from local commit `3ec2aa25349a6a2910607b019d3d
 | `cargo test --manifest-path native/Cargo.toml --locked` | 70 unit and 22 integration tests passed. |
 | `cargo clippy --manifest-path native/Cargo.toml --locked --all-targets --all-features -- -D warnings` | Passed. |
 | `:app:testDebugUnitTest` | 113 Kotlin/JVM tests passed, including the generated UniFFI bridge lifecycle test. |
-| `:app:lintDebug` | The first Gradle daemon exited during analysis. A serial retry is running. |
+| `:app:lintDebug` | Passed on a serial retry with 0 errors, 55 warnings and 2 hints. The first Gradle daemon exited during analysis. |
 | Continue Watching SQL fixture | Passed against the production query, including a completed-row flood, equal timestamps and excluded fixture keys. |
 | Public extensions checkout | Validator passed. The 17/17 tests used the published 1.0.2 scripts. |
 | Corrected extensions | Blocked on publication or recovery of the exact 1.0.3 pair. |
@@ -86,7 +86,7 @@ The Android checks used the repository-pinned Gradle 9.6.0 distribution and a te
 | SHA-256 | `5b190714b00091c208e3ab7b60db22fb05684334d41013a7601d0f10b1890b38` |
 | Test certificate SHA-256 | `24e7504712aa7902fb6b87279de1f64c0b24fe62dc594660697e1e865b945128` |
 | Phase 2.1 certificate SHA-256 | `ef15dc3ff0ce8d114e265246bb5a947a2f36457dad0655b3ecb8cf09b7b801b2` |
-| APK and ELF alignment | Signature verification, 16 KiB ZIP alignment and ELF load alignment passed. All 13 packaged ARM64 libraries have resolved native dependencies. |
+| APK and ELF alignment | APK Signature Scheme v2 verification, 16 KiB ZIP alignment and ELF load alignment passed. All 13 packaged ARM64 libraries have resolved native dependencies. |
 | R8 and resource shrinking | 525,958 mapping lines, 71,716 usage lines and 882 resource shrinking report lines. `classes.dex` is 5,646,144 bytes. Release Lint Vital passed. |
 | Rust release profile | `opt-level = "s"`, fat LTO, 1 codegen unit and unwinding. Stripped library is 5,768,632 bytes. The retained symbol file is 35,095,256 bytes. |
 | MPV and license assets | MPV font and TLS CA bundle, Apache 2.0 and GPLv3 licenses, notices, and the font license were verified in the APK. |
@@ -101,4 +101,3 @@ The authorized Phase 2.1 keystore was unavailable in this environment. The Phase
 | Kotlin/JVM tests passed | 109 | 112 | 113 |
 
 The Phase 1 APK is the pre-merge `5d0265f` artifact recorded in its handover. The Phase 1 test counts describe the post-merge review on `d5855dd`. Phase 3 is 163,840 bytes larger than Phase 2.1. The stripped Rust library grew by 97,304 bytes.
-
