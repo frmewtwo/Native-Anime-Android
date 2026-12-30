@@ -108,7 +108,9 @@ struct SafeDnsResolver;
 impl reqwest::dns::Resolve for SafeDnsResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let host = name.as_str().to_owned();
+        let trace = crate::extensions::latency::current();
         Box::pin(async move {
+            let started = Instant::now();
             let addrs = tokio::task::spawn_blocking(move || {
                 std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), 0))
                     .map(|iter| iter.collect::<Vec<_>>())
@@ -116,6 +118,15 @@ impl reqwest::dns::Resolve for SafeDnsResolver {
             .await
             .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?
             .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?;
+            let elapsed_us = started.elapsed().as_micros().max(1) as u64;
+            if trace.is_some() {
+                crate::extensions::latency::with_worker(trace, || {
+                    crate::extensions::latency::add(
+                        crate::extensions::latency::Metric::DnsLookupUs,
+                        elapsed_us,
+                    );
+                });
+            }
             let safe: Vec<std::net::SocketAddr> = addrs
                 .into_iter()
                 .filter(|addr| !crate::extensions::security::is_private_or_special_ip(addr.ip()))

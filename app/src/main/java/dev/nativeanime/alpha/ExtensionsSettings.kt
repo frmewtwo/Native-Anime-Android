@@ -143,7 +143,32 @@ internal fun ExtensionsSheetContent(highlightedKey: String?) {
 
     if (selectedTab == 0) {
         SettingRowBlock("extensions.installed", highlightedKey) {
-            if (installed.isEmpty()) {
+            val readiness = uiState.registryStatus.readiness
+            if (readiness == uniffi.native_anime_core.RegistryReadiness.CORRUPTED_REGISTRY) {
+                StillStatusCard(
+                    title = "Extension registry corrupted",
+                    subtitle = uiState.registryStatus.detail ?: "The saved extension registry could not be parsed.",
+                    actionLabel = "Retry",
+                    onAction = { scope.launch { StillExtensionController.refreshState(context) } },
+                    isError = true,
+                )
+            } else if (readiness == uniffi.native_anime_core.RegistryReadiness.MISSING_SCRIPTS) {
+                StillStatusCard(
+                    title = "Missing extension scripts",
+                    subtitle = uiState.registryStatus.detail ?: "One or more installed extension scripts could not be read.",
+                    actionLabel = "Refresh",
+                    onAction = { scope.launch { StillExtensionController.refreshState(context) } },
+                    isError = true,
+                )
+            } else if (readiness == uniffi.native_anime_core.RegistryReadiness.INIT_FAILED) {
+                StillStatusCard(
+                    title = "Extension runtime failed to start",
+                    subtitle = uiState.registryStatus.detail ?: "Temporary initialization failure.",
+                    actionLabel = "Retry",
+                    onAction = { scope.launch { StillExtensionController.refreshState(context) } },
+                    isError = true,
+                )
+            } else if (installed.isEmpty()) {
                 StillStatusCard(
                     title = "No extensions installed",
                     subtitle = "Switch to Available or add a trusted repository to browse compatible providers.",

@@ -2,7 +2,7 @@ use crate::extensions::cache::{CacheFreshness, ExtensionCache, unix_ms};
 use crate::extensions::discovery::{
     EnabledExtension, cached_provider_episodes, cached_provider_episodes_with_freshness,
     discover_episodes_concurrently, discover_sources_progressive, is_movie_or_single_format,
-    load_provider_episodes, map_discovered_episodes, rank_providers,
+    load_provider_episodes, map_discovered_episodes, mapping_key, rank_providers,
     resolve_single_provider_streams,
 };
 use crate::extensions::latency::{self, Metric};
@@ -11,6 +11,7 @@ use crate::extensions::manifest::{
     check_update_allowed, parse_and_validate_repo_manifest, resolve_entry_url, rollback_script,
     script_dir_for, verify_extension_package,
 };
+use crate::extensions::matching::{build_bounded_search_queries, evaluate_candidate};
 use crate::extensions::network_bridge::{ExtensionNetworkBridge, HttpRequest};
 use crate::extensions::runtime::{
     DEFAULT_EXEC_TIMEOUT, DEFAULT_MEMORY_LIMIT_BYTES, ExtensionRuntimeHost, ExtensionStorage,
@@ -18,7 +19,6 @@ use crate::extensions::runtime::{
 };
 use crate::extensions::scheduler::{CancelHandle, PriorityScheduler};
 use crate::extensions::security::{compare_versions, sha256_hex};
-use crate::extensions::matching::{build_bounded_search_queries, evaluate_candidate};
 use crate::extensions::types::{
     AnimeMatch, AnimeMatchCandidate, AnimeQuery, AvailableExtensionRecord, DiscoveryResult,
     EpisodeAvailabilityStatus, EpisodeCacheFreshness, EpisodeDiscoveryRequest,
@@ -26,11 +26,12 @@ use crate::extensions::types::{
     ExtensionDeviceConfig, ExtensionEpisode, ExtensionEpisodeCatalog, ExtensionError,
     ExtensionHealthSnapshot, ExtensionLifecycleState, ExtensionManifest, ExtensionStateSnapshot,
     ExtensionTrustState, InstalledExtensionRecord, MatchConfidence, NetworkPermissions,
-    PlaybackSource, RepositoryManifest, RepositoryRecord,
-    RuntimePoolStats, RuntimeTestStats, STILL_SDK_VERSION, StreamPreferences, TaskPriority,
+    PlaybackSource, RegistryReadiness, RegistryStatusSnapshot, RepositoryManifest,
+    RepositoryRecord, RuntimePoolStats, RuntimeTestStats, STILL_SDK_VERSION, StreamPreferences,
+    TaskPriority,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{
@@ -42,12 +43,14 @@ use std::time::{Duration, Instant};
 const WARMUP_KEY: &str = "startup/provider-warmup";
 const STATE_FILE: &str = "state.json";
 const MAX_AVAILABILITY_MEM_ENTRIES: usize = 48;
+const MAX_EARLY_CANCEL_IDS: usize = 128;
 const AVAILABILITY_FRESH_WITH_EPISODES: Duration = Duration::from_secs(90);
 const AVAILABILITY_DISPLAY_WITH_EPISODES: Duration = Duration::from_secs(300);
 const AVAILABILITY_EMPTY_TTL: Duration = Duration::from_secs(15);
 pub const EPISODE_LOOKUP_BUDGET: Duration = Duration::from_secs(12);
 
 type AvailabilityKey = (u32, Option<String>);
+type OpResult = Result<EpisodeDiscoverySnapshot, ExtensionError>;
 
 struct CachedAvailability {
     snapshot: EpisodeDiscoverySnapshot,
@@ -99,7 +102,10 @@ impl AvailabilityMemCache {
     fn insert(&mut self, key: AvailabilityKey, snapshot: EpisodeDiscoverySnapshot, now: Instant) {
         let has_episodes = !snapshot.episodes.is_empty();
         let (fresh_ttl, display_ttl) = if has_episodes {
-            (AVAILABILITY_FRESH_WITH_EPISODES, AVAILABILITY_DISPLAY_WITH_EPISODES)
+            (
+                AVAILABILITY_FRESH_WITH_EPISODES,
+                AVAILABILITY_DISPLAY_WITH_EPISODES,
+            )
         } else {
             (AVAILABILITY_EMPTY_TTL, AVAILABILITY_EMPTY_TTL)
         };
@@ -123,11 +129,6 @@ impl AvailabilityMemCache {
         }
     }
 
-    fn remove(&mut self, key: &AvailabilityKey) {
-        self.entries.remove(key);
-        self.order.retain(|k| k != key);
-    }
-
     fn clear(&mut self) {
         self.entries.clear();
         self.order.clear();
@@ -135,12 +136,86 @@ impl AvailabilityMemCache {
 }
 
 struct ActiveEpisodeOp {
+    key: AvailabilityKey,
     request_key: String,
-    speculative: bool,
+    speculative: AtomicBool,
     force_refresh: bool,
+    promoted: Arc<AtomicBool>,
+    deadline: Arc<Mutex<Instant>>,
     cancel: CancelHandle,
     expand_tx: tokio::sync::watch::Sender<bool>,
-    done_rx: tokio::sync::watch::Receiver<Option<EpisodeDiscoverySnapshot>>,
+    done_tx: Mutex<Option<tokio::sync::watch::Sender<Option<OpResult>>>>,
+    done_rx: tokio::sync::watch::Receiver<Option<OpResult>>,
+    subscribers: Mutex<HashMap<u64, bool>>, // subscriber_id -> is_foreground
+    completed: AtomicBool,
+    superseded: AtomicBool,
+    op_gen: u64,
+}
+
+impl ActiveEpisodeOp {
+    fn subscriber_count(&self) -> usize {
+        self.subscribers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    fn promote(&self, scheduler: &Arc<PriorityScheduler>) {
+        let was_speculative = self.speculative.swap(false, Ordering::AcqRel);
+        let was_promoted = self.promoted.swap(true, Ordering::AcqRel);
+        let _ = self.expand_tx.send(true);
+        // Ensure foreground discovery gets a valid execution budget instead of
+        // inheriting an older speculative operation's nearly exhausted deadline.
+        let now = Instant::now();
+        let target = now + EPISODE_LOOKUP_BUDGET;
+        let extended = {
+            let mut dl = self.deadline.lock().unwrap_or_else(|e| e.into_inner());
+            if *dl < target {
+                *dl = target;
+                true
+            } else {
+                false
+            }
+        };
+        if extended {
+            latency::add(Metric::DeadlineExtended, 1);
+        }
+        if was_speculative || !was_promoted {
+            latency::add(Metric::SpeculativePromoted, 1);
+        }
+        scheduler.promote_group(&self.promoted);
+        scheduler.promote_request(&self.cancel);
+    }
+
+    fn finish(&self, result: OpResult) {
+        self.completed.store(true, Ordering::Release);
+        if let Some(tx) = self
+            .done_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = tx.send(Some(result));
+        }
+    }
+}
+
+struct RegistryTracker {
+    readiness: RegistryReadiness,
+    corrupted_detail: Option<String>,
+    init_error: Option<String>,
+    missing_script_ids: Vec<String>,
+}
+
+impl Default for RegistryTracker {
+    fn default() -> Self {
+        Self {
+            readiness: RegistryReadiness::Uninitialized,
+            corrupted_detail: None,
+            init_error: None,
+            missing_script_ids: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -157,22 +232,197 @@ fn pin_key(provider_id: &str, anilist_id: u32, season: Option<u32>) -> String {
     format!("pin:{provider_id}:al={anilist_id}:s={}", season.unwrap_or(0))
 }
 
+struct EarlyCancelledSet {
+    set: HashSet<u64>,
+    order: VecDeque<u64>,
+}
+
+impl EarlyCancelledSet {
+    fn new() -> Self {
+        Self {
+            set: HashSet::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn insert(&mut self, id: u64) {
+        if self.set.insert(id) {
+            self.order.push_back(id);
+            while self.order.len() > MAX_EARLY_CANCEL_IDS {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.set.remove(&oldest);
+                }
+            }
+        }
+    }
+
+    fn take(&mut self, id: u64) -> bool {
+        if self.set.remove(&id) {
+            self.order.retain(|x| *x != id);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+struct DiscoveryCoordinator {
+    active_episode_ops: Mutex<HashMap<AvailabilityKey, Arc<ActiveEpisodeOp>>>,
+    active_cancels: Mutex<HashMap<String, CancelHandle>>,
+    availability_cache: Mutex<AvailabilityMemCache>,
+    availability_generation: AtomicU64,
+    lifecycle_states: Mutex<HashMap<String, ExtensionLifecycleState>>,
+    early_cancelled: Mutex<EarlyCancelledSet>,
+    subscriber_cancels: Mutex<HashMap<u64, Arc<tokio::sync::Notify>>>,
+    next_operation_id: AtomicU64,
+    next_subscriber_id: AtomicU64,
+}
+
+impl DiscoveryCoordinator {
+    fn new() -> Self {
+        Self {
+            active_episode_ops: Mutex::new(HashMap::new()),
+            active_cancels: Mutex::new(HashMap::new()),
+            availability_cache: Mutex::new(AvailabilityMemCache::new()),
+            availability_generation: AtomicU64::new(0),
+            lifecycle_states: Mutex::new(HashMap::new()),
+            early_cancelled: Mutex::new(EarlyCancelledSet::new()),
+            subscriber_cancels: Mutex::new(HashMap::new()),
+            next_operation_id: AtomicU64::new(1),
+            next_subscriber_id: AtomicU64::new(1),
+        }
+    }
+
+    fn allocate_subscriber_id(&self) -> u64 {
+        self.next_subscriber_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn set_lifecycle_state(&self, ext_id: &str, state: ExtensionLifecycleState) {
+        self.lifecycle_states
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(ext_id.to_owned(), state);
+    }
+
+    fn detach_subscriber(&self, op: &Arc<ActiveEpisodeOp>, subscriber_id: u64) {
+        let should_cancel = {
+            let mut ops = self
+                .active_episode_ops
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut subs = op.subscribers.lock().unwrap_or_else(|e| e.into_inner());
+            if subs.remove(&subscriber_id).is_some() {
+                latency::add(Metric::SubscriberDetached, 1);
+            }
+            if subs.is_empty() && !op.completed.load(Ordering::Acquire) {
+                if ops
+                    .get(&op.key)
+                    .is_some_and(|cur| Arc::ptr_eq(cur, op))
+                {
+                    ops.remove(&op.key);
+                }
+                true
+            } else {
+                false
+            }
+        };
+        if let Some(notify) = self
+            .subscriber_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&subscriber_id)
+        {
+            notify.notify_waiters();
+        }
+        if should_cancel {
+            op.cancel.cancel();
+            self.remove_cancel_if_same(&op.request_key, &op.cancel);
+        }
+    }
+
+    fn remove_cancel_if_same(&self, key: &str, handle: &CancelHandle) {
+        let mut cancels = self
+            .active_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cancels
+            .get(key)
+            .is_some_and(|cur| cur.is_same_request(handle))
+        {
+            cancels.remove(key);
+        }
+    }
+
+    fn register_subscriber_cancel(&self, subscriber_id: u64) -> Arc<tokio::sync::Notify> {
+        let notify = Arc::new(tokio::sync::Notify::new());
+        self.subscriber_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(subscriber_id, Arc::clone(&notify));
+        notify
+    }
+}
+
+struct SubscriberGuard {
+    coordinator: Arc<DiscoveryCoordinator>,
+    op: Arc<ActiveEpisodeOp>,
+    subscriber_id: u64,
+    active: bool,
+}
+
+impl Drop for SubscriberGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            self.coordinator.detach_subscriber(&self.op, self.subscriber_id);
+        }
+    }
+}
+
+struct LeaderCleanupGuard {
+    coordinator: Arc<DiscoveryCoordinator>,
+    op: Arc<ActiveEpisodeOp>,
+}
+
+impl Drop for LeaderCleanupGuard {
+    fn drop(&mut self) {
+        {
+            let mut ops = self
+                .coordinator
+                .active_episode_ops
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if ops
+                .get(&self.op.key)
+                .is_some_and(|current| Arc::ptr_eq(current, &self.op))
+            {
+                ops.remove(&self.op.key);
+            }
+        }
+        self.coordinator
+            .remove_cancel_if_same(&self.op.request_key, &self.op.cancel);
+        if !self.op.completed.load(Ordering::Acquire) {
+            self.op.cancel.cancel();
+            self.op.finish(Err(ExtensionError::Cancelled {
+                detail: "Episode lookup was cancelled".to_owned(),
+            }));
+        }
+    }
+}
+
 pub struct ExtensionManager {
     storage_root: RwLock<Option<PathBuf>>,
     state: Mutex<PersistedState>,
-    lifecycle_states: Mutex<HashMap<String, ExtensionLifecycleState>>,
+    registry_tracker: RwLock<RegistryTracker>,
     cache: Arc<ExtensionCache>,
     provider_snapshot: RwLock<Option<Vec<EnabledExtension>>>,
     provider_generation: AtomicU64,
-    availability_generation: AtomicU64,
-    availability_cache: Mutex<AvailabilityMemCache>,
-    active_episode_ops: Mutex<HashMap<AvailabilityKey, Arc<ActiveEpisodeOp>>>,
+    coordinator: Arc<DiscoveryCoordinator>,
     provider_snapshot_loader: Mutex<()>,
     network: Arc<ExtensionNetworkBridge>,
     storage: Arc<ExtensionStorage>,
     scheduler: Arc<PriorityScheduler>,
     runtime: Mutex<Option<Arc<ExtensionRuntimeHost>>>,
-    active_cancels: Mutex<HashMap<String, CancelHandle>>,
     allow_loopback_tests: bool,
     low_ram_device: AtomicBool,
     warmup_active: AtomicBool,
@@ -211,23 +461,31 @@ impl ExtensionManager {
         Ok(Self {
             storage_root: RwLock::new(None),
             state: Mutex::new(PersistedState::default()),
-            lifecycle_states: Mutex::new(HashMap::new()),
+            registry_tracker: RwLock::new(RegistryTracker::default()),
             cache: Arc::new(ExtensionCache::default()),
             provider_snapshot: RwLock::new(None),
             provider_generation: AtomicU64::new(0),
-            availability_generation: AtomicU64::new(0),
-            availability_cache: Mutex::new(AvailabilityMemCache::new()),
-            active_episode_ops: Mutex::new(HashMap::new()),
+            coordinator: Arc::new(DiscoveryCoordinator::new()),
             provider_snapshot_loader: Mutex::new(()),
             network,
             storage: Arc::new(ExtensionStorage::default()),
             scheduler: Arc::new(PriorityScheduler::new(2)),
             runtime: Mutex::new(None),
-            active_cancels: Mutex::new(HashMap::new()),
             allow_loopback_tests,
             low_ram_device: AtomicBool::new(false),
             warmup_active: AtomicBool::new(false),
         })
+    }
+
+    pub fn initialize_backend(
+        &self,
+        storage_dir: PathBuf,
+        cache_dir: PathBuf,
+        device_config: ExtensionDeviceConfig,
+    ) -> RegistryStatusSnapshot {
+        self.configure_device(device_config);
+        let _ = self.configure_dirs(storage_dir, cache_dir);
+        self.registry_status()
     }
 
     pub fn configure_dirs(
@@ -235,27 +493,87 @@ impl ExtensionManager {
         storage_dir: PathBuf,
         cache_dir: PathBuf,
     ) -> Result<(), ExtensionError> {
-        fs::create_dir_all(&storage_dir).map_err(|e| ExtensionError::Internal {
-            detail: format!("Failed creating extension storage dir: {e}"),
-        })?;
-        fs::create_dir_all(&cache_dir).map_err(|e| ExtensionError::Internal {
-            detail: format!("Failed creating extension cache dir: {e}"),
-        })?;
+        let _span = latency::span(Metric::RegistryInitUs);
+        {
+            let mut tracker = self
+                .registry_tracker
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            tracker.readiness = RegistryReadiness::Initializing;
+            tracker.init_error = None;
+            tracker.corrupted_detail = None;
+            tracker.missing_script_ids.clear();
+        }
+        if let Err(e) = fs::create_dir_all(&storage_dir) {
+            let detail = format!("Failed creating extension storage dir: {e}");
+            let mut tracker = self
+                .registry_tracker
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            tracker.readiness = RegistryReadiness::InitFailed;
+            tracker.init_error = Some(detail.clone());
+            return Err(ExtensionError::InitFailed { detail });
+        }
+        if let Err(e) = fs::create_dir_all(&cache_dir) {
+            let detail = format!("Failed creating extension cache dir: {e}");
+            let mut tracker = self
+                .registry_tracker
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            tracker.readiness = RegistryReadiness::InitFailed;
+            tracker.init_error = Some(detail.clone());
+            return Err(ExtensionError::InitFailed { detail });
+        }
         self.cache.configure_root(cache_dir);
         self.storage.configure_root(&storage_dir);
         let state_path = storage_dir.join(STATE_FILE);
         let loaded = if state_path.exists() {
-            fs::read_to_string(&state_path)
-                .ok()
-                .and_then(|s| serde_json::from_str::<PersistedState>(&s).ok())
-                .unwrap_or_default()
+            match fs::read_to_string(&state_path) {
+                Ok(raw) => match serde_json::from_str::<PersistedState>(&raw) {
+                    Ok(parsed) => parsed,
+                    Err(e) => {
+                        let detail = format!("Extension registry state.json is corrupted: {e}");
+                        {
+                            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                            *self.storage_root.write().unwrap_or_else(|e| e.into_inner()) =
+                                Some(storage_dir);
+                            *state = PersistedState::default();
+                        }
+                        self.invalidate_provider_snapshot();
+                        let mut tracker = self
+                            .registry_tracker
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner());
+                        tracker.readiness = RegistryReadiness::CorruptedRegistry;
+                        tracker.corrupted_detail = Some(detail.clone());
+                        return Err(ExtensionError::InitFailed { detail });
+                    }
+                },
+                Err(e) => {
+                    let detail = format!("Failed reading extension registry state.json: {e}");
+                    {
+                        *self.storage_root.write().unwrap_or_else(|e| e.into_inner()) =
+                            Some(storage_dir);
+                    }
+                    let mut tracker = self
+                        .registry_tracker
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner());
+                    tracker.readiness = RegistryReadiness::InitFailed;
+                    tracker.init_error = Some(detail.clone());
+                    return Err(ExtensionError::InitFailed { detail });
+                }
+            }
         } else {
             PersistedState::default()
         };
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        *self.storage_root.write().unwrap_or_else(|e| e.into_inner()) = Some(storage_dir);
-        *state = loaded;
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            *self.storage_root.write().unwrap_or_else(|e| e.into_inner()) = Some(storage_dir);
+            *state = loaded;
+        }
         self.invalidate_provider_snapshot();
+        self.refresh_registry_readiness();
         Ok(())
     }
 
@@ -318,7 +636,8 @@ impl ExtensionManager {
         self.scheduler.set_memory_pressure(level);
         if level >= 10 {
             self.cache.trim_memory();
-            self.availability_cache
+            self.coordinator
+                .availability_cache
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clear();
@@ -372,16 +691,26 @@ impl ExtensionManager {
     }
 
     pub fn availability_generation(&self) -> u64 {
-        self.availability_generation.load(Ordering::Acquire)
+        self.coordinator
+            .availability_generation
+            .load(Ordering::Acquire)
+    }
+
+    pub fn allocate_subscriber_id(&self) -> u64 {
+        self.coordinator.allocate_subscriber_id()
     }
 
     pub fn invalidate_episode_availability(&self) {
-        self.availability_generation.fetch_add(1, Ordering::AcqRel);
-        self.availability_cache
+        self.coordinator
+            .availability_generation
+            .fetch_add(1, Ordering::AcqRel);
+        self.coordinator
+            .availability_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         let ops: Vec<Arc<ActiveEpisodeOp>> = self
+            .coordinator
             .active_episode_ops
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -389,18 +718,148 @@ impl ExtensionManager {
             .map(|(_, op)| op)
             .collect();
         for op in ops {
+            op.superseded.store(true, Ordering::Release);
             op.cancel.cancel();
             self.cancel_request(&op.request_key);
         }
     }
 
     fn persist_state_locked(&self, state: &PersistedState) -> Result<(), ExtensionError> {
+        {
+            let tracker = self
+                .registry_tracker
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(ref detail) = tracker.corrupted_detail {
+                return Err(ExtensionError::InitFailed {
+                    detail: format!(
+                        "Refusing to overwrite corrupted registry state.json: {detail}"
+                    ),
+                });
+            }
+        }
         self.invalidate_provider_snapshot();
         let root = self.require_root()?;
         let raw = serde_json::to_vec_pretty(state).map_err(|e| ExtensionError::Internal {
             detail: format!("Failed serializing extension state: {e}"),
         })?;
-        atomic_write_json(&root.join(STATE_FILE), &raw)
+        atomic_write_json(&root.join(STATE_FILE), &raw)?;
+        drop(raw);
+        // Recompute readiness lazily after state changes without forcing script reads here.
+        let mut tracker = self
+            .registry_tracker
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let installed_count = state.installed.len();
+        let enabled_count = state
+            .installed
+            .values()
+            .filter(|r| r.enabled && r.trust_state == ExtensionTrustState::Trusted)
+            .count();
+        tracker.init_error = None;
+        tracker.missing_script_ids.clear();
+        tracker.readiness = if installed_count == 0 {
+            RegistryReadiness::NoExtensionsInstalled
+        } else if enabled_count == 0 {
+            RegistryReadiness::NoExtensionsEnabled
+        } else {
+            RegistryReadiness::Ready
+        };
+        Ok(())
+    }
+
+    fn refresh_registry_readiness(&self) {
+        let root = self
+            .storage_root
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let (installed_count, enabled_ids) = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let enabled: Vec<String> = guard
+                .installed
+                .values()
+                .filter(|r| r.enabled && r.trust_state == ExtensionTrustState::Trusted)
+                .map(|r| r.manifest.id.clone())
+                .collect();
+            (guard.installed.len(), enabled)
+        };
+        let mut missing = Vec::new();
+        if let Some(root) = root {
+            for id in &enabled_ids {
+                let path = active_script_path(&root, id);
+                if !path.is_file() || fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(true) {
+                    missing.push(id.clone());
+                }
+            }
+        }
+        missing.sort();
+        let mut tracker = self
+            .registry_tracker
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if tracker.corrupted_detail.is_some() {
+            tracker.readiness = RegistryReadiness::CorruptedRegistry;
+            return;
+        }
+        if tracker.init_error.is_some() {
+            tracker.readiness = RegistryReadiness::InitFailed;
+            return;
+        }
+        tracker.missing_script_ids = missing;
+        tracker.readiness = if installed_count == 0 {
+            RegistryReadiness::NoExtensionsInstalled
+        } else if enabled_ids.is_empty() {
+            RegistryReadiness::NoExtensionsEnabled
+        } else if tracker.missing_script_ids.len() == enabled_ids.len() {
+            RegistryReadiness::MissingScripts
+        } else {
+            RegistryReadiness::Ready
+        };
+    }
+
+    pub fn registry_status(&self) -> RegistryStatusSnapshot {
+        let (installed_count, enabled_count) = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let enabled = guard
+                .installed
+                .values()
+                .filter(|r| r.enabled && r.trust_state == ExtensionTrustState::Trusted)
+                .count();
+            (guard.installed.len() as u32, enabled as u32)
+        };
+        let tracker = self
+            .registry_tracker
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let missing = tracker.missing_script_ids.clone();
+        let healthy_enabled = enabled_count.saturating_sub(missing.len() as u32);
+        let detail = if let Some(ref d) = tracker.corrupted_detail {
+            Some(d.clone())
+        } else if let Some(ref d) = tracker.init_error {
+            Some(d.clone())
+        } else if !missing.is_empty() {
+            Some(format!(
+                "Missing or unreadable extension script(s): {}",
+                missing.join(", ")
+            ))
+        } else {
+            None
+        };
+        RegistryStatusSnapshot {
+            readiness: tracker.readiness,
+            sdk_version: STILL_SDK_VERSION.to_owned(),
+            registry_generation: self.provider_generation.load(Ordering::Acquire),
+            availability_generation: self
+                .coordinator
+                .availability_generation
+                .load(Ordering::Acquire),
+            installed_count,
+            enabled_count,
+            healthy_enabled_count: healthy_enabled,
+            missing_script_ids: missing,
+            detail,
+        }
     }
 
     pub fn registry_generation(&self) -> u64 {
@@ -413,10 +872,7 @@ impl ExtensionManager {
     }
 
     fn set_lifecycle_state(&self, ext_id: &str, state: ExtensionLifecycleState) {
-        self.lifecycle_states
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(ext_id.to_owned(), state);
+        self.coordinator.set_lifecycle_state(ext_id, state);
     }
 
     fn effective_lifecycle_state(&self, rec: &InstalledExtensionRecord) -> ExtensionLifecycleState {
@@ -426,7 +882,8 @@ impl ExtensionManager {
         if !rec.enabled {
             return ExtensionLifecycleState::Disabled;
         }
-        self.lifecycle_states
+        self.coordinator
+            .lifecycle_states
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&rec.manifest.id)
@@ -531,6 +988,7 @@ impl ExtensionManager {
         let registry_generation = self.provider_generation.load(Ordering::Acquire);
         let repositories = guard.repositories.clone();
         let lifecycle_map = self
+            .coordinator
             .lifecycle_states
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -597,9 +1055,11 @@ impl ExtensionManager {
         }
         drop(guard);
         let pool_stats = self.pool_stats();
+        let registry_status = self.registry_status();
         ExtensionStateSnapshot {
             sdk_version: STILL_SDK_VERSION.to_owned(),
             registry_generation,
+            registry_status,
             repositories,
             installed,
             available_entries,
@@ -1058,7 +1518,8 @@ impl ExtensionManager {
         self.storage.clear_extension(extension_id);
         self.cache.invalidate_extension(extension_id);
         self.network.reset_provider(extension_id);
-        self.lifecycle_states
+        self.coordinator
+            .lifecycle_states
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(extension_id);
@@ -1212,6 +1673,22 @@ impl ExtensionManager {
         &self,
         preferred_id: Option<&str>,
     ) -> Result<Vec<EnabledExtension>, ExtensionError> {
+        {
+            let tracker = self
+                .registry_tracker
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(ref detail) = tracker.corrupted_detail {
+                return Err(ExtensionError::InitFailed {
+                    detail: detail.clone(),
+                });
+            }
+            if let Some(ref detail) = tracker.init_error {
+                return Err(ExtensionError::InitFailed {
+                    detail: detail.clone(),
+                });
+            }
+        }
         let select = |providers: &[EnabledExtension]| {
             providers
                 .iter()
@@ -1241,12 +1718,13 @@ impl ExtensionManager {
                 return Ok(select(snapshot));
             }
             let _span = latency::span(Metric::ProviderSnapshotBuild);
-            let (root, generation, installed) = {
+            let (root, generation, installed_count, installed) = {
                 let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 let generation = self.provider_generation.load(Ordering::Acquire);
                 (
                     self.require_root()?,
                     generation,
+                    state.installed.len(),
                     state
                         .installed
                         .values()
@@ -1257,24 +1735,55 @@ impl ExtensionManager {
                         .collect::<Vec<_>>(),
                 )
             };
-            let loaded: Vec<_> = installed
-                .into_iter()
-                .filter_map(|record| {
-                    let script =
-                        fs::read_to_string(active_script_path(&root, &record.manifest.id)).ok()?;
-                    Some(EnabledExtension {
-                        manifest: record.manifest,
-                        script: script.into(),
-                        settings_json: record.settings_json,
-                        priority: record.priority,
-                    })
-                })
-                .collect();
+            let enabled_count = installed.len();
+            let mut loaded = Vec::with_capacity(enabled_count);
+            let mut missing_scripts = Vec::new();
+            for record in installed {
+                let path = active_script_path(&root, &record.manifest.id);
+                match fs::read_to_string(&path) {
+                    Ok(script) if !script.trim().is_empty() => {
+                        loaded.push(EnabledExtension {
+                            manifest: record.manifest,
+                            script: script.into(),
+                            settings_json: record.settings_json,
+                            priority: record.priority,
+                        });
+                    }
+                    Ok(_) | Err(_) => {
+                        missing_scripts.push(record.manifest.id);
+                    }
+                }
+            }
+            missing_scripts.sort();
             // Recheck under the same lock as state mutations: the files may have
             // been updated or rolled back while we were reading them.
             let _state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if self.provider_generation.load(Ordering::Acquire) != generation {
                 continue;
+            }
+            {
+                let mut tracker = self
+                    .registry_tracker
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                tracker.missing_script_ids = missing_scripts.clone();
+                tracker.readiness = if installed_count == 0 {
+                    RegistryReadiness::NoExtensionsInstalled
+                } else if enabled_count == 0 {
+                    RegistryReadiness::NoExtensionsEnabled
+                } else if loaded.is_empty() && !missing_scripts.is_empty() {
+                    RegistryReadiness::MissingScripts
+                } else {
+                    RegistryReadiness::Ready
+                };
+            }
+            if enabled_count > 0 && loaded.is_empty() && !missing_scripts.is_empty() {
+                return Err(ExtensionError::InitFailed {
+                    detail: format!(
+                        "Missing or unreadable extension script(s): {}",
+                        missing_scripts.join(", ")
+                    ),
+                });
             }
             let mut snapshot = self
                 .provider_snapshot
@@ -1308,6 +1817,7 @@ impl ExtensionManager {
         }
         let cancel = {
             let mut requests = self
+                .coordinator
                 .active_cancels
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
@@ -1319,17 +1829,17 @@ impl ExtensionManager {
             cancel
         };
         let _registration = DiscoveryCancellation {
-            requests: &self.active_cancels,
+            requests: &self.coordinator.active_cancels,
             key: WARMUP_KEY,
             handle: cancel.clone(),
         };
         let generation = self.provider_generation.load(Ordering::Acquire);
-        let Some(provider) =
-            self.load_enabled_providers(None)?
-                .into_iter()
-                .min_by(|left, right| {
-                    (left.priority, &left.manifest.id).cmp(&(right.priority, &right.manifest.id))
-                })
+        let Some(provider) = self
+            .load_enabled_providers(None)?
+            .into_iter()
+            .min_by(|left, right| {
+                (left.priority, &left.manifest.id).cmp(&(right.priority, &right.manifest.id))
+            })
         else {
             return Ok(false);
         };
@@ -1378,6 +1888,7 @@ impl ExtensionManager {
         let prefix = format!("{request_key}|");
         let handles: Vec<CancelHandle> = {
             let mut requests = self
+                .coordinator
                 .active_cancels
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
@@ -1396,10 +1907,78 @@ impl ExtensionManager {
         }
     }
 
+    pub fn cancel_discovery_handle(&self, request_key: &str, subscriber_id: u64) {
+        if subscriber_id > 0 {
+            let op = {
+                let ops = self
+                    .coordinator
+                    .active_episode_ops
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                ops.values()
+                    .find(|op| {
+                        op.subscribers
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .contains_key(&subscriber_id)
+                    })
+                    .cloned()
+            };
+            if let Some(op) = op {
+                self.coordinator.detach_subscriber(&op, subscriber_id);
+            } else {
+                // Record early cancel so a racing registration sees it immediately.
+                self.coordinator
+                    .early_cancelled
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(subscriber_id);
+                if let Some(notify) = self
+                    .coordinator
+                    .subscriber_cancels
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&subscriber_id)
+                {
+                    notify.notify_waiters();
+                }
+            }
+            return;
+        }
+        self.cancel_request(request_key);
+    }
+
+    pub fn promote_discovery_handle(&self, request_key: &str, subscriber_id: u64) {
+        if subscriber_id > 0 {
+            let op = {
+                let ops = self
+                    .coordinator
+                    .active_episode_ops
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                ops.values()
+                    .find(|op| {
+                        op.subscribers
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .contains_key(&subscriber_id)
+                    })
+                    .cloned()
+            };
+            if let Some(op) = op {
+                op.promote(&self.scheduler);
+                self.promote_request(&op.request_key);
+                return;
+            }
+        }
+        self.promote_episode_discovery(request_key);
+    }
+
     pub fn promote_request(&self, request_key: &str) {
         let prefix = format!("{request_key}|");
         let handles: Vec<CancelHandle> = {
             let active = self
+                .coordinator
                 .active_cancels
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
@@ -1420,6 +1999,7 @@ impl ExtensionManager {
     fn register_cancel(&self, request_key: &str) -> CancelHandle {
         let handle = CancelHandle::new();
         if let Some(prev) = self
+            .coordinator
             .active_cancels
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1480,7 +2060,7 @@ impl ExtensionManager {
                         (
                             cancel.clone(),
                             Some(DiscoveryCancellation {
-                                requests: &self.active_cancels,
+                                requests: &self.coordinator.active_cancels,
                                 key,
                                 handle: cancel,
                             }),
@@ -1495,13 +2075,7 @@ impl ExtensionManager {
                         && let Some(al_id) = query.anilist_id
                         && al_id > 0
                     {
-                        let map_key = crate::extensions::cache::ExtensionCacheKey::mapping(
-                            &provider.manifest.id,
-                            &provider.manifest.version,
-                            al_id,
-                            query.season,
-                            &provider.settings_json,
-                        );
+                        let map_key = mapping_key(&provider, &query);
                         self.cache.put(
                             crate::extensions::cache::CacheNamespace::Mappings,
                             &map_key,
@@ -1533,6 +2107,7 @@ impl ExtensionManager {
                     }
                     stage.store(2, Ordering::Release);
                     let prev_state = self
+                        .coordinator
                         .lifecycle_states
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -1680,7 +2255,7 @@ impl ExtensionManager {
     ) -> Result<DiscoveryResult, ExtensionError> {
         let cancel = self.register_cancel(request_key);
         let _registration = DiscoveryCancellation {
-            requests: &self.active_cancels,
+            requests: &self.coordinator.active_cancels,
             key: request_key,
             handle: cancel.clone(),
         };
@@ -2045,7 +2620,8 @@ impl ExtensionManager {
         }
         let key = (anilist_id, preferred_provider_id);
         let now = Instant::now();
-        self.availability_cache
+        self.coordinator
+            .availability_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get_display(&key, now)
@@ -2067,11 +2643,14 @@ impl ExtensionManager {
         let now = Instant::now();
         {
             let mut mem = self
+                .coordinator
                 .availability_cache
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if let Some((snap, freshness)) = mem.get_display(&key, now)
-                && (allow_stale || freshness == EpisodeCacheFreshness::Fresh || !snap.episodes.is_empty())
+                && (allow_stale
+                    || freshness == EpisodeCacheFreshness::Fresh
+                    || !snap.episodes.is_empty())
             {
                 return Some(snap);
             }
@@ -2096,7 +2675,10 @@ impl ExtensionManager {
             format: None,
             release_year: None,
         };
-        let op_gen = self.availability_generation.load(Ordering::Acquire);
+        let op_gen = self
+            .coordinator
+            .availability_generation
+            .load(Ordering::Acquire);
         for provider in &ranked {
             if let Some((matched, episodes, freshness)) =
                 cached_provider_episodes_with_freshness(
@@ -2162,6 +2744,7 @@ impl ExtensionManager {
     pub fn promote_episode_discovery(&self, request_key: &str) {
         let op = {
             let ops = self
+                .coordinator
                 .active_episode_ops
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
@@ -2170,27 +2753,64 @@ impl ExtensionManager {
                 .cloned()
         };
         if let Some(op) = op {
-            let _ = op.expand_tx.send(true);
-            latency::add(Metric::SpeculativePromoted, 1);
+            op.promote(&self.scheduler);
             self.promote_request(&op.request_key);
         } else {
             self.promote_request(request_key);
         }
     }
 
+    fn load_enabled_providers_snapshot_only(
+        &self,
+    ) -> Result<Option<Vec<EnabledExtension>>, ExtensionError> {
+        {
+            let tracker = self
+                .registry_tracker
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(ref detail) = tracker.corrupted_detail {
+                return Err(ExtensionError::InitFailed {
+                    detail: detail.clone(),
+                });
+            }
+            if let Some(ref detail) = tracker.init_error {
+                return Err(ExtensionError::InitFailed {
+                    detail: detail.clone(),
+                });
+            }
+        }
+        Ok(self
+            .provider_snapshot
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .cloned())
+    }
+
     pub async fn discover_episodes(
         &self,
         request: EpisodeDiscoveryRequest,
     ) -> Result<EpisodeDiscoverySnapshot, ExtensionError> {
-        if request.priority != TaskPriority::Low && !request.speculative {
+        let is_foreground = !request.speculative && request.priority != TaskPriority::Low;
+        if is_foreground {
             self.promote_warmup();
         }
         let anilist_id = request.query.anilist_id.unwrap_or(0);
         let key: AvailabilityKey = (anilist_id, request.preferred_provider_id.clone());
-        let op_gen = self.availability_generation.load(Ordering::Acquire);
+        let op_gen = self
+            .coordinator
+            .availability_generation
+            .load(Ordering::Acquire);
+        let subscriber_id = if request.subscriber_id > 0 {
+            request.subscriber_id
+        } else {
+            self.coordinator.allocate_subscriber_id()
+        };
 
+        // Check fast in-memory cache before registering an operation.
         if !request.force_refresh && anilist_id > 0 {
             let mut mem = self
+                .coordinator
                 .availability_cache
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
@@ -2199,182 +2819,444 @@ impl ExtensionManager {
             }
         }
 
-        // Coalesce equivalent in-flight lookups and promote/expand speculative runs when foreground joins.
-        let join_op = if anilist_id > 0 {
+        // Check registry readiness before launching work for unconfigured/corrupt state.
+        let pre_status = self.registry_status();
+        match pre_status.readiness {
+            RegistryReadiness::CorruptedRegistry
+            | RegistryReadiness::InitFailed
+            | RegistryReadiness::MissingScripts => {
+                return Err(ExtensionError::InitFailed {
+                    detail: pre_status
+                        .detail
+                        .unwrap_or_else(|| "Extension registry failed to initialize".to_owned()),
+                });
+            }
+            _ => {}
+        }
+
+        // Atomic single-flight lookup + registration in ONE critical section (zero I/O under lock).
+        let (op, is_leader) = {
             let mut ops = self
+                .coordinator
                 .active_episode_ops
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if let Some(existing) = ops.get(&key) {
+            if self
+                .coordinator
+                .early_cancelled
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take(subscriber_id)
+            {
+                return Err(ExtensionError::Cancelled {
+                    detail: "Episode lookup was cancelled before starting".to_owned(),
+                });
+            }
+
+            let can_coalesce = anilist_id > 0;
+            if can_coalesce && let Some(existing) = ops.get(&key) {
                 if !request.force_refresh || existing.force_refresh {
-                    let cloned = Arc::clone(existing);
-                    if !request.speculative && cloned.speculative {
-                        let _ = cloned.expand_tx.send(true);
-                        self.promote_request(&cloned.request_key);
+                    let joined = Arc::clone(existing);
+                    joined
+                        .subscribers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(subscriber_id, is_foreground);
+                    latency::add(Metric::SubscriberJoined, 1);
+                    if is_foreground && joined.speculative.load(Ordering::Acquire) {
+                        joined.promote(&self.scheduler);
                     }
-                    Some(cloned)
+                    (joined, false)
                 } else {
+                    // Explicit force_refresh supersedes an existing non-refresh operation.
                     if let Some(superseded) = ops.remove(&key) {
+                        superseded.superseded.store(true, Ordering::Release);
                         superseded.cancel.cancel();
-                        self.cancel_request(&superseded.request_key);
                     }
-                    None
+                    let op_id = self
+                        .coordinator
+                        .next_operation_id
+                        .fetch_add(1, Ordering::Relaxed);
+                    let unique_key = if request.request_key.is_empty() {
+                        format!("op:{op_id}:{anilist_id}")
+                    } else {
+                        format!("{}#op{op_id}", request.request_key)
+                    };
+                    let promoted = Arc::new(AtomicBool::new(is_foreground));
+                    let cancel = CancelHandle::new_in_group(Arc::clone(&promoted));
+                    let deadline = Arc::new(Mutex::new(Instant::now() + EPISODE_LOOKUP_BUDGET));
+                    let (expand_tx, _expand_rx) = tokio::sync::watch::channel(is_foreground);
+                    let (done_tx, done_rx) = tokio::sync::watch::channel(None);
+                    let mut subs = HashMap::new();
+                    subs.insert(subscriber_id, is_foreground);
+                    let new_op = Arc::new(ActiveEpisodeOp {
+                        key: key.clone(),
+                        request_key: unique_key.clone(),
+                        speculative: AtomicBool::new(!is_foreground),
+                        force_refresh: request.force_refresh,
+                        promoted,
+                        deadline,
+                        cancel: cancel.clone(),
+                        expand_tx,
+                        done_tx: Mutex::new(Some(done_tx)),
+                        done_rx,
+                        subscribers: Mutex::new(subs),
+                        completed: AtomicBool::new(false),
+                        superseded: AtomicBool::new(false),
+                        op_gen,
+                    });
+                    self.coordinator
+                        .active_cancels
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(unique_key, cancel);
+                    ops.insert(key.clone(), Arc::clone(&new_op));
+                    (new_op, true)
                 }
             } else {
-                None
+                let op_id = self
+                    .coordinator
+                    .next_operation_id
+                    .fetch_add(1, Ordering::Relaxed);
+                let unique_key = if request.request_key.is_empty() {
+                    format!("op:{op_id}:{anilist_id}")
+                } else {
+                    format!("{}#op{op_id}", request.request_key)
+                };
+                let promoted = Arc::new(AtomicBool::new(is_foreground));
+                let cancel = CancelHandle::new_in_group(Arc::clone(&promoted));
+                let deadline = Arc::new(Mutex::new(Instant::now() + EPISODE_LOOKUP_BUDGET));
+                let (expand_tx, _expand_rx) = tokio::sync::watch::channel(is_foreground);
+                let (done_tx, done_rx) = tokio::sync::watch::channel(None);
+                let mut subs = HashMap::new();
+                subs.insert(subscriber_id, is_foreground);
+                let new_op = Arc::new(ActiveEpisodeOp {
+                    key: key.clone(),
+                    request_key: unique_key.clone(),
+                    speculative: AtomicBool::new(!is_foreground),
+                    force_refresh: request.force_refresh,
+                    promoted,
+                    deadline,
+                    cancel: cancel.clone(),
+                    expand_tx,
+                    done_tx: Mutex::new(Some(done_tx)),
+                    done_rx,
+                    subscribers: Mutex::new(subs),
+                    completed: AtomicBool::new(false),
+                    superseded: AtomicBool::new(false),
+                    op_gen,
+                });
+                self.coordinator
+                    .active_cancels
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(unique_key, cancel);
+                if can_coalesce {
+                    ops.insert(key.clone(), Arc::clone(&new_op));
+                }
+                (new_op, true)
             }
-        } else {
-            None
         };
 
-        if let Some(op) = join_op {
-            let mut done_rx = op.done_rx.clone();
-            loop {
-                if let Some(snap) = done_rx.borrow().clone() {
-                    return Ok(snap);
-                }
-                if done_rx.changed().await.is_err() {
-                    return Err(ExtensionError::Cancelled {
-                        detail: "Coalesced episode lookup was cancelled".to_owned(),
+        let sub_cancel_notify = self.coordinator.register_subscriber_cancel(subscriber_id);
+        let mut sub_guard = SubscriberGuard {
+            coordinator: Arc::clone(&self.coordinator),
+            op: Arc::clone(&op),
+            subscriber_id,
+            active: true,
+        };
+
+        if is_leader {
+            let expand_rx = op.expand_tx.subscribe();
+            let op_task = Arc::clone(&op);
+            let coordinator = Arc::clone(&self.coordinator);
+            let cache = Arc::clone(&self.cache);
+            let network = Arc::clone(&self.network);
+            let scheduler = Arc::clone(&self.scheduler);
+            let runtime = self.ensure_runtime();
+            let preloaded_providers = self.load_enabled_providers_snapshot_only();
+            let pinned_matches = if anilist_id > 0 {
+                let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .pinned_matches
+                    .iter()
+                    .filter_map(|(pk, m)| {
+                        let suffix = format!(":al={anilist_id}:s={}", request.query.season.unwrap_or(0));
+                        pk.strip_prefix("pin:")
+                            .and_then(|rest| rest.strip_suffix(&suffix))
+                            .map(|pid| (pid.to_owned(), m.clone()))
+                    })
+                    .collect()
+            } else {
+                HashMap::new()
+            };
+            let storage_root = self
+                .storage_root
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let installed_for_load = if matches!(preloaded_providers, Ok(None)) {
+                let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                Some((
+                    self.provider_generation.load(Ordering::Acquire),
+                    guard.installed.len(),
+                    guard
+                        .installed
+                        .values()
+                        .filter(|r| r.enabled && r.trust_state == ExtensionTrustState::Trusted)
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                ))
+            } else {
+                None
+            };
+            let trace_id = request.trace_id;
+            let req_for_task = EpisodeDiscoveryRequest {
+                request_key: op_task.request_key.clone(),
+                ..request
+            };
+
+            // Spawn the shared operation on its own task so cancelling or dropping
+            // the leader subscriber never cancels the operation for remaining subscribers.
+            let task_handle = tokio::spawn(latency::measure(
+                trace_id,
+                "episodes-discovery-op",
+                async move {
+                    let _cleanup = LeaderCleanupGuard {
+                        coordinator: Arc::clone(&coordinator),
+                        op: Arc::clone(&op_task),
+                    };
+
+                    // Resolve providers within the operation's coordinated deadline (never blocking Tokio worker).
+                    let providers = match preloaded_providers {
+                        Err(err) => {
+                            op_task.finish(Err(err));
+                            return;
+                        }
+                        Ok(Some(cached)) => cached,
+                        Ok(None) => {
+                            let Some((_gen, installed_count, installed)) = installed_for_load
+                            else {
+                                op_task.finish(Err(ExtensionError::InitFailed {
+                                    detail: "Extension provider snapshot unavailable".to_owned(),
+                                }));
+                                return;
+                            };
+                            let Some(root) = storage_root else {
+                                op_task.finish(Err(ExtensionError::InitFailed {
+                                    detail: "Extension storage directories are not configured"
+                                        .to_owned(),
+                                }));
+                                return;
+                            };
+                            let dl = *op_task.deadline.lock().unwrap_or_else(|e| e.into_inner());
+                            let remaining = dl.saturating_duration_since(Instant::now());
+                            if remaining.is_zero() {
+                                latency::add(Metric::TimeoutRuntime, 1);
+                                op_task.finish(Err(ExtensionError::Timeout {
+                                    detail: "Episode lookup timed out (stage=provider-snapshot)"
+                                        .to_owned(),
+                                }));
+                                return;
+                            }
+                            let load_res = tokio::time::timeout(
+                                remaining,
+                                tokio::task::spawn_blocking(move || {
+                                    let _span = latency::span(Metric::ProviderSnapshotBuild);
+                                    let enabled_count = installed.len();
+                                    let mut loaded = Vec::with_capacity(enabled_count);
+                                    let mut missing = Vec::new();
+                                    for record in installed {
+                                        let path = active_script_path(&root, &record.manifest.id);
+                                        match fs::read_to_string(&path) {
+                                            Ok(script) if !script.trim().is_empty() => {
+                                                loaded.push(EnabledExtension {
+                                                    manifest: record.manifest,
+                                                    script: script.into(),
+                                                    settings_json: record.settings_json,
+                                                    priority: record.priority,
+                                                });
+                                            }
+                                            Ok(_) | Err(_) => {
+                                                missing.push(record.manifest.id);
+                                            }
+                                        }
+                                    }
+                                    missing.sort();
+                                    (installed_count, enabled_count, loaded, missing)
+                                }),
+                            )
+                            .await;
+                            match load_res {
+                                Ok(Ok((_inst_cnt, en_cnt, loaded, missing))) => {
+                                    if en_cnt > 0 && loaded.is_empty() && !missing.is_empty() {
+                                        op_task.finish(Err(ExtensionError::InitFailed {
+                                            detail: format!(
+                                                "Missing or unreadable extension script(s): {}",
+                                                missing.join(", ")
+                                            ),
+                                        }));
+                                        return;
+                                    }
+                                    loaded
+                                }
+                                Ok(Err(join_err)) => {
+                                    op_task.finish(Err(ExtensionError::Internal {
+                                        detail: format!("Provider snapshot load failed: {join_err}"),
+                                    }));
+                                    return;
+                                }
+                                Err(_) => {
+                                    latency::add(Metric::TimeoutRuntime, 1);
+                                    op_task.finish(Err(ExtensionError::Timeout {
+                                        detail: "Episode lookup timed out (stage=provider-snapshot)"
+                                            .to_owned(),
+                                    }));
+                                    return;
+                                }
+                            }
+                        }
+                    };
+
+                    let coord_reg = Arc::clone(&coordinator);
+                    let coord_clr = Arc::clone(&coordinator);
+                    let coord_ready = Arc::clone(&coordinator);
+                    let coord_fail = Arc::clone(&coordinator);
+                    let force_refresh = op_task.force_refresh;
+                    let snapshot = cache
+                        .track_generation(discover_episodes_concurrently(
+                            req_for_task,
+                            providers,
+                            op_task.op_gen,
+                            Arc::clone(&op_task.deadline),
+                            Arc::clone(&op_task.promoted),
+                            runtime,
+                            Arc::clone(&cache),
+                            network,
+                            scheduler,
+                            op_task.cancel.clone(),
+                            Some(expand_rx),
+                            pinned_matches,
+                            move |per_key, handle| {
+                                coord_reg
+                                    .active_cancels
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .insert(per_key.to_owned(), handle);
+                            },
+                            move |per_key, handle| {
+                                coord_clr.remove_cancel_if_same(per_key, handle);
+                            },
+                            move |provider_id| {
+                                coord_ready
+                                    .set_lifecycle_state(provider_id, ExtensionLifecycleState::Ready);
+                            },
+                            move |provider_id, err| {
+                                if matches!(
+                                    err,
+                                    ExtensionError::InitFailed { .. }
+                                        | ExtensionError::IncompatibleSdk { .. }
+                                        | ExtensionError::InvalidManifest { .. }
+                                        | ExtensionError::MemoryLimit { .. }
+                                        | ExtensionError::IntegrityMismatch { .. }
+                                ) {
+                                    latency::add(Metric::ProviderFailure, 1);
+                                    coord_fail.set_lifecycle_state(
+                                        provider_id,
+                                        ExtensionLifecycleState::Failed,
+                                    );
+                                }
+                            },
+                        ))
+                        .await;
+
+                    // Remove from active_episode_ops before publishing to cache & waking waiters.
+                    {
+                        let mut ops = coordinator
+                            .active_episode_ops
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if ops
+                            .get(&op_task.key)
+                            .is_some_and(|cur| Arc::ptr_eq(cur, &op_task))
+                        {
+                            ops.remove(&op_task.key);
+                        }
+                    }
+
+                    let current_gen = coordinator
+                        .availability_generation
+                        .load(Ordering::Acquire);
+                    let still_speculative = op_task.speculative.load(Ordering::Acquire);
+                    let superseded = op_task.superseded.load(Ordering::Acquire);
+                    let cacheable = !snapshot.cancelled
+                        && !superseded
+                        && snapshot.status != EpisodeAvailabilityStatus::RetryableError
+                        && !snapshot.is_initializing
+                        && snapshot.has_enabled_extensions
+                        && snapshot.error_kind.is_none()
+                        && !(still_speculative && snapshot.episodes.is_empty())
+                        && current_gen == op_task.op_gen;
+
+                    if cacheable && anilist_id > 0 {
+                        let mut mem = coordinator
+                            .availability_cache
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        // Transactional: never overwrite a cached episode list with an empty
+                        // response from a refresh attempt.
+                        let existing_has_eps = mem
+                            .entries
+                            .get(&op_task.key)
+                            .is_some_and(|e| !e.snapshot.episodes.is_empty());
+                        if !(force_refresh && existing_has_eps && snapshot.episodes.is_empty()) {
+                            mem.insert(op_task.key.clone(), snapshot.clone(), Instant::now());
+                        }
+                    }
+
+                    let _ = op_task.subscriber_count(); // keep observable before finish
+                    op_task.finish(Ok(snapshot));
+                },
+            ));
+            drop(task_handle);
+        }
+
+        // Wait as a subscriber: supports immediate per-subscriber cancellation
+        // without aborting the shared operation for other subscribers.
+        let mut done_rx = op.done_rx.clone();
+        let outcome = loop {
+            if let Some(res) = done_rx.borrow().clone() {
+                break res;
+            }
+            let cancelled_fut = std::pin::pin!(sub_cancel_notify.notified());
+            if !op
+                .subscribers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&subscriber_id)
+            {
+                break Err(ExtensionError::Cancelled {
+                    detail: "Episode lookup cancelled for subscriber".to_owned(),
+                });
+            }
+            let changed_fut = std::pin::pin!(done_rx.changed());
+            match futures_util::future::select(cancelled_fut, changed_fut).await {
+                futures_util::future::Either::Left(_) => {
+                    break Err(ExtensionError::Cancelled {
+                        detail: "Episode lookup cancelled for subscriber".to_owned(),
                     });
                 }
+                futures_util::future::Either::Right((Err(_), _)) => {
+                    break Err(ExtensionError::Cancelled {
+                        detail: "Episode lookup was cancelled".to_owned(),
+                    });
+                }
+                futures_util::future::Either::Right((Ok(()), _)) => continue,
             }
-        }
-
-        let providers = self.load_enabled_providers(None)?;
-        let deadline = Instant::now() + EPISODE_LOOKUP_BUDGET;
-        let op_cancel = self.register_cancel(&request.request_key);
-        let (expand_tx, expand_rx) = tokio::sync::watch::channel(!request.speculative);
-        let (done_tx, done_rx) = tokio::sync::watch::channel(None);
-        let op = Arc::new(ActiveEpisodeOp {
-            request_key: request.request_key.clone(),
-            speculative: request.speculative,
-            force_refresh: request.force_refresh,
-            cancel: op_cancel.clone(),
-            expand_tx,
-            done_rx,
-        });
-        if anilist_id > 0 {
-            self.active_episode_ops
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(key.clone(), Arc::clone(&op));
-        }
-
-        let pinned_matches = if anilist_id > 0 {
-            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            providers
-                .iter()
-                .filter_map(|p| {
-                    let pk = pin_key(&p.manifest.id, anilist_id, request.query.season);
-                    guard
-                        .pinned_matches
-                        .get(&pk)
-                        .cloned()
-                        .map(|m| (p.manifest.id.clone(), m))
-                })
-                .collect()
-        } else {
-            HashMap::new()
         };
-
-        let request_key_for_cleanup = request.request_key.clone();
-        let force_refresh = request.force_refresh;
-        let speculative = request.speculative;
-        let runtime = self.ensure_runtime();
-        let snapshot = self
-            .cache
-            .track_generation(discover_episodes_concurrently(
-                request,
-                providers,
-                op_gen,
-                deadline,
-                runtime,
-                Arc::clone(&self.cache),
-                Arc::clone(&self.network),
-                Arc::clone(&self.scheduler),
-                op_cancel.clone(),
-                Some(expand_rx),
-                pinned_matches,
-                |per_key, handle| {
-                    self.active_cancels
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(per_key.to_owned(), handle);
-                },
-                |per_key| {
-                    self.active_cancels
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(per_key);
-                },
-                |provider_id| {
-                    self.set_lifecycle_state(provider_id, ExtensionLifecycleState::Ready);
-                },
-                |provider_id, err| {
-                    if matches!(
-                        err,
-                        ExtensionError::InitFailed { .. }
-                            | ExtensionError::IncompatibleSdk { .. }
-                            | ExtensionError::InvalidManifest { .. }
-                            | ExtensionError::MemoryLimit { .. }
-                            | ExtensionError::IntegrityMismatch { .. }
-                    ) {
-                        latency::add(Metric::ProviderFailure, 1);
-                        self.set_lifecycle_state(provider_id, ExtensionLifecycleState::Failed);
-                    }
-                },
-            ))
-            .await;
-
-        // Clean up active registration and cancel handle.
-        {
-            let mut ops = self
-                .active_episode_ops
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if ops
-                .get(&key)
-                .is_some_and(|current| Arc::ptr_eq(current, &op))
-            {
-                ops.remove(&key);
-            }
-        }
-        {
-            let mut cancels = self
-                .active_cancels
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if cancels
-                .get(&request_key_for_cleanup)
-                .is_some_and(|h| h.is_same_request(&op_cancel))
-            {
-                cancels.remove(&request_key_for_cleanup);
-            }
-        }
-
-        let current_gen = self.availability_generation.load(Ordering::Acquire);
-        let cacheable = !snapshot.cancelled
-            && snapshot.status != EpisodeAvailabilityStatus::RetryableError
-            && !snapshot.is_initializing
-            && snapshot.has_enabled_extensions
-            && snapshot.error_kind.is_none()
-            && !(speculative && snapshot.episodes.is_empty())
-            && current_gen == op_gen;
-        if cacheable && anilist_id > 0 {
-            self.availability_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(key, snapshot.clone(), Instant::now());
-        } else if force_refresh && cacheable && anilist_id > 0 {
-            self.availability_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&key);
-        }
-
-        let _ = done_tx.send(Some(snapshot.clone()));
-        Ok(snapshot)
+        sub_guard.active = true;
+        drop(sub_guard);
+        outcome
     }
 
     pub fn clear_cache(&self) {

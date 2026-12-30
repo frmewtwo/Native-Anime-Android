@@ -3416,7 +3416,7 @@ private fun DetailsScreen(
                             item("episodes-error", contentType = "status") {
                                 Box(Modifier.padding(horizontal = 20.dp)) {
                                     StillStatusCard(
-                                        title = "Could not load episodes",
+                                        title = availability.errorTitle ?: "Could not load episodes",
                                         subtitle = availability.statusMessage,
                                         actionLabel = "Retry",
                                         onAction = { providerRetry++ },

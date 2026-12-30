@@ -491,10 +491,36 @@ pub struct RuntimeTestStats {
     pub source_count: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, uniffi::Enum)]
+pub enum RegistryReadiness {
+    Uninitialized,
+    Initializing,
+    Ready,
+    NoExtensionsInstalled,
+    NoExtensionsEnabled,
+    CorruptedRegistry,
+    MissingScripts,
+    InitFailed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct RegistryStatusSnapshot {
+    pub readiness: RegistryReadiness,
+    pub sdk_version: String,
+    pub registry_generation: u64,
+    pub availability_generation: u64,
+    pub installed_count: u32,
+    pub enabled_count: u32,
+    pub healthy_enabled_count: u32,
+    pub missing_script_ids: Vec<String>,
+    pub detail: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct ExtensionStateSnapshot {
     pub sdk_version: String,
     pub registry_generation: u64,
+    pub registry_status: RegistryStatusSnapshot,
     pub repositories: Vec<RepositoryRecord>,
     pub installed: Vec<InstalledExtensionRecord>,
     pub available_entries: Vec<AvailableExtensionRecord>,
@@ -535,6 +561,8 @@ pub struct EpisodeDiscoveryRequest {
     pub priority: TaskPriority,
     #[serde(default)]
     pub trace_id: u64,
+    #[serde(default)]
+    pub subscriber_id: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]

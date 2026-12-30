@@ -39,9 +39,14 @@ pub enum Metric {
     SpeculativePromoted,
     CancelledCount,
     ProviderFailure,
+    DnsLookupUs,
+    RegistryInitUs,
+    SubscriberJoined,
+    SubscriberDetached,
+    DeadlineExtended,
 }
 
-const LABELS: [&str; 31] = [
+const LABELS: [&str; 36] = [
     "queueUs",
     "quickJsColdUs",
     "quickJsWarmUs",
@@ -73,6 +78,11 @@ const LABELS: [&str; 31] = [
     "speculativePromoted",
     "cancelled",
     "providerFailure",
+    "dnsLookupUs",
+    "registryInitUs",
+    "subscriberJoined",
+    "subscriberDetached",
+    "deadlineExtended",
 ];
 
 pub struct ProviderTrace {
@@ -96,7 +106,7 @@ pub async fn measure<T>(id: u64, operation: &'static str, future: impl Future<Ou
         operation,
         provider_id: Mutex::new(None),
         outcome: Mutex::new(None),
-        metrics: Default::default(),
+        metrics: std::array::from_fn(|_| AtomicU64::new(0)),
     });
     {
         let mut recent = RECENT

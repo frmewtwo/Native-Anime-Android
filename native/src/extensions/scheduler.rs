@@ -43,6 +43,7 @@ pub fn effective_worker_limit(
 pub struct CancelHandle {
     flag: Arc<AtomicBool>,
     promoted: Arc<AtomicBool>,
+    group_promoted: Arc<AtomicBool>,
     changed: Arc<Notify>,
 }
 
@@ -57,6 +58,16 @@ impl CancelHandle {
         Self {
             flag: Arc::new(AtomicBool::new(false)),
             promoted: Arc::new(AtomicBool::new(false)),
+            group_promoted: Arc::new(AtomicBool::new(false)),
+            changed: Arc::new(Notify::new()),
+        }
+    }
+
+    pub fn new_in_group(group_promoted: Arc<AtomicBool>) -> Self {
+        Self {
+            flag: Arc::new(AtomicBool::new(false)),
+            promoted: Arc::new(AtomicBool::new(false)),
+            group_promoted,
             changed: Arc::new(Notify::new()),
         }
     }
@@ -68,6 +79,14 @@ impl CancelHandle {
 
     pub fn is_cancelled(&self) -> bool {
         self.flag.load(Ordering::Acquire)
+    }
+
+    pub fn is_promoted(&self) -> bool {
+        self.promoted.load(Ordering::Acquire) || self.group_promoted.load(Ordering::Acquire)
+    }
+
+    pub fn is_same_group(&self, group_promoted: &Arc<AtomicBool>) -> bool {
+        Arc::ptr_eq(&self.group_promoted, group_promoted)
     }
 
     pub async fn cancelled(&self) {
@@ -286,7 +305,7 @@ impl PriorityScheduler {
                 });
             }
             let (tx, rx) = oneshot::channel();
-            let effective_priority = if cancel.promoted.load(Ordering::Acquire) {
+            let effective_priority = if cancel.is_promoted() {
                 TaskPriority::Critical
             } else {
                 priority
@@ -315,6 +334,26 @@ impl PriorityScheduler {
             let queued = std::mem::take(&mut state.queues[rank]);
             for entry in queued {
                 let target = if entry.cancel.is_same_request(cancel) {
+                    critical
+                } else {
+                    rank
+                };
+                state.queues[target].push_back(entry);
+            }
+        }
+        self.dispatch_locked(&mut state);
+    }
+
+    pub fn promote_group(self: &Arc<Self>, group_promoted: &Arc<AtomicBool>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        group_promoted.store(true, Ordering::Release);
+        let critical = TaskPriority::Critical.rank() as usize;
+        for rank in (critical + 1)..state.queues.len() {
+            let queued = std::mem::take(&mut state.queues[rank]);
+            for entry in queued {
+                let target = if entry.cancel.is_same_group(group_promoted)
+                    || entry.cancel.is_promoted()
+                {
                     critical
                 } else {
                     rank

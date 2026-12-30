@@ -289,9 +289,34 @@ pub async fn load_provider_episodes(
     per_provider_timeout: Duration,
     force_refresh: bool,
 ) -> Result<(AnimeMatch, Vec<ExtensionEpisode>), ExtensionError> {
-    let deadline = Instant::now() + per_provider_timeout;
+    let deadline = Arc::new(std::sync::Mutex::new(Instant::now() + per_provider_timeout));
+    load_provider_episodes_with_deadline(
+        provider,
+        query,
+        runtime,
+        cache,
+        permit,
+        cancel,
+        deadline,
+        force_refresh,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn load_provider_episodes_with_deadline(
+    provider: &EnabledExtension,
+    query: &AnimeQuery,
+    runtime: &ExtensionRuntimeHost,
+    cache: &ExtensionCache,
+    permit: &WorkerPermit,
+    cancel: CancelHandle,
+    deadline: Arc<std::sync::Mutex<Instant>>,
+    force_refresh: bool,
+) -> Result<(AnimeMatch, Vec<ExtensionEpisode>), ExtensionError> {
+    let current_deadline = || *deadline.lock().unwrap_or_else(|e| e.into_inner());
     let remaining_for = |stage: &str| -> Result<Duration, ExtensionError> {
-        let left = deadline.saturating_duration_since(Instant::now());
+        let left = current_deadline().saturating_duration_since(Instant::now());
         if left.is_zero() {
             latency::add(Metric::TimeoutRuntime, 1);
             return Err(ExtensionError::Timeout {
@@ -303,20 +328,24 @@ pub async fn load_provider_episodes(
     let al_id = query.anilist_id.unwrap_or(0);
     let map_key = mapping_key(provider, query);
     let missing_key = format!("{map_key}:missing");
+    // Preserve previous valid cached mapping/episodes across refresh until the
+    // replacement is validated and non-empty (transactional refresh).
+    let previous_mapping = cached_mapping(provider, query, cache);
     if force_refresh && al_id > 0 {
-        cache.invalidate_episode_references(&provider.manifest.id, Some(al_id));
-        cache.invalidate_episode_streams(provider, al_id);
-        if let Some(previous) = cached_mapping(provider, query, cache) {
-            cache.remove(CacheNamespace::Episodes, &episodes_key(provider, &previous));
-        }
-        cache.remove(CacheNamespace::Mappings, &map_key);
         cache.remove(CacheNamespace::Mappings, &missing_key);
     }
-    let resolved_match = if let Some(hit) = cached_mapping(provider, query, cache) {
+
+    let mut pending_new_mapping: Option<AnimeMatch> = None;
+    let resolved_match = if !force_refresh
+        && let Some(hit) = previous_mapping.clone()
+    {
         latency::add(Metric::MappingHit, 1);
         hit
     } else {
-        if al_id > 0 && cache.get::<bool>(CacheNamespace::Mappings, &missing_key) == Some(true) {
+        if !force_refresh
+            && al_id > 0
+            && cache.get::<bool>(CacheNamespace::Mappings, &missing_key) == Some(true)
+        {
             return Err(ExtensionError::AnimeNotFound {
                 detail: "Provider has no exact anime match".to_owned(),
             });
@@ -349,13 +378,15 @@ pub async fn load_provider_episodes(
                 }
                 other => other,
             })?;
+        // Malformed JSON is a transient/provider error, never a verified absence.
         let matched: Option<AnimeMatch> =
-            serde_json::from_str(&raw).map_err(|_| ExtensionError::AnimeNotFound {
-                detail: format!("{} returned invalid anime match", provider.manifest.name),
+            serde_json::from_str(&raw).map_err(|_| ExtensionError::ProviderUnavailable {
+                detail: format!("{} returned invalid anime match payload", provider.manifest.name),
             })?;
         let Some(matched) = matched else {
-            if al_id > 0 {
-                // Memory-only negative sentinel: never persist transient absence to disk.
+            if al_id > 0 && !force_refresh && previous_mapping.is_none() {
+                // Memory-only negative sentinel: only written when the provider
+                // explicitly returned `null` without error and no valid cache exists.
                 cache.put_memory_only(
                     CacheNamespace::Mappings,
                     &missing_key,
@@ -378,15 +409,22 @@ pub async fn load_provider_episodes(
             });
         }
         if al_id > 0 {
-            cache.put_with_stale(
-                CacheNamespace::Mappings,
-                &map_key,
-                &provider.manifest.id,
-                &provider.manifest.version,
-                &matched,
-                MAPPING_TTL,
-                MAPPING_STALE_GRACE,
-            );
+            if force_refresh {
+                // Defer committing the new mapping until getEpisodes succeeds with
+                // a valid non-empty catalog so a failed refresh preserves old data.
+                pending_new_mapping = Some(matched.clone());
+            } else {
+                cache.remove(CacheNamespace::Mappings, &missing_key);
+                cache.put_with_stale(
+                    CacheNamespace::Mappings,
+                    &map_key,
+                    &provider.manifest.id,
+                    &provider.manifest.version,
+                    &matched,
+                    MAPPING_TTL,
+                    MAPPING_STALE_GRACE,
+                );
+            }
         }
         matched
     };
@@ -425,10 +463,35 @@ pub async fn load_provider_episodes(
                     other => other,
                 })?;
             let list: Vec<ExtensionEpisode> =
-                serde_json::from_str(&raw).map_err(|_| ExtensionError::EpisodeUnavailable {
-                    detail: format!("{} returned invalid episode list", provider.manifest.name),
+                serde_json::from_str(&raw).map_err(|_| ExtensionError::ProviderUnavailable {
+                    detail: format!(
+                        "{} returned invalid episode list payload",
+                        provider.manifest.name
+                    ),
                 })?;
             if !list.is_empty() {
+                if al_id > 0 && force_refresh {
+                    // Transactionally commit validated replacement before retiring old keys.
+                    cache.invalidate_episode_references(&provider.manifest.id, Some(al_id));
+                    cache.invalidate_episode_streams(provider, al_id);
+                    if let Some(prev) = previous_mapping.as_ref()
+                        && prev.provider_anime_id != resolved_match.provider_anime_id
+                    {
+                        cache.remove(CacheNamespace::Episodes, &episodes_key(provider, prev));
+                    }
+                    cache.remove(CacheNamespace::Mappings, &missing_key);
+                    if let Some(ref new_map) = pending_new_mapping {
+                        cache.put_with_stale(
+                            CacheNamespace::Mappings,
+                            &map_key,
+                            &provider.manifest.id,
+                            &provider.manifest.version,
+                            new_map,
+                            MAPPING_TTL,
+                            MAPPING_STALE_GRACE,
+                        );
+                    }
+                }
                 cache.put_with_stale(
                     CacheNamespace::Episodes,
                     &ep_key,
@@ -438,8 +501,9 @@ pub async fn load_provider_episodes(
                     EPISODE_TTL,
                     EPISODE_STALE_GRACE,
                 );
-            } else {
-                // Avoid long-lived disk caching of empty episode lists.
+            } else if !force_refresh && previous_mapping.is_none() {
+                // Avoid long-lived disk caching of empty episode lists, and never
+                // overwrite valid cached episodes during a failed/empty refresh.
                 cache.put_memory_only(
                     CacheNamespace::Episodes,
                     &ep_key,
@@ -1060,12 +1124,26 @@ impl Drop for CancelHandlesGuard {
     }
 }
 
+struct ProviderCancelGuard<F: Fn(&str, &CancelHandle)> {
+    per_key: String,
+    handle: CancelHandle,
+    clear: Arc<F>,
+}
+
+impl<F: Fn(&str, &CancelHandle)> Drop for ProviderCancelGuard<F> {
+    fn drop(&mut self) {
+        self.handle.cancel();
+        (self.clear)(&self.per_key, &self.handle);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn discover_episodes_concurrently(
     request: EpisodeDiscoveryRequest,
     providers: Vec<EnabledExtension>,
     operation_generation: u64,
-    deadline: Instant,
+    deadline: Arc<std::sync::Mutex<Instant>>,
+    promoted: Arc<std::sync::atomic::AtomicBool>,
     runtime: Arc<ExtensionRuntimeHost>,
     cache: Arc<ExtensionCache>,
     network: Arc<ExtensionNetworkBridge>,
@@ -1073,8 +1151,8 @@ pub async fn discover_episodes_concurrently(
     op_cancel: CancelHandle,
     mut expand_rx: Option<tokio::sync::watch::Receiver<bool>>,
     pinned_matches: std::collections::HashMap<String, AnimeMatch>,
-    register_provider_cancel: impl Fn(&str, CancelHandle),
-    clear_provider_cancel: impl Fn(&str),
+    register_provider_cancel: impl Fn(&str, CancelHandle) + Send + Sync + 'static,
+    clear_provider_cancel: impl Fn(&str, &CancelHandle) + Send + Sync + 'static,
     on_provider_ready: impl Fn(&str),
     on_provider_failed: impl Fn(&str, &ExtensionError),
 ) -> EpisodeDiscoverySnapshot {
@@ -1085,6 +1163,7 @@ pub async fn discover_episodes_concurrently(
         .as_deref()
         .map(|s| s.trim().to_ascii_uppercase())
         .unwrap_or_default();
+    let clear_cb = Arc::new(clear_provider_cancel);
 
     let empty_base = |status: EpisodeAvailabilityStatus, message: String, has_ext: bool| {
         EpisodeDiscoverySnapshot {
@@ -1207,40 +1286,51 @@ pub async fn discover_episodes_concurrently(
         }
     }
 
-    let (initial_providers, mut pending_extras): (Vec<_>, Vec<_>) =
-        if request.speculative && expand_rx.as_ref().is_some_and(|rx| !*rx.borrow()) && ranked.len() > 1 {
-            let mut iter = ranked.into_iter();
-            let first = iter.next().into_iter().collect();
-            let rest = iter.collect();
-            (first, rest)
-        } else {
-            (ranked, Vec::new())
-        };
+    let (initial_providers, mut pending_extras): (Vec<_>, Vec<_>) = if request.speculative
+        && !promoted.load(std::sync::atomic::Ordering::Acquire)
+        && expand_rx.as_ref().is_some_and(|rx| !*rx.borrow())
+        && ranked.len() > 1
+    {
+        let mut iter = ranked.into_iter();
+        let first = iter.next().into_iter().collect();
+        let rest = iter.collect();
+        (first, rest)
+    } else {
+        (ranked, Vec::new())
+    };
 
     let mut cancel_guard = CancelHandlesGuard(Vec::new());
     let mut active_futures = futures_util::stream::FuturesUnordered::new();
 
     let spawn_provider = |provider: EnabledExtension,
-                              active_futures: &mut futures_util::stream::FuturesUnordered<_>,
-                              cancel_guard: &mut CancelHandlesGuard| {
+                          active_futures: &mut futures_util::stream::FuturesUnordered<_>,
+                          cancel_guard: &mut CancelHandlesGuard| {
         let provider_id = provider.manifest.id.clone();
         let provider_name = provider.manifest.name.clone();
         let per_key = episode_request_key(&request.request_key, &provider_id);
-        let cancel = CancelHandle::new();
+        let cancel = CancelHandle::new_in_group(Arc::clone(&promoted));
         register_provider_cancel(&per_key, cancel.clone());
         cancel_guard.0.push(cancel.clone());
+        let reg_guard = ProviderCancelGuard {
+            per_key: per_key.clone(),
+            handle: cancel.clone(),
+            clear: Arc::clone(&clear_cb),
+        };
 
         let pinned = pinned_matches.get(&provider_id).cloned();
         let query = request.query.clone();
         let runtime = Arc::clone(&runtime);
         let cache = Arc::clone(&cache);
         let scheduler = Arc::clone(&scheduler);
-        let priority = request.priority;
+        let deadline = Arc::clone(&deadline);
+        let promoted = Arc::clone(&promoted);
+        let base_priority = request.priority;
         let force_refresh = request.force_refresh && pinned.is_none();
         let trace_id = request.trace_id;
         let started_p = Instant::now();
 
         active_futures.push(latency::measure(trace_id, "episodes", async move {
+            let _reg_guard = reg_guard;
             latency::set_provider(&provider_id);
             let res: Result<(AnimeMatch, Vec<ExtensionEpisode>), ExtensionError> = async {
                 if let Some(ref p) = pinned
@@ -1257,26 +1347,46 @@ pub async fn discover_episodes_concurrently(
                         MAPPING_STALE_GRACE,
                     );
                 }
-                let remaining_queue = deadline.saturating_duration_since(Instant::now());
-                if remaining_queue.is_zero() {
-                    latency::add(Metric::TimeoutScheduler, 1);
-                    latency::set_outcome("timeout-scheduler");
-                    return Err(ExtensionError::Timeout {
-                        detail: "Episode lookup timed out waiting for worker (stage=scheduler-queue)".to_owned(),
-                    });
-                }
-                let permit = tokio::time::timeout(
-                    remaining_queue,
-                    scheduler.acquire_for(Some(&provider_id), priority, cancel.clone()),
-                )
-                .await
-                .map_err(|_| {
-                    latency::add(Metric::TimeoutScheduler, 1);
-                    latency::set_outcome("timeout-scheduler");
-                    ExtensionError::Timeout {
-                        detail: "Episode lookup timed out waiting for worker (stage=scheduler-queue)".to_owned(),
+                let effective_priority = if promoted.load(std::sync::atomic::Ordering::Acquire) {
+                    TaskPriority::High
+                } else {
+                    base_priority
+                };
+                // Acquire permit honoring any dynamic foreground deadline extension.
+                let permit = loop {
+                    let dl = *deadline.lock().unwrap_or_else(|e| e.into_inner());
+                    let remaining_queue = dl.saturating_duration_since(Instant::now());
+                    if remaining_queue.is_zero() {
+                        latency::add(Metric::TimeoutScheduler, 1);
+                        latency::set_outcome("timeout-scheduler");
+                        return Err(ExtensionError::Timeout {
+                            detail: "Episode lookup timed out waiting for worker (stage=scheduler-queue)".to_owned(),
+                        });
                     }
-                })??;
+                    match tokio::time::timeout(
+                        remaining_queue,
+                        scheduler.acquire_for(
+                            Some(&provider_id),
+                            effective_priority,
+                            cancel.clone(),
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(res) => break res?,
+                        Err(_) => {
+                            let updated_dl = *deadline.lock().unwrap_or_else(|e| e.into_inner());
+                            if updated_dl > dl && updated_dl > Instant::now() {
+                                continue;
+                            }
+                            latency::add(Metric::TimeoutScheduler, 1);
+                            latency::set_outcome("timeout-scheduler");
+                            return Err(ExtensionError::Timeout {
+                                detail: "Episode lookup timed out waiting for worker (stage=scheduler-queue)".to_owned(),
+                            });
+                        }
+                    }
+                };
                 if cancel.is_cancelled() {
                     latency::add(Metric::CancelledCount, 1);
                     latency::set_outcome("cancelled");
@@ -1284,7 +1394,10 @@ pub async fn discover_episodes_concurrently(
                         detail: "Episode lookup cancelled before execution".to_owned(),
                     });
                 }
-                let remaining_exec = deadline.saturating_duration_since(Instant::now());
+                let remaining_exec = deadline
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .saturating_duration_since(Instant::now());
                 if remaining_exec.is_zero() {
                     latency::add(Metric::TimeoutRuntime, 1);
                     latency::set_outcome("timeout-runtime");
@@ -1292,21 +1405,21 @@ pub async fn discover_episodes_concurrently(
                         detail: "Episode lookup timed out (stage=provider-exec)".to_owned(),
                     });
                 }
-                load_provider_episodes(
+                load_provider_episodes_with_deadline(
                     &provider,
                     &query,
                     &runtime,
                     &cache,
                     &permit,
-                    cancel,
-                    remaining_exec,
+                    cancel.clone(),
+                    Arc::clone(&deadline),
                     force_refresh,
                 )
                 .await
             }
             .await;
             let latency_ms = started_p.elapsed().as_millis() as u64;
-            (provider, provider_name, per_key, res, latency_ms)
+            (provider, provider_name, res, latency_ms)
         }));
     };
 
@@ -1349,7 +1462,10 @@ pub async fn discover_episodes_concurrently(
         }
 
         // Pull any late foreground promotion expansion immediately if queued.
-        if !expanded && expand_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+        if !expanded
+            && (promoted.load(std::sync::atomic::Ordering::Acquire)
+                || expand_rx.as_ref().is_some_and(|rx| *rx.borrow()))
+        {
             expanded = true;
             for provider in pending_extras.drain(..) {
                 spawn_provider(provider, &mut active_futures, &mut cancel_guard);
@@ -1381,7 +1497,7 @@ pub async fn discover_episodes_concurrently(
             match expand_event {
                 None => continue,
                 Some(Err(())) => {
-                    if *rx.borrow() {
+                    if *rx.borrow() || promoted.load(std::sync::atomic::Ordering::Acquire) {
                         expanded = true;
                         for provider in pending_extras.drain(..) {
                             spawn_provider(provider, &mut active_futures, &mut cancel_guard);
@@ -1400,10 +1516,9 @@ pub async fn discover_episodes_concurrently(
             }
         };
 
-        let Some((provider, provider_name, per_key, result, latency_ms)) = next_item else {
+        let Some((provider, provider_name, result, latency_ms)) = next_item else {
             break;
         };
-        clear_provider_cancel(&per_key);
 
         match result {
             Ok((matched, episodes)) => {
@@ -1431,7 +1546,7 @@ pub async fn discover_episodes_concurrently(
                 });
                 if !items.is_empty() {
                     let elapsed_ms = started.elapsed().as_millis() as u64;
-                    // Dropping `active_futures` and `cancel_guard` cancels all losing providers immediately.
+                    // Dropping `active_futures` and `cancel_guard` cancels and unregisters all losing providers immediately.
                     return EpisodeDiscoverySnapshot {
                         request_key: request.request_key,
                         operation_generation,
@@ -1477,7 +1592,7 @@ pub async fn discover_episodes_concurrently(
                     error_message: Some(msg.clone()),
                 });
                 if is_retryable_extension_error(&err) {
-                    retryable_error = Some(msg);
+                    retryable_error = Some(format!("{provider_name}: {msg}"));
                 } else if let Some(classified) =
                     classify_non_retryable_episode_error(&provider_name, &err)
                     && non_retryable_error.is_none()

@@ -584,9 +584,20 @@ impl ExtensionNetworkBridge {
                         tokio::time::sleep(Duration::from_millis(200)).await;
                     }
                     Err(err) => {
+                        let msg = err.to_string();
                         return Err(if err.is_timeout() {
+                            latency::add(Metric::TimeoutUpstream, 1);
                             ExtensionError::NetworkTimeout {
                                 detail: "HTTP request timed out".to_owned(),
+                            }
+                        } else if msg.contains("SSRF") {
+                            ExtensionError::PermissionViolation {
+                                detail: "Resolved host address blocked by security policy"
+                                    .to_owned(),
+                            }
+                        } else if err.is_connect() {
+                            ExtensionError::ProviderUnavailable {
+                                detail: "Connection failed (DNS or TCP unreachable)".to_owned(),
                             }
                         } else {
                             ExtensionError::ProviderUnavailable {

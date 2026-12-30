@@ -394,27 +394,78 @@ pub fn get_pinned_extension_match(
     manager().ok()?.get_pinned_match(&provider_id, anilist_id, season)
 }
 
+#[uniffi::export]
+pub fn initialize_extension_backend(
+    storage_dir: String,
+    cache_dir: String,
+    device_config: ExtensionDeviceConfig,
+) -> RegistryStatusSnapshot {
+    match manager() {
+        Ok(m) => m.initialize_backend(
+            PathBuf::from(storage_dir),
+            PathBuf::from(cache_dir),
+            device_config,
+        ),
+        Err(err) => RegistryStatusSnapshot {
+            readiness: RegistryReadiness::InitFailed,
+            sdk_version: STILL_SDK_VERSION.to_owned(),
+            registry_generation: 0,
+            availability_generation: 0,
+            installed_count: 0,
+            enabled_count: 0,
+            healthy_enabled_count: 0,
+            missing_script_ids: Vec::new(),
+            detail: Some(err.to_string()),
+        },
+    }
+}
+
+#[uniffi::export]
+pub fn get_extension_registry_status() -> RegistryStatusSnapshot {
+    match manager() {
+        Ok(m) => m.registry_status(),
+        Err(err) => RegistryStatusSnapshot {
+            readiness: RegistryReadiness::InitFailed,
+            sdk_version: STILL_SDK_VERSION.to_owned(),
+            registry_generation: 0,
+            availability_generation: 0,
+            installed_count: 0,
+            enabled_count: 0,
+            healthy_enabled_count: 0,
+            missing_script_ids: Vec::new(),
+            detail: Some(err.to_string()),
+        },
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct DiscoveryOperationHandle {
     pub request_key: String,
+    pub subscriber_id: u64,
 }
 
 #[uniffi::export]
 pub fn create_discovery_operation_handle(request_key: String) -> DiscoveryOperationHandle {
-    DiscoveryOperationHandle { request_key }
+    let subscriber_id = manager()
+        .map(|m| m.allocate_subscriber_id())
+        .unwrap_or(0);
+    DiscoveryOperationHandle {
+        request_key,
+        subscriber_id,
+    }
 }
 
 #[uniffi::export]
 pub fn promote_discovery_operation(handle: DiscoveryOperationHandle) {
     if let Ok(m) = manager() {
-        m.promote_episode_discovery(&handle.request_key);
+        m.promote_discovery_handle(&handle.request_key, handle.subscriber_id);
     }
 }
 
 #[uniffi::export]
 pub fn cancel_discovery_operation(handle: DiscoveryOperationHandle) {
     if let Ok(m) = manager() {
-        m.cancel_request(&handle.request_key);
+        m.cancel_discovery_handle(&handle.request_key, handle.subscriber_id);
     }
 }
 

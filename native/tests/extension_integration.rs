@@ -1317,6 +1317,7 @@ fn rust_owned_episode_discovery_races_providers_and_cancels_slow_loser() {
             speculative: false,
             priority: TaskPriority::High,
             trace_id: 901,
+            subscriber_id: 0,
         }))
         .unwrap();
 
@@ -1411,12 +1412,14 @@ fn speculative_episode_discovery_promotes_and_expands_without_rerunning_first_pr
         speculative: true,
         priority: TaskPriority::Low,
         trace_id: 902,
+        subscriber_id: 0,
     };
     let req_fg = EpisodeDiscoveryRequest {
         request_key: "fg:42".to_owned(),
         speculative: false,
         priority: TaskPriority::High,
         trace_id: 903,
+        subscriber_id: 0,
         ..req_spec.clone()
     };
 
@@ -1695,10 +1698,514 @@ fn episode_discovery_handles_movie_ep0_duplicate_ids_not_yet_aired_and_init_erro
             speculative: false,
             priority: TaskPriority::High,
             trace_id: 0,
+            subscriber_id: 0,
         }))
         .unwrap();
     assert_eq!(snap.status, EpisodeAvailabilityStatus::NotYetAired);
     let _ = fs::remove_dir_all(storage.parent().unwrap());
 }
+
+#[test]
+fn registry_distinguishes_uninitialized_empty_disabled_corrupted_missing_scripts_and_ready() {
+    use native_anime_core::extensions::types::{EpisodeDiscoveryRequest, RegistryReadiness};
+
+    // 1) Uninitialized before configure_dirs
+    let mgr = ExtensionManager::new(true).unwrap();
+    assert_eq!(mgr.registry_status().readiness, RegistryReadiness::Uninitialized);
+
+    // 2) Valid empty directory -> NoExtensionsInstalled
+    let (storage, cache) = temp_dirs("p21-registry-states");
+    mgr.configure_dirs(storage.clone(), cache.clone()).unwrap();
+    assert_eq!(
+        mgr.registry_status().readiness,
+        RegistryReadiness::NoExtensionsInstalled
+    );
+
+    // 3) Installed but disabled -> NoExtensionsEnabled
+    let script = r#"export default { resolveAnime() { return null; }, getEpisodes() { return []; }, getStreams() { return []; } };"#;
+    mgr.install_extension_bytes(
+        make_manifest("reg.one", "1.0.0", script, vec![], false),
+        script.as_bytes(),
+        None,
+        ExtensionTrustState::Trusted,
+        None,
+        false,
+    )
+    .unwrap();
+    mgr.set_extension_enabled("reg.one", false).unwrap();
+    assert_eq!(
+        mgr.registry_status().readiness,
+        RegistryReadiness::NoExtensionsEnabled
+    );
+
+    // 4) Enabled with valid script -> Ready
+    mgr.set_extension_enabled("reg.one", true).unwrap();
+    assert_eq!(mgr.registry_status().readiness, RegistryReadiness::Ready);
+
+    // 5) Missing script file -> MissingScripts and discover_episodes returns InitFailed (never empty roster!)
+    let script_path = native_anime_core::extensions::manifest::active_script_path(&storage, "reg.one");
+    fs::remove_file(&script_path).unwrap();
+    let mgr_missing = ExtensionManager::new(true).unwrap();
+    mgr_missing.configure_dirs(storage.clone(), cache.clone()).unwrap();
+    let status = mgr_missing.registry_status();
+    assert_eq!(status.readiness, RegistryReadiness::MissingScripts);
+    assert_eq!(status.missing_script_ids, vec!["reg.one".to_owned()]);
+    let err = test_rt()
+        .block_on(mgr_missing.discover_episodes(EpisodeDiscoveryRequest {
+            request_key: "missing-script".to_owned(),
+            query: AnimeQuery {
+                anilist_id: Some(100),
+                title: "Test".to_owned(),
+                title_hints: vec![],
+                season: Some(1),
+                format: Some("TV".to_owned()),
+                release_year: Some(2025),
+            },
+            anime_status: None,
+            next_airing_episode: None,
+            duration_minutes: None,
+            preferred_provider_id: None,
+            force_refresh: false,
+            speculative: false,
+            priority: TaskPriority::High,
+            trace_id: 1001,
+            subscriber_id: 0,
+        }))
+        .unwrap_err();
+    assert!(matches!(err, ExtensionError::InitFailed { .. }));
+
+    // 6) Corrupted state.json -> CorruptedRegistry and refuses overwriting original file
+    let (bad_storage, bad_cache) = temp_dirs("p21-corrupted-state");
+    fs::create_dir_all(&bad_storage).unwrap();
+    fs::write(bad_storage.join("state.json"), "{ not valid json").unwrap();
+    let mgr_bad = ExtensionManager::new(true).unwrap();
+    assert!(mgr_bad.configure_dirs(bad_storage.clone(), bad_cache).is_err());
+    assert_eq!(
+        mgr_bad.registry_status().readiness,
+        RegistryReadiness::CorruptedRegistry
+    );
+    // Original corrupted file must remain untouched (not silently replaced with empty JSON).
+    assert_eq!(
+        fs::read_to_string(bad_storage.join("state.json")).unwrap(),
+        "{ not valid json"
+    );
+    let _ = fs::remove_dir_all(storage.parent().unwrap());
+    let _ = fs::remove_dir_all(bad_storage.parent().unwrap());
+}
+
+#[test]
+fn atomic_single_flight_and_subscriber_aware_cancellation_preserve_remaining_subscriber() {
+    use native_anime_core::extensions::types::{EpisodeAvailabilityStatus, EpisodeDiscoveryRequest};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (storage, cache) = temp_dirs("p21-sub-cancel");
+    let mgr = Arc::new(ExtensionManager::new(true).unwrap());
+    mgr.configure_dirs(storage.clone(), cache).unwrap();
+
+    // Serve a slow mock HTTP response so we can deterministically cancel subscriber 1 while in flight.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let server = std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            let n = hits_srv.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 512];
+            let _ = stream.read(&mut buf);
+            std::thread::sleep(Duration::from_millis(220));
+            let body = format!(r#"{{"ok":true,"hit":{n}}}"#);
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(reply.as_bytes());
+            if n >= 2 {
+                break;
+            }
+        }
+    });
+
+    let script = format!(
+        r#"
+        export default {{
+            async resolveAnime(q) {{
+                await __still.fetch("http://{addr}/resolve", {{ timeoutMs: 2000 }});
+                return {{ provider_id: "sub.one", provider_anime_id: "s-1", anilist_id: q.anilist_id, title: q.title }};
+            }},
+            getEpisodes() {{
+                return [{{ id: "e1", number: 1, title: "Shared Ep 1", has_sub: true, has_dub: false }}];
+            }},
+            getStreams() {{ return []; }}
+        }};
+    "#
+    );
+    mgr.install_extension_bytes(
+        make_manifest(
+            "sub.one",
+            "1.0.0",
+            &script,
+            vec!["127.0.0.1"],
+            true,
+        ),
+        script.as_bytes(),
+        None,
+        ExtensionTrustState::Trusted,
+        None,
+        false,
+    )
+    .unwrap();
+
+    let sub1 = mgr.allocate_subscriber_id();
+    let sub2 = mgr.allocate_subscriber_id();
+    let base_req = EpisodeDiscoveryRequest {
+        request_key: "shared:77".to_owned(),
+        query: AnimeQuery {
+            anilist_id: Some(77),
+            title: "Shared Show".to_owned(),
+            title_hints: vec![],
+            season: Some(1),
+            format: Some("TV".to_owned()),
+            release_year: Some(2025),
+        },
+        anime_status: None,
+        next_airing_episode: None,
+        duration_minutes: Some(24),
+        preferred_provider_id: None,
+        force_refresh: false,
+        speculative: false,
+        priority: TaskPriority::High,
+        trace_id: 1002,
+        subscriber_id: sub1,
+    };
+    let req2 = EpisodeDiscoveryRequest {
+        subscriber_id: sub2,
+        request_key: "shared:77".to_owned(), // intentionally colliding key to verify subscriber_id isolation
+        ..base_req.clone()
+    };
+
+    let (r1, r2) = test_rt().block_on(async {
+        let m1 = Arc::clone(&mgr);
+        let m2 = Arc::clone(&mgr);
+        let mc = Arc::clone(&mgr);
+        let t1 = tokio::spawn(async move { m1.discover_episodes(base_req).await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let t2 = tokio::spawn(async move { m2.discover_episodes(req2).await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        // Cancel leader subscriber 1: subscriber 2 must NOT be cancelled!
+        mc.cancel_discovery_handle("shared:77", sub1);
+        (t1.await.unwrap(), t2.await.unwrap())
+    });
+
+    assert!(matches!(r1, Err(ExtensionError::Cancelled { .. })));
+    let snap2 = r2.expect("subscriber 2 must complete despite subscriber 1 cancelling");
+    assert_eq!(snap2.status, EpisodeAvailabilityStatus::Available);
+    assert_eq!(snap2.episodes[0].title, "Shared Ep 1");
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "coalesced requests must hit upstream once");
+
+    drop(server);
+    let _ = fs::remove_dir_all(storage.parent().unwrap());
+}
+
+#[test]
+fn foreground_promotion_during_active_playback_completes_expanded_provider() {
+    use native_anime_core::extensions::types::{EpisodeAvailabilityStatus, EpisodeDiscoveryRequest};
+
+    let (storage, cache) = temp_dirs("p21-promote-playback");
+    let mgr = Arc::new(ExtensionManager::new(true).unwrap());
+    mgr.configure_dirs(storage.clone(), cache).unwrap();
+
+    // Pause Low priority queue (simulating active playback).
+    mgr.set_active_playback(true);
+
+    let slow_script = r#"
+        export default {
+            async resolveAnime() {
+                await new Promise((resolve) => setTimeout(resolve, 180));
+                return null;
+            },
+            getEpisodes() { return []; },
+            getStreams() { return []; }
+        };
+    "#;
+    let fast_script = r#"
+        export default {
+            resolveAnime(q) {
+                return { provider_id: "pb.fast", provider_anime_id: "pf-1", anilist_id: q.anilist_id, title: q.title };
+            },
+            getEpisodes() {
+                return [{ id: "e1", number: 1, title: "Playback Promoted Ep 1", has_sub: true, has_dub: false }];
+            },
+            getStreams() { return []; }
+        };
+    "#;
+    mgr.install_extension_bytes(
+        make_manifest("pb.slow", "1.0.0", slow_script, vec![], false),
+        slow_script.as_bytes(),
+        None,
+        ExtensionTrustState::Trusted,
+        None,
+        false,
+    )
+    .unwrap();
+    mgr.install_extension_bytes(
+        make_manifest("pb.fast", "1.0.0", fast_script, vec![], false),
+        fast_script.as_bytes(),
+        None,
+        ExtensionTrustState::Trusted,
+        None,
+        false,
+    )
+    .unwrap();
+    mgr.reorder_extension_priorities(&["pb.slow".to_owned(), "pb.fast".to_owned()])
+        .unwrap();
+
+    // Start speculative lookup while playback is active (Low lane paused), then promote with foreground join.
+    let sub_spec = mgr.allocate_subscriber_id();
+    let sub_fg = mgr.allocate_subscriber_id();
+    let req_spec = EpisodeDiscoveryRequest {
+        request_key: "pb-spec:88".to_owned(),
+        query: AnimeQuery {
+            anilist_id: Some(88),
+            title: "Playback Promo".to_owned(),
+            title_hints: vec![],
+            season: Some(1),
+            format: Some("TV".to_owned()),
+            release_year: Some(2025),
+        },
+        anime_status: None,
+        next_airing_episode: None,
+        duration_minutes: Some(24),
+        preferred_provider_id: None,
+        force_refresh: false,
+        speculative: true,
+        priority: TaskPriority::Low,
+        trace_id: 1003,
+        subscriber_id: sub_spec,
+    };
+    let req_fg = EpisodeDiscoveryRequest {
+        request_key: "pb-fg:88".to_owned(),
+        speculative: false,
+        priority: TaskPriority::High,
+        trace_id: 1004,
+        subscriber_id: sub_fg,
+        ..req_spec.clone()
+    };
+
+    let (spec_snap, fg_snap) = test_rt().block_on(async {
+        let m1 = Arc::clone(&mgr);
+        let m2 = Arc::clone(&mgr);
+        let t_spec = tokio::spawn(async move { m1.discover_episodes(req_spec).await.unwrap() });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        // Foreground joins -> must promote AND expand pb.fast at High/Critical priority even during active playback!
+        let t_fg = tokio::spawn(async move { m2.discover_episodes(req_fg).await.unwrap() });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            (t_spec.await.unwrap(), t_fg.await.unwrap())
+        })
+        .await
+        .expect("promoted discovery must not stall in paused Low queue during active playback")
+    });
+
+    assert_eq!(spec_snap.status, EpisodeAvailabilityStatus::Available);
+    assert_eq!(fg_snap.status, EpisodeAvailabilityStatus::Available);
+    assert_eq!(fg_snap.active_provider_id.as_deref(), Some("pb.fast"));
+    let _ = fs::remove_dir_all(storage.parent().unwrap());
+}
+
+#[test]
+fn transactional_refresh_preserves_cache_and_transient_errors_never_negative_cache() {
+    use native_anime_core::extensions::types::{EpisodeAvailabilityStatus, EpisodeDiscoveryRequest};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (storage, cache) = temp_dirs("p21-txn-cache");
+    let mgr = Arc::new(ExtensionManager::new(true).unwrap());
+    mgr.configure_dirs(storage.clone(), cache).unwrap();
+
+    // Local server controls responses:
+    // req 1: 200 (seed valid catalog)
+    // req 2: 503 (transient error on force_refresh -> must preserve cached catalog!)
+    // req 3: 503 (transient error on uncached title -> must NOT negative-cache!)
+    // req 4: 200 (immediate retry on uncached title -> must succeed!)
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seq = Arc::new(AtomicUsize::new(0));
+    let seq_srv = Arc::clone(&seq);
+    let server = std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 512];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req_text = String::from_utf8_lossy(&buf[..n]);
+            let step = seq_srv.fetch_add(1, Ordering::SeqCst);
+            let (status, body) = if req_text.contains("/seed") {
+                if step == 0 {
+                    ("200 OK", r#"{"ok":true}"#)
+                } else {
+                    ("503 Service Unavailable", "")
+                }
+            } else if req_text.contains("/flaky") {
+                if step <= 4 {
+                    ("503 Service Unavailable", "")
+                } else {
+                    ("200 OK", r#"{"ok":true}"#)
+                }
+            } else {
+                ("404 Not Found", "")
+            };
+            let reply = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(reply.as_bytes());
+            if step >= 5 {
+                break;
+            }
+        }
+    });
+
+    let script = format!(
+        r#"
+        export default {{
+            async resolveAnime(q) {{
+                const path = q.anilist_id === 501 ? "/seed" : "/flaky";
+                const r = await __still.fetch("http://{addr}" + path, {{ timeoutMs: 2000 }});
+                if (r.status >= 500) {{
+                    const err = new Error("HTTP " + r.status);
+                    err.code = "ProviderUnavailable";
+                    throw err;
+                }}
+                return {{ provider_id: "txn.one", provider_anime_id: "t-" + q.anilist_id, anilist_id: q.anilist_id, title: q.title }};
+            }},
+            getEpisodes(m) {{
+                return [{{ id: "e1", number: 1, title: "Cached " + m.provider_anime_id, has_sub: true, has_dub: false }}];
+            }},
+            getStreams() {{ return []; }}
+        }};
+    "#
+    );
+    mgr.install_extension_bytes(
+        make_manifest(
+            "txn.one",
+            "1.0.0",
+            &script,
+            vec!["127.0.0.1"],
+            true,
+        ),
+        script.as_bytes(),
+        None,
+        ExtensionTrustState::Trusted,
+        None,
+        false,
+    )
+    .unwrap();
+
+    let rt = test_rt();
+    // 1) Seed valid cache for 501.
+    let seeded = rt
+        .block_on(mgr.discover_episodes(EpisodeDiscoveryRequest {
+            request_key: "txn:1".to_owned(),
+            query: AnimeQuery {
+                anilist_id: Some(501),
+                title: "Seeded".to_owned(),
+                title_hints: vec![],
+                season: Some(1),
+                format: Some("TV".to_owned()),
+                release_year: Some(2025),
+            },
+            anime_status: None,
+            next_airing_episode: None,
+            duration_minutes: Some(24),
+            preferred_provider_id: None,
+            force_refresh: false,
+            speculative: false,
+            priority: TaskPriority::High,
+            trace_id: 1005,
+            subscriber_id: 0,
+        }))
+        .unwrap();
+    assert_eq!(seeded.status, EpisodeAvailabilityStatus::Available);
+
+    // 2) Force-refresh fails with 503 -> RetryableError, AND cached catalog MUST survive!
+    let failed_refresh = rt
+        .block_on(mgr.discover_episodes(EpisodeDiscoveryRequest {
+            request_key: "txn:2".to_owned(),
+            query: AnimeQuery {
+                anilist_id: Some(501),
+                title: "Seeded".to_owned(),
+                title_hints: vec![],
+                season: Some(1),
+                format: Some("TV".to_owned()),
+                release_year: Some(2025),
+            },
+            anime_status: None,
+            next_airing_episode: None,
+            duration_minutes: Some(24),
+            preferred_provider_id: None,
+            force_refresh: true,
+            speculative: false,
+            priority: TaskPriority::High,
+            trace_id: 1006,
+            subscriber_id: 0,
+        }))
+        .unwrap();
+    assert_eq!(failed_refresh.status, EpisodeAvailabilityStatus::RetryableError);
+    let preserved = mgr
+        .get_cached_episode_snapshot(501, None, Some(1), Some(24), true)
+        .expect("valid cached episodes must survive a failed force_refresh");
+    assert_eq!(preserved.episodes[0].title, "Cached t-501");
+
+    // 3) Uncached title 502 hits transient 503 -> RetryableError (NOT negative-cached!).
+    let flaky_err = rt
+        .block_on(mgr.discover_episodes(EpisodeDiscoveryRequest {
+            request_key: "txn:3".to_owned(),
+            query: AnimeQuery {
+                anilist_id: Some(502),
+                title: "Flaky".to_owned(),
+                title_hints: vec![],
+                season: Some(1),
+                format: Some("TV".to_owned()),
+                release_year: Some(2025),
+            },
+            anime_status: None,
+            next_airing_episode: None,
+            duration_minutes: Some(24),
+            preferred_provider_id: None,
+            force_refresh: false,
+            speculative: false,
+            priority: TaskPriority::High,
+            trace_id: 1007,
+            subscriber_id: 0,
+        }))
+        .unwrap();
+    assert_eq!(flaky_err.status, EpisodeAvailabilityStatus::RetryableError);
+
+    // 4) Immediate retry (force_refresh=false) MUST hit upstream again and succeed!
+    let recovered = rt
+        .block_on(mgr.discover_episodes(EpisodeDiscoveryRequest {
+            request_key: "txn:4".to_owned(),
+            query: AnimeQuery {
+                anilist_id: Some(502),
+                title: "Flaky".to_owned(),
+                title_hints: vec![],
+                season: Some(1),
+                format: Some("TV".to_owned()),
+                release_year: Some(2025),
+            },
+            anime_status: None,
+            next_airing_episode: None,
+            duration_minutes: Some(24),
+            preferred_provider_id: None,
+            force_refresh: false,
+            speculative: false,
+            priority: TaskPriority::High,
+            trace_id: 1008,
+            subscriber_id: 0,
+        }))
+        .unwrap();
+    assert_eq!(recovered.status, EpisodeAvailabilityStatus::Available);
+    assert_eq!(recovered.episodes[0].title, "Cached t-502");
+
+    drop(server);
+    let _ = fs::remove_dir_all(storage.parent().unwrap());
+}
+
 
 

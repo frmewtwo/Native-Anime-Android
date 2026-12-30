@@ -26,9 +26,10 @@ internal class ExtensionPlaybackException(
  * domain cache (memory + disk SWR), cancellation, and availability backend.
  */
 internal object ProviderCatalog {
-    // Strictly above Rust's coordinated 12s EPISODE_LOOKUP_BUDGET so Rust enforces the
-    // end-to-end deadline with exact stage diagnostics while Kotlin guards against hung FFI.
-    internal const val EPISODE_LOOKUP_TIMEOUT_MS = 13_500L
+    // Emergency native-bridge hang watchdog only: strictly well above cold registry init
+    // plus Rust's authoritative 12s EPISODE_LOOKUP_BUDGET so Kotlin never interrupts normal Rust execution.
+    internal const val BRIDGE_HANG_WATCHDOG_MS = 25_000L
+    internal const val EPISODE_LOOKUP_TIMEOUT_MS = BRIDGE_HANG_WATCHDOG_MS
     internal const val NO_EXTENSIONS_ENABLED_MESSAGE =
         "No playback extensions are enabled. Add and trust an extension in Settings → Extensions."
 
@@ -156,6 +157,7 @@ internal object ProviderCatalog {
         } else {
             "episode:$traceId:${anime.id}"
         }
+        val handle = StillExtensionController.createDiscoveryHandle(requestKey)
         val request = EpisodeDiscoveryRequest(
             requestKey = requestKey,
             query = uniffi.native_anime_core.AnimeQuery(
@@ -177,17 +179,17 @@ internal object ProviderCatalog {
             speculative = speculative,
             priority = if (speculative) TaskPriority.LOW else TaskPriority.HIGH,
             traceId = traceId,
+            subscriberId = handle.subscriberId,
         )
-        val handle = DiscoveryOperationHandle(requestKey)
         try {
-            val result = withTimeoutOrNull(EPISODE_LOOKUP_TIMEOUT_MS) {
+            val result = withTimeoutOrNull(BRIDGE_HANG_WATCHDOG_MS) {
                 StillExtensionController.discoverEpisodes(context.applicationContext, request, handle)
             } ?: run {
                 StillExtensionController.cancelDiscoveryOperation(handle)
-                StartupLatency.incrementCounter("episode-timeout-host")
+                StartupLatency.incrementCounter("episode-bridge-watchdog")
                 return ProviderAnimeAvailability(
                     status = PlaybackAvailabilityStatus.RetryableError,
-                    statusMessage = "Episode lookup timed out",
+                    statusMessage = "Episode lookup timed out waiting for native bridge",
                     isMovieOrSingle = singleFormat,
                     hasEnabledExtensions = true,
                     errorTitle = "Temporary provider error",

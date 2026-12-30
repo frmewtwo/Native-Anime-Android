@@ -62,14 +62,27 @@ class ColdStartDiscoveryRegressionTest {
     }
 
     @Test
-    fun perProviderRequestKeysDoNotCollideAndDeadlineExceedsRustBudget() {
+    fun perProviderRequestKeysDoNotCollideAndBridgeWatchdogLeavesFullRustBudget() {
         val miruroKey = ProviderCatalog.episodeRequestKey("episode:1:21", "still.miruro")
         val anikotoKey = ProviderCatalog.episodeRequestKey("episode:1:21", "still.anikoto")
         assertTrue(miruroKey != anikotoKey)
         assertTrue(miruroKey.startsWith("episode:1:21|"))
         assertTrue(anikotoKey.startsWith("episode:1:21|"))
-        // Strictly above Rust's 12s EPISODE_LOOKUP_BUDGET so Rust emits exact stage timeout diagnostics.
-        assertTrue(ProviderCatalog.EPISODE_LOOKUP_TIMEOUT_MS > 12_000L)
+        // Emergency bridge watchdog must leave generous headroom above cold registry init + Rust's 12s budget.
+        assertTrue(ProviderCatalog.BRIDGE_HANG_WATCHDOG_MS >= 20_000L)
+        assertEquals(ProviderCatalog.BRIDGE_HANG_WATCHDOG_MS, ProviderCatalog.EPISODE_LOOKUP_TIMEOUT_MS)
+    }
+
+    @Test
+    fun defaultRegistryStatusStartsUninitializedAndPreservesReadinessErrors() {
+        val initial = defaultRegistryStatus()
+        assertEquals(uniffi.native_anime_core.RegistryReadiness.UNINITIALIZED, initial.readiness)
+        val corrupt = defaultRegistryStatus(
+            readiness = uniffi.native_anime_core.RegistryReadiness.CORRUPTED_REGISTRY,
+            detail = "state.json invalid",
+        )
+        assertEquals(uniffi.native_anime_core.RegistryReadiness.CORRUPTED_REGISTRY, corrupt.readiness)
+        assertEquals("state.json invalid", corrupt.detail)
     }
 
     @Test
