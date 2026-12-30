@@ -376,16 +376,7 @@ fn is_blocked_ip_literal(host: &str) -> bool {
     let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() else {
         return false;
     };
-    match ip {
-        IpAddr::V4(v4) => {
-            v4.is_private()
-                || v4.is_loopback()
-                || v4.is_link_local()
-                || v4.is_broadcast()
-                || v4.is_unspecified()
-        }
-        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified(),
-    }
+    is_private_or_special_ip(ip)
 }
 
 pub fn is_valid_header_name(name: &str) -> bool {

@@ -103,6 +103,34 @@ impl Budget {
     }
 }
 
+struct SafeDnsResolver;
+
+impl reqwest::dns::Resolve for SafeDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let addrs = tokio::task::spawn_blocking(move || {
+                std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), 0))
+                    .map(|iter| iter.collect::<Vec<_>>())
+            })
+            .await
+            .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?
+            .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?;
+            let safe: Vec<std::net::SocketAddr> = addrs
+                .into_iter()
+                .filter(|addr| !crate::extensions::security::is_private_or_special_ip(addr.ip()))
+                .collect();
+            if safe.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "Resolved host address is blocked by SSRF policy",
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            Ok(Box::new(safe.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
 pub(crate) fn client() -> Result<&'static Client, CatalogError> {
     CLIENT
         .get_or_init(|| {
@@ -110,6 +138,7 @@ pub(crate) fn client() -> Result<&'static Client, CatalogError> {
                 .user_agent("NativeAnimeAndroid/0.0.1")
                 .https_only(true)
                 .redirect(reqwest::redirect::Policy::none())
+                .dns_resolver(std::sync::Arc::new(SafeDnsResolver))
                 .pool_max_idle_per_host(4)
                 .pool_idle_timeout(Duration::from_secs(90))
                 .connect_timeout(Duration::from_secs(3))

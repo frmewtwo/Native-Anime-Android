@@ -2,6 +2,7 @@ use crate::extensions::latency::{self, Metric, ProviderTrace};
 use crate::extensions::network_bridge::{ExtensionNetworkBridge, HttpRequest, HttpResponse};
 use crate::extensions::scheduler::{CancelHandle, MAX_WORKERS, WorkerPermit};
 use crate::extensions::security::{sanitize_log_message, sha256_hex};
+pub use crate::extensions::storage::{ExtensionStorage, MAX_STORAGE_BYTES};
 use crate::extensions::types::{ExtensionError, ExtensionManifest, STILL_SDK_VERSION};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -9,8 +10,8 @@ use rquickjs::{Context, Function, Module, Object, Runtime};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    Arc, Mutex, OnceLock,
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     mpsc,
 };
 use std::time::{Duration, Instant};
@@ -19,9 +20,14 @@ pub const DEFAULT_MEMORY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
 pub const LOW_MEMORY_LIMIT_BYTES: usize = 8 * 1024 * 1024;
 pub const DEFAULT_STACK_LIMIT_BYTES: usize = 512 * 1024;
 pub const DEFAULT_EXEC_TIMEOUT: Duration = Duration::from_secs(15);
-pub const MAX_STORAGE_BYTES: usize = 256 * 1024;
 const MAX_HOST_EVENTS: usize = 48;
 const DEFAULT_IDLE_SECS: usize = 300;
+static INTERRUPT_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+fn monotonic_nanos(instant: Instant) -> u64 {
+    let base = *INTERRUPT_EPOCH.get_or_init(Instant::now);
+    instant.saturating_duration_since(base).as_nanos().min(u64::MAX as u128) as u64
+}
 
 /// Trusted internal JS bootstrap evaluated in-memory per runtime.
 /// Exposes a compact, sanitized SDK surface (`globalThis.__still`, `fetch`, `console`, `setTimeout`, `clearTimeout`, `URL`, `crypto`).
@@ -170,54 +176,6 @@ const TRUSTED_BOOTSTRAP_JS: &str = r#"
 })();
 "#;
 
-#[derive(Default)]
-pub struct ExtensionStorage {
-    data: Mutex<HashMap<String, HashMap<String, String>>>,
-}
-
-impl ExtensionStorage {
-    pub fn get(&self, ext_id: &str, key: &str) -> String {
-        self.data
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(ext_id)
-            .and_then(|m| m.get(key))
-            .cloned()
-            .unwrap_or_default()
-    }
-
-    pub fn set(&self, ext_id: &str, key: &str, value: &str) -> bool {
-        let mut guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
-        let map = guard.entry(ext_id.to_owned()).or_default();
-        let current_bytes: usize = map.iter().map(|(k, v)| k.len() + v.len()).sum();
-        let prev = map.get(key).map_or(0, |v| key.len() + v.len());
-        let next = key.len() + value.len();
-        if current_bytes.saturating_sub(prev).saturating_add(next) > MAX_STORAGE_BYTES {
-            return false;
-        }
-        map.insert(key.to_owned(), value.to_owned());
-        true
-    }
-
-    pub fn remove(&self, ext_id: &str, key: &str) {
-        if let Some(map) = self
-            .data
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_mut(ext_id)
-        {
-            map.remove(key);
-        }
-    }
-
-    pub fn clear_extension(&self, ext_id: &str) {
-        self.data
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(ext_id);
-    }
-}
-
 // Only populated on the owning QuickJS worker during speculative initialization.
 thread_local! {
     static OFFLINE_PREPARATION: std::cell::RefCell<Option<Arc<AtomicBool>>> = const { std::cell::RefCell::new(None) };
@@ -255,13 +213,14 @@ struct LoadedSlot {
     runtime: Runtime,
     context: Context,
     version: String,
+    content_sha256: String,
     settings_hash: String,
     last_used: Instant,
     interrupt_state: Arc<InterruptState>,
 }
 
 struct InterruptState {
-    deadline: Mutex<Instant>,
+    deadline_nanos: AtomicU64,
     cancel: Mutex<Arc<AtomicBool>>,
     out_of_time: AtomicBool,
     cancelled: AtomicBool,
@@ -270,7 +229,7 @@ struct InterruptState {
 impl InterruptState {
     fn new() -> Self {
         Self {
-            deadline: Mutex::new(Instant::now() + DEFAULT_EXEC_TIMEOUT),
+            deadline_nanos: AtomicU64::new(monotonic_nanos(Instant::now() + DEFAULT_EXEC_TIMEOUT)),
             cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
             out_of_time: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
@@ -278,7 +237,8 @@ impl InterruptState {
     }
 
     fn arm(&self, deadline: Instant, cancel: Arc<AtomicBool>) {
-        *self.deadline.lock().unwrap_or_else(|e| e.into_inner()) = deadline;
+        self.deadline_nanos
+            .store(monotonic_nanos(deadline), Ordering::Release);
         *self.cancel.lock().unwrap_or_else(|e| e.into_inner()) = cancel;
         self.out_of_time.store(false, Ordering::Release);
         self.cancelled.store(false, Ordering::Release);
@@ -294,7 +254,7 @@ impl InterruptState {
             self.cancelled.store(true, Ordering::Release);
             return true;
         }
-        if Instant::now() >= *self.deadline.lock().unwrap_or_else(|e| e.into_inner()) {
+        if monotonic_nanos(Instant::now()) >= self.deadline_nanos.load(Ordering::Acquire) {
             self.out_of_time.store(true, Ordering::Release);
             return true;
         }
@@ -630,7 +590,9 @@ fn run_worker_loop(
                 let settings_hash = sha256_hex(call.settings_json.as_bytes());
                 let ext_id = call.manifest.id.clone();
                 let needs_init = slots.get(&ext_id).is_none_or(|s| {
-                    s.version != call.manifest.version || s.settings_hash != settings_hash
+                    s.version != call.manifest.version
+                        || s.content_sha256 != call.manifest.sha256
+                        || s.settings_hash != settings_hash
                 });
 
                 let init_started = Instant::now();
@@ -831,6 +793,7 @@ fn create_and_init_slot(
         runtime,
         context,
         version: call.manifest.version.clone(),
+        content_sha256: call.manifest.sha256.clone(),
         settings_hash: settings_hash.to_owned(),
         last_used: Instant::now(),
         interrupt_state,

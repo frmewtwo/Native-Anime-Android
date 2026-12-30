@@ -14,11 +14,20 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const MAX_MEMORY_ENTRIES: usize = 256;
 const MAX_DISK_ENTRY_BYTES: usize = 256 * 1024;
 const MAX_DISK_FILES: usize = 128;
+pub const CACHE_SCHEMA_VERSION: u32 = 2;
 
 pub const MAPPING_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+pub const MAPPING_STALE_GRACE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 pub const EPISODE_TTL: Duration = Duration::from_secs(15 * 60);
+pub const EPISODE_STALE_GRACE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 pub const WINNER_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 pub const MAX_STREAM_MEMORY_TTL: Duration = Duration::from_secs(10 * 60);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CacheFreshness {
+    Fresh,
+    Stale,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CacheNamespace {
@@ -65,8 +74,27 @@ impl ExtensionCacheKey {
         season: Option<u32>,
         settings_json: &str,
     ) -> String {
+        Self::mapping_with_content(
+            extension_id,
+            extension_version,
+            "",
+            anilist_id,
+            season,
+            settings_json,
+        )
+    }
+
+    pub fn mapping_with_content(
+        extension_id: &str,
+        extension_version: &str,
+        content_sha256: &str,
+        anilist_id: u32,
+        season: Option<u32>,
+        settings_json: &str,
+    ) -> String {
+        let rev = &content_sha256[..content_sha256.len().min(12)];
         format!(
-            "map:{extension_id}@{extension_version}:al={anilist_id}:s={}:cfg={}",
+            "v{CACHE_SCHEMA_VERSION}:map:{extension_id}@{extension_version}#{rev}:al={anilist_id}:s={}:cfg={}",
             season.unwrap_or(0),
             &sha256_hex(settings_json.as_bytes())[..12]
         )
@@ -78,8 +106,25 @@ impl ExtensionCacheKey {
         provider_anime_id: &str,
         settings_json: &str,
     ) -> String {
+        Self::episodes_with_content(
+            extension_id,
+            extension_version,
+            "",
+            provider_anime_id,
+            settings_json,
+        )
+    }
+
+    pub fn episodes_with_content(
+        extension_id: &str,
+        extension_version: &str,
+        content_sha256: &str,
+        provider_anime_id: &str,
+        settings_json: &str,
+    ) -> String {
+        let rev = &content_sha256[..content_sha256.len().min(12)];
         format!(
-            "ep:{extension_id}@{extension_version}:id={provider_anime_id}:cfg={}",
+            "v{CACHE_SCHEMA_VERSION}:ep:{extension_id}@{extension_version}#{rev}:id={provider_anime_id}:cfg={}",
             &sha256_hex(settings_json.as_bytes())[..12]
         )
     }
@@ -92,15 +137,36 @@ impl ExtensionCacheKey {
         audio: AudioVariant,
         settings_json: &str,
     ) -> String {
+        Self::stream_with_content(
+            extension_id,
+            extension_version,
+            "",
+            anilist_id,
+            episode_number,
+            audio,
+            settings_json,
+        )
+    }
+
+    pub fn stream_with_content(
+        extension_id: &str,
+        extension_version: &str,
+        content_sha256: &str,
+        anilist_id: u32,
+        episode_number: u32,
+        audio: AudioVariant,
+        settings_json: &str,
+    ) -> String {
+        let rev = &content_sha256[..content_sha256.len().min(12)];
         format!(
-            "str:{extension_id}@{extension_version}:al={anilist_id}:ep={episode_number}:a={}:cfg={}",
+            "v{CACHE_SCHEMA_VERSION}:str:{extension_id}@{extension_version}#{rev}:al={anilist_id}:ep={episode_number}:a={}:cfg={}",
             audio.as_str(),
             &sha256_hex(settings_json.as_bytes())[..12]
         )
     }
 
     pub fn winner(anilist_id: u32, audio: AudioVariant) -> String {
-        format!("win:al={anilist_id}:a={}", audio.as_str())
+        format!("v{CACHE_SCHEMA_VERSION}:win:al={anilist_id}:a={}", audio.as_str())
     }
 }
 
@@ -109,15 +175,20 @@ struct MemEntry {
     extension_id: String,
     value_json: String,
     expires_at: Instant,
+    stale_until: Instant,
 }
 
 #[derive(Serialize, Deserialize)]
 struct DiskEntry {
+    #[serde(default)]
+    schema_version: u32,
     key: String,
     extension_id: String,
     extension_version: String,
     created_secs: u64,
     expires_secs: u64,
+    #[serde(default)]
+    stale_until_secs: u64,
     value_json: String,
 }
 
@@ -130,6 +201,7 @@ struct EpisodeReference {
     id: u64,
     provider_id: String,
     provider_version: String,
+    provider_sha256: String,
     settings_hash: String,
     query: AnimeQuery,
     matched: AnimeMatch,
@@ -191,6 +263,15 @@ impl ExtensionCache {
     }
 
     pub fn get<T: DeserializeOwned>(&self, ns: CacheNamespace, key: &str) -> Option<T> {
+        self.get_with_freshness(ns, key, false).map(|(value, _)| value)
+    }
+
+    pub fn get_with_freshness<T: DeserializeOwned>(
+        &self,
+        ns: CacheNamespace,
+        key: &str,
+        allow_stale: bool,
+    ) -> Option<(T, CacheFreshness)> {
         let _gate = self
             .persistence_gate
             .read()
@@ -204,9 +285,18 @@ impl ExtensionCache {
             let mut guard = self.memory.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = guard.0.get(&map_key) {
                 if entry.expires_at > now {
-                    return serde_json::from_str(&entry.value_json).ok();
+                    return serde_json::from_str(&entry.value_json)
+                        .ok()
+                        .map(|v| (v, CacheFreshness::Fresh));
                 }
-                guard.0.remove(&map_key);
+                if allow_stale && entry.stale_until > now {
+                    return serde_json::from_str(&entry.value_json)
+                        .ok()
+                        .map(|v| (v, CacheFreshness::Stale));
+                }
+                if entry.stale_until <= now {
+                    guard.0.remove(&map_key);
+                }
             }
         }
 
@@ -222,11 +312,18 @@ impl ExtensionCache {
             crate::extensions::latency::Metric::PersistentCacheRead,
         );
         let path = disk_path(&root, ns, key);
-        let entry = read_disk_entry(&path, key, unix_secs())?;
-        let remaining = entry.expires_secs.saturating_sub(unix_secs());
-        if remaining == 0 {
+        let now_secs = unix_secs();
+        let entry = read_disk_entry(&path, key, now_secs, allow_stale)?;
+        let fresh_remaining = entry.expires_secs.saturating_sub(now_secs);
+        let stale_limit = entry.stale_until_secs.max(entry.expires_secs);
+        let stale_remaining = stale_limit.saturating_sub(now_secs);
+        let freshness = if fresh_remaining > 0 {
+            CacheFreshness::Fresh
+        } else if allow_stale && stale_remaining > 0 {
+            CacheFreshness::Stale
+        } else {
             return None;
-        }
+        };
         let value: T = serde_json::from_str(&entry.value_json).ok()?;
         self.insert_memory(
             ns,
@@ -234,12 +331,33 @@ impl ExtensionCache {
             entry.extension_id,
             entry.extension_version,
             entry.value_json,
-            Duration::from_secs(remaining),
+            Duration::from_secs(fresh_remaining),
+            Duration::from_secs(stale_remaining),
         );
-        Some(value)
+        Some((value, freshness))
     }
 
     pub fn put<T: Serialize>(
+        &self,
+        ns: CacheNamespace,
+        key: &str,
+        extension_id: &str,
+        extension_version: &str,
+        value: &T,
+        ttl: Duration,
+    ) {
+        self.put_with_stale(
+            ns,
+            key,
+            extension_id,
+            extension_version,
+            value,
+            ttl,
+            Duration::ZERO,
+        );
+    }
+
+    pub fn put_memory_only<T: Serialize>(
         &self,
         ns: CacheNamespace,
         key: &str,
@@ -266,8 +384,45 @@ impl ExtensionCache {
             key.to_owned(),
             extension_id.to_owned(),
             extension_version.to_owned(),
+            value_json,
+            ttl,
+            ttl,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_with_stale<T: Serialize>(
+        &self,
+        ns: CacheNamespace,
+        key: &str,
+        extension_id: &str,
+        extension_version: &str,
+        value: &T,
+        ttl: Duration,
+        stale_grace: Duration,
+    ) {
+        let _gate = self
+            .persistence_gate
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if ttl.is_zero() || !self.generation_is_current() {
+            return;
+        }
+        let Ok(value_json) = serde_json::to_string(value) else {
+            return;
+        };
+        if value_json.len() > MAX_DISK_ENTRY_BYTES {
+            return;
+        }
+        let stale_total = ttl.saturating_add(stale_grace);
+        self.insert_memory(
+            ns,
+            key.to_owned(),
+            extension_id.to_owned(),
+            extension_version.to_owned(),
             value_json.clone(),
             ttl,
+            stale_total,
         );
         if !ns.allow_disk() {
             return;
@@ -279,12 +434,15 @@ impl ExtensionCache {
         let Some(expires) = now.checked_add(ttl.as_secs().max(1)) else {
             return;
         };
+        let stale_until_secs = expires.saturating_add(stale_grace.as_secs());
         let entry = DiskEntry {
+            schema_version: CACHE_SCHEMA_VERSION,
             key: key.to_owned(),
             extension_id: extension_id.to_owned(),
             extension_version: extension_version.to_owned(),
             created_secs: now,
             expires_secs: expires,
+            stale_until_secs,
             value_json,
         };
         let _ = write_disk_entry(&root, ns, key, &entry);
@@ -355,6 +513,7 @@ impl ExtensionCache {
             id,
             provider_id: provider.manifest.id.clone(),
             provider_version: provider.manifest.version.clone(),
+            provider_sha256: provider.manifest.sha256.clone(),
             settings_hash: crate::extensions::security::sha256_hex(
                 provider.settings_json.as_bytes(),
             ),
@@ -391,6 +550,7 @@ impl ExtensionCache {
         if entry.expires <= Instant::now()
             || entry.provider_id != provider.manifest.id
             || entry.provider_version != provider.manifest.version
+            || entry.provider_sha256 != provider.manifest.sha256
             || entry.settings_hash
                 != crate::extensions::security::sha256_hex(provider.settings_json.as_bytes())
             || entry.query.anilist_id != query.anilist_id
@@ -433,8 +593,24 @@ impl ExtensionCache {
         self.get(CacheNamespace::Mappings, key)
     }
 
+    pub fn get_mapping_with_freshness(
+        &self,
+        key: &str,
+        allow_stale: bool,
+    ) -> Option<(AnimeMatch, CacheFreshness)> {
+        self.get_with_freshness(CacheNamespace::Mappings, key, allow_stale)
+    }
+
     pub fn get_episodes(&self, key: &str) -> Option<Vec<ExtensionEpisode>> {
         self.get(CacheNamespace::Episodes, key)
+    }
+
+    pub fn get_episodes_with_freshness(
+        &self,
+        key: &str,
+        allow_stale: bool,
+    ) -> Option<(Vec<ExtensionEpisode>, CacheFreshness)> {
+        self.get_with_freshness(CacheNamespace::Episodes, key, allow_stale)
     }
 
     pub fn get_streams(&self, key: &str) -> Option<Vec<PlaybackSource>> {
@@ -482,13 +658,19 @@ impl ExtensionCache {
         if !self.generation_is_current() {
             return;
         }
+        let rev = &provider.manifest.sha256[..provider.manifest.sha256.len().min(12)];
         let prefix = format!(
-            "str:{}@{}:al={anilist_id}:",
+            "v{CACHE_SCHEMA_VERSION}:str:{}@{}#{rev}:al={anilist_id}:",
+            provider.manifest.id, provider.manifest.version
+        );
+        let fallback_prefix = format!(
+            "v{CACHE_SCHEMA_VERSION}:str:{}@{}#:",
             provider.manifest.id, provider.manifest.version
         );
         let mut memory = self.memory.lock().unwrap_or_else(|e| e.into_inner());
         let preserve = |key: &(CacheNamespace, String)| {
-            key.0 != CacheNamespace::Streams || !key.1.starts_with(&prefix)
+            key.0 != CacheNamespace::Streams
+                || (!key.1.starts_with(&prefix) && !key.1.starts_with(&fallback_prefix))
         };
         memory.0.retain(|key, _| preserve(key));
         memory.1.retain(preserve);
@@ -563,6 +745,7 @@ impl ExtensionCache {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn insert_memory(
         &self,
         ns: CacheNamespace,
@@ -570,9 +753,12 @@ impl ExtensionCache {
         extension_id: String,
         _extension_version: String,
         value_json: String,
-        ttl: Duration,
+        fresh_ttl: Duration,
+        stale_ttl: Duration,
     ) {
-        let expires_at = Instant::now() + ttl;
+        let now = Instant::now();
+        let expires_at = now + fresh_ttl;
+        let stale_until = now + stale_ttl.max(fresh_ttl);
         let map_key = (ns, key);
         let mut guard = self.memory.lock().unwrap_or_else(|e| e.into_inner());
         if !guard.0.contains_key(&map_key) {
@@ -584,6 +770,7 @@ impl ExtensionCache {
                 extension_id,
                 value_json,
                 expires_at,
+                stale_until,
             },
         );
         while guard.0.len() > MAX_MEMORY_ENTRIES {
@@ -601,7 +788,12 @@ fn disk_path(root: &Path, ns: CacheNamespace, key: &str) -> PathBuf {
         .join(format!("{}.json", &sha256_hex(key.as_bytes())[..24]))
 }
 
-fn read_disk_entry(path: &Path, expected_key: &str, now_secs: u64) -> Option<DiskEntry> {
+fn read_disk_entry(
+    path: &Path,
+    expected_key: &str,
+    now_secs: u64,
+    allow_stale: bool,
+) -> Option<DiskEntry> {
     let mut buf = Vec::new();
     File::open(path)
         .ok()?
@@ -609,11 +801,25 @@ fn read_disk_entry(path: &Path, expected_key: &str, now_secs: u64) -> Option<Dis
         .read_to_end(&mut buf)
         .ok()?;
     if buf.len() > MAX_DISK_ENTRY_BYTES {
+        let _ = fs::remove_file(path);
         return None;
     }
-    let entry: DiskEntry = serde_json::from_slice(&buf).ok()?;
-    if entry.key != expected_key || now_secs < entry.created_secs || now_secs >= entry.expires_secs
+    let Ok(entry) = serde_json::from_slice::<DiskEntry>(&buf) else {
+        let _ = fs::remove_file(path);
+        return None;
+    };
+    if entry.schema_version != CACHE_SCHEMA_VERSION
+        || entry.key != expected_key
+        || now_secs < entry.created_secs
     {
+        return None;
+    }
+    let limit = if allow_stale {
+        entry.stale_until_secs.max(entry.expires_secs)
+    } else {
+        entry.expires_secs
+    };
+    if now_secs >= limit {
         return None;
     }
     Some(entry)

@@ -8,6 +8,7 @@ pub mod network_bridge;
 pub mod runtime;
 pub mod scheduler;
 pub mod security;
+pub mod storage;
 pub mod types;
 
 pub use types::*;
@@ -392,3 +393,90 @@ pub fn get_pinned_extension_match(
 ) -> Option<AnimeMatch> {
     manager().ok()?.get_pinned_match(&provider_id, anilist_id, season)
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct DiscoveryOperationHandle {
+    pub request_key: String,
+}
+
+#[uniffi::export]
+pub fn create_discovery_operation_handle(request_key: String) -> DiscoveryOperationHandle {
+    DiscoveryOperationHandle { request_key }
+}
+
+#[uniffi::export]
+pub fn promote_discovery_operation(handle: DiscoveryOperationHandle) {
+    if let Ok(m) = manager() {
+        m.promote_episode_discovery(&handle.request_key);
+    }
+}
+
+#[uniffi::export]
+pub fn cancel_discovery_operation(handle: DiscoveryOperationHandle) {
+    if let Ok(m) = manager() {
+        m.cancel_request(&handle.request_key);
+    }
+}
+
+#[uniffi::export]
+pub fn get_episode_provider_roster() -> Result<EpisodeProviderRoster, ExtensionError> {
+    Ok(manager()?.provider_roster())
+}
+
+#[uniffi::export]
+pub fn get_extension_availability_generation() -> u64 {
+    manager().map(|m| m.availability_generation()).unwrap_or(0)
+}
+
+#[uniffi::export]
+pub fn invalidate_extension_episode_availability() {
+    if let Ok(m) = manager() {
+        m.invalidate_episode_availability();
+    }
+}
+
+#[uniffi::export]
+pub fn get_cached_extension_episodes_memory(
+    anilist_id: u32,
+    preferred_provider_id: Option<String>,
+) -> Option<EpisodeDiscoverySnapshot> {
+    manager()
+        .ok()?
+        .get_cached_episode_snapshot_memory(anilist_id, preferred_provider_id)
+}
+
+#[uniffi::export]
+pub fn get_cached_extension_episodes(
+    anilist_id: u32,
+    preferred_provider_id: Option<String>,
+    season: Option<u32>,
+    duration_minutes: Option<u32>,
+    allow_stale: bool,
+) -> Option<EpisodeDiscoverySnapshot> {
+    manager()
+        .ok()?
+        .get_cached_episode_snapshot(
+            anilist_id,
+            preferred_provider_id,
+            season,
+            duration_minutes,
+            allow_stale,
+        )
+}
+
+#[uniffi::export]
+pub fn promote_extension_episode_discovery(request_key: String) {
+    if let Ok(m) = manager() {
+        m.promote_episode_discovery(&request_key);
+    }
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn discover_extension_episodes(
+    request: EpisodeDiscoveryRequest,
+) -> Result<EpisodeDiscoverySnapshot, ExtensionError> {
+    let trace_id = request.trace_id;
+    let work = manager()?.discover_episodes(request);
+    latency::measure(trace_id, "episodes-discovery", work).await
+}
+

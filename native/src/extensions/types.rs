@@ -500,3 +500,95 @@ pub struct ExtensionStateSnapshot {
     pub available_entries: Vec<AvailableExtensionRecord>,
     pub pool_stats: RuntimePoolStats,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, uniffi::Enum)]
+pub enum EpisodeAvailabilityStatus {
+    Available,
+    Unavailable,
+    RetryableError,
+    NotYetAired,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, uniffi::Enum)]
+pub enum EpisodeCacheFreshness {
+    None,
+    Fresh,
+    Stale,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+pub struct EpisodeDiscoveryRequest {
+    pub request_key: String,
+    pub query: AnimeQuery,
+    #[serde(default)]
+    pub anime_status: Option<String>,
+    #[serde(default)]
+    pub next_airing_episode: Option<u32>,
+    #[serde(default)]
+    pub duration_minutes: Option<u32>,
+    #[serde(default)]
+    pub preferred_provider_id: Option<String>,
+    #[serde(default)]
+    pub force_refresh: bool,
+    #[serde(default)]
+    pub speculative: bool,
+    pub priority: TaskPriority,
+    #[serde(default)]
+    pub trace_id: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+pub struct DiscoveredEpisodeItem {
+    pub key: String,
+    pub number: u32,
+    pub title: String,
+    pub thumbnail_url: Option<String>,
+    pub duration_ms: Option<u64>,
+    pub release_label: Option<String>,
+    pub has_sub: bool,
+    pub has_dub: bool,
+    pub provider_id: String,
+    pub provider_name: String,
+    pub provider_episode_id: String,
+    pub catalog_reference: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+pub struct EpisodeDiscoverySnapshot {
+    pub request_key: String,
+    pub operation_generation: u64,
+    pub status: EpisodeAvailabilityStatus,
+    pub status_message: String,
+    pub anime_match: Option<AnimeMatch>,
+    pub episodes: Vec<DiscoveredEpisodeItem>,
+    pub is_movie_or_single: bool,
+    pub active_provider_id: Option<String>,
+    pub active_provider_name: Option<String>,
+    pub has_enabled_extensions: bool,
+    pub available_provider_ids: Vec<String>,
+    pub available_provider_names: Vec<String>,
+    pub cache_freshness: EpisodeCacheFreshness,
+    pub is_initializing: bool,
+    pub error_title: Option<String>,
+    pub error_kind: Option<String>,
+    pub can_retry: bool,
+    pub open_extensions_settings: bool,
+    pub provider_outcomes: Vec<ProviderDiscoveryOutcome>,
+    pub cancelled: bool,
+    pub first_catalog_ms: Option<u64>,
+    pub total_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct EpisodeProviderSummary {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct EpisodeProviderRoster {
+    pub registry_generation: u64,
+    pub providers: Vec<EpisodeProviderSummary>,
+    pub cache_fingerprint: String,
+}
+

@@ -1243,3 +1243,462 @@ fn prefix_cancel_cancels_all_matching_provider_handles_and_releases_workers() {
     let _ = fs::remove_dir_all(storage.parent().unwrap());
 }
 
+#[test]
+fn rust_owned_episode_discovery_races_providers_and_cancels_slow_loser() {
+    use native_anime_core::extensions::types::{EpisodeAvailabilityStatus, EpisodeDiscoveryRequest};
+
+    let (storage, cache) = temp_dirs("phase2-race");
+    let mgr = Arc::new(ExtensionManager::new(true).unwrap());
+    mgr.configure_dirs(storage.clone(), cache).unwrap();
+
+    let slow_script = r#"
+        export default {
+            resolveAnime(q) {
+                const start = Date.now();
+                while (Date.now() - start < 5000) {}
+                return { provider_id: "race.slow", provider_anime_id: "s1", anilist_id: q.anilist_id, title: q.title };
+            },
+            getEpisodes() { return [{ id: "slow-1", number: 1, title: "Slow", has_sub: true, has_dub: false }]; },
+            getStreams() { return []; }
+        };
+    "#;
+    let fast_script = r#"
+        export default {
+            resolveAnime(q) {
+                return { provider_id: "race.fast", provider_anime_id: "f1", anilist_id: q.anilist_id, title: q.title, season: q.season, format: q.format, release_year: q.release_year };
+            },
+            getEpisodes() {
+                return [
+                    { id: "ep-1", number: 1, title: "Pilot", thumbnail_url: "https://cdn.example/1.jpg", has_sub: true, has_dub: true },
+                    { id: "ep-2", number: 2, title: "", thumbnail_url: "http://insecure.example/2.jpg", has_sub: true, has_dub: false }
+                ];
+            },
+            getStreams() { return []; }
+        };
+    "#;
+    mgr.install_extension_bytes(
+        make_manifest("race.slow", "1.0.0", slow_script, vec![], false),
+        slow_script.as_bytes(),
+        None,
+        ExtensionTrustState::Trusted,
+        None,
+        false,
+    )
+    .unwrap();
+    mgr.install_extension_bytes(
+        make_manifest("race.fast", "1.0.0", fast_script, vec![], false),
+        fast_script.as_bytes(),
+        None,
+        ExtensionTrustState::Trusted,
+        None,
+        false,
+    )
+    .unwrap();
+    mgr.reorder_extension_priorities(&["race.slow".to_owned(), "race.fast".to_owned()])
+        .unwrap();
+
+    let started = Instant::now();
+    let snap = test_rt()
+        .block_on(mgr.discover_episodes(EpisodeDiscoveryRequest {
+            request_key: "ep:phase2:race".to_owned(),
+            query: AnimeQuery {
+                anilist_id: Some(21),
+                title: "Race Test".to_owned(),
+                title_hints: vec![],
+                season: Some(1),
+                format: Some("TV".to_owned()),
+                release_year: Some(2025),
+            },
+            anime_status: Some("RELEASING".to_owned()),
+            next_airing_episode: Some(3),
+            duration_minutes: Some(24),
+            preferred_provider_id: Some("race.slow".to_owned()),
+            force_refresh: false,
+            speculative: false,
+            priority: TaskPriority::High,
+            trace_id: 901,
+        }))
+        .unwrap();
+
+    let elapsed = started.elapsed();
+    assert_eq!(snap.status, EpisodeAvailabilityStatus::Available);
+    assert_eq!(snap.active_provider_id.as_deref(), Some("race.fast"));
+    assert_eq!(snap.episodes.len(), 2);
+    assert_eq!(snap.episodes[0].key, "al-21-ep-1");
+    assert_eq!(snap.episodes[0].thumbnail_url.as_deref(), Some("https://cdn.example/1.jpg"));
+    assert_eq!(snap.episodes[0].duration_ms, Some(24 * 60_000));
+    assert!(snap.episodes[0].has_sub && snap.episodes[0].has_dub);
+    assert_eq!(snap.episodes[1].title, "Episode 2");
+    assert!(snap.episodes[1].thumbnail_url.is_none()); // http:// stripped
+    assert_eq!(snap.available_provider_ids, vec!["race.slow", "race.fast"]);
+    assert!(elapsed < Duration::from_secs(3), "expected fast winner without waiting 5s, got {elapsed:?}");
+    let wait_until = Instant::now() + Duration::from_millis(500);
+    while mgr.pool_stats().active_workers != 0 && Instant::now() < wait_until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(mgr.pool_stats().active_workers, 0);
+    let _ = fs::remove_dir_all(storage.parent().unwrap());
+}
+
+#[test]
+fn speculative_episode_discovery_promotes_and_expands_without_rerunning_first_provider() {
+    use native_anime_core::extensions::types::{EpisodeAvailabilityStatus, EpisodeDiscoveryRequest};
+
+    let (storage, cache) = temp_dirs("phase2-spec-expand");
+    let mgr = Arc::new(ExtensionManager::new(true).unwrap());
+    mgr.configure_dirs(storage.clone(), cache).unwrap();
+
+    let slow_script = r#"
+        export default {
+            resolveAnime() {
+                const start = Date.now();
+                while (Date.now() - start < 4000) {}
+                return null;
+            },
+            getEpisodes() { return []; },
+            getStreams() { return []; }
+        };
+    "#;
+    let fast_script = r#"
+        export default {
+            resolveAnime(q) {
+                return { provider_id: "exp.fast", provider_anime_id: "ff-1", anilist_id: q.anilist_id, title: q.title };
+            },
+            getEpisodes() {
+                return [{ id: "e1", number: 1, title: "Expanded Ep 1", has_sub: true, has_dub: false }];
+            },
+            getStreams() { return []; }
+        };
+    "#;
+    mgr.install_extension_bytes(
+        make_manifest("exp.slow", "1.0.0", slow_script, vec![], false),
+        slow_script.as_bytes(),
+        None,
+        ExtensionTrustState::Trusted,
+        None,
+        false,
+    )
+    .unwrap();
+    mgr.install_extension_bytes(
+        make_manifest("exp.fast", "1.0.0", fast_script, vec![], false),
+        fast_script.as_bytes(),
+        None,
+        ExtensionTrustState::Trusted,
+        None,
+        false,
+    )
+    .unwrap();
+    mgr.reorder_extension_priorities(&["exp.slow".to_owned(), "exp.fast".to_owned()])
+        .unwrap();
+
+    let mgr_spec = Arc::clone(&mgr);
+    let mgr_fg = Arc::clone(&mgr);
+    let req_spec = EpisodeDiscoveryRequest {
+        request_key: "prefetch:42".to_owned(),
+        query: AnimeQuery {
+            anilist_id: Some(42),
+            title: "Expand Show".to_owned(),
+            title_hints: vec![],
+            season: Some(1),
+            format: Some("TV".to_owned()),
+            release_year: Some(2025),
+        },
+        anime_status: None,
+        next_airing_episode: None,
+        duration_minutes: Some(22),
+        preferred_provider_id: None,
+        force_refresh: false,
+        speculative: true,
+        priority: TaskPriority::Low,
+        trace_id: 902,
+    };
+    let req_fg = EpisodeDiscoveryRequest {
+        request_key: "fg:42".to_owned(),
+        speculative: false,
+        priority: TaskPriority::High,
+        trace_id: 903,
+        ..req_spec.clone()
+    };
+
+    let (spec_snap, fg_snap) = test_rt().block_on(async move {
+        let t_spec = tokio::spawn(async move { mgr_spec.discover_episodes(req_spec).await.unwrap() });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        // Foreground joins same anime and promotes/expands the speculative op to full roster.
+        let t_fg = tokio::spawn(async move { mgr_fg.discover_episodes(req_fg).await.unwrap() });
+        (t_spec.await.unwrap(), t_fg.await.unwrap())
+    });
+
+    assert_eq!(spec_snap.status, EpisodeAvailabilityStatus::Available);
+    assert_eq!(fg_snap.status, EpisodeAvailabilityStatus::Available);
+    assert_eq!(fg_snap.active_provider_id.as_deref(), Some("exp.fast"));
+    assert_eq!(fg_snap.episodes[0].title, "Expanded Ep 1");
+    let wait_until = Instant::now() + Duration::from_millis(500);
+    while mgr.pool_stats().active_workers != 0 && Instant::now() < wait_until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(mgr.pool_stats().active_workers, 0);
+    let _ = fs::remove_dir_all(storage.parent().unwrap());
+}
+
+#[test]
+fn durable_extension_storage_survives_restart_update_and_uninstall_via_js() {
+    let (storage, cache) = temp_dirs("phase2-js-storage");
+    let script_v1 = r#"
+        export default {
+            resolveAnime(q) {
+                const prev = __still.storage.get("count");
+                const next = String((prev ? Number(prev) : 0) + 1);
+                const ok = __still.storage.set("count", next);
+                if (!ok) throw new Error("storage set failed");
+                return { provider_id: "store.a", provider_anime_id: "c-" + next, anilist_id: q.anilist_id, title: q.title };
+            },
+            getEpisodes(m) {
+                return [{ id: m.provider_anime_id, number: 1, title: "Count " + __still.storage.get("count"), has_sub: true, has_dub: false }];
+            },
+            getStreams() { return []; }
+        };
+    "#;
+    let script_v2 = format!("{script_v1}\n// compatible update 1.1.0");
+    let query = AnimeQuery {
+        anilist_id: Some(700),
+        title: "Persist Show".to_owned(),
+        title_hints: vec![],
+        season: Some(1),
+        format: Some("TV".to_owned()),
+        release_year: Some(2025),
+    };
+
+    // Process 1: cold write via __still.storage.set("count", "1").
+    {
+        let mgr = ExtensionManager::new(true).unwrap();
+        mgr.configure_dirs(storage.clone(), cache.clone()).unwrap();
+        mgr.install_extension_bytes(
+            make_manifest("store.a", "1.0.0", script_v1, vec![], false),
+            script_v1.as_bytes(),
+            None,
+            ExtensionTrustState::Trusted,
+            None,
+            false,
+        )
+        .unwrap();
+        let (_, eps) = test_rt()
+            .block_on(mgr.get_episodes_for_provider("store.a", query.clone(), TaskPriority::High))
+            .unwrap();
+        assert_eq!(eps[0].id, "c-1");
+        assert_eq!(mgr.storage().get("store.a", "count"), "1");
+        // Strictly isolated from another extension ID.
+        assert_eq!(mgr.storage().get("store.b", "count"), "");
+    }
+
+    // Process 2: fresh ExtensionManager simulates app restart, then compatible update 1.0.0 -> 1.1.0.
+    {
+        let mgr = ExtensionManager::new(true).unwrap();
+        mgr.configure_dirs(storage.clone(), cache.clone()).unwrap();
+        assert_eq!(mgr.storage().get("store.a", "count"), "1");
+        mgr.install_extension_bytes(
+            make_manifest("store.a", "1.1.0", &script_v2, vec![], false),
+            script_v2.as_bytes(),
+            None,
+            ExtensionTrustState::Trusted,
+            None,
+            false,
+        )
+        .unwrap();
+        let (_, eps) = test_rt()
+            .block_on(mgr.get_episodes_for_provider("store.a", query, TaskPriority::High))
+            .unwrap();
+        assert_eq!(eps[0].id, "c-2");
+        assert_eq!(mgr.storage().get("store.a", "count"), "2");
+
+        // Uninstall must wipe storage cleanly.
+        mgr.remove_extension("store.a").unwrap();
+        assert_eq!(mgr.storage().get("store.a", "count"), "");
+    }
+
+    // Process 3: confirm deletion persisted to disk.
+    let mgr_after = ExtensionManager::new(true).unwrap();
+    mgr_after.configure_dirs(storage.clone(), cache).unwrap();
+    assert_eq!(mgr_after.storage().get("store.a", "count"), "");
+    let _ = fs::remove_dir_all(storage.parent().unwrap());
+}
+
+#[test]
+fn episode_disk_cache_persists_across_restart_and_roster_tracks_content_sha256() {
+    use native_anime_core::extensions::types::EpisodeCacheFreshness;
+
+    let (storage, cache) = temp_dirs("phase2-cache-restart");
+    let script_v1 = r#"
+        export default {
+            resolveAnime(q) {
+                return { provider_id: "cache.ext", provider_anime_id: "a1", anilist_id: q.anilist_id, title: q.title };
+            },
+            getEpisodes() {
+                return [{ id: "ep-1", number: 1, title: "Saved Ep", has_sub: true, has_dub: false }];
+            },
+            getStreams() { return []; }
+        };
+    "#;
+    let script_v1_modified = format!("{script_v1}\n// changed bytes same version");
+    let query = AnimeQuery {
+        anilist_id: Some(808),
+        title: "Cached Show".to_owned(),
+        title_hints: vec![],
+        season: Some(1),
+        format: Some("TV".to_owned()),
+        release_year: Some(2025),
+    };
+
+    let fp_v1;
+    {
+        let mgr = ExtensionManager::new(true).unwrap();
+        mgr.configure_dirs(storage.clone(), cache.clone()).unwrap();
+        mgr.install_extension_bytes(
+            make_manifest("cache.ext", "1.0.0", script_v1, vec![], false),
+            script_v1.as_bytes(),
+            None,
+            ExtensionTrustState::Trusted,
+            None,
+            false,
+        )
+        .unwrap();
+        fp_v1 = mgr.provider_roster().cache_fingerprint;
+        let _ = test_rt()
+            .block_on(mgr.get_episodes_for_provider("cache.ext", query, TaskPriority::High))
+            .unwrap();
+    }
+
+    // Restarted manager serves persisted disk cache immediately without running JS.
+    let mgr2 = ExtensionManager::new(true).unwrap();
+    mgr2.configure_dirs(storage.clone(), cache).unwrap();
+    let cached = mgr2
+        .get_cached_episode_snapshot(808, None, Some(1), Some(24), true)
+        .expect("persisted disk episode cache should survive restart");
+    assert_eq!(cached.episodes.len(), 1);
+    assert_eq!(cached.episodes[0].title, "Saved Ep");
+    assert_eq!(cached.cache_freshness, EpisodeCacheFreshness::Fresh);
+
+    // Same version with different content SHA-256 must change fingerprint and miss old cache.
+    mgr2.install_extension_bytes(
+        make_manifest("cache.ext", "1.0.0", &script_v1_modified, vec![], false),
+        script_v1_modified.as_bytes(),
+        None,
+        ExtensionTrustState::Trusted,
+        None,
+        false,
+    )
+    .unwrap();
+    let fp_modified = mgr2.provider_roster().cache_fingerprint;
+    assert_ne!(fp_v1, fp_modified);
+    assert!(
+        mgr2.get_cached_episode_snapshot(808, None, Some(1), Some(24), true)
+            .is_none()
+    );
+
+    let _ = fs::remove_dir_all(storage.parent().unwrap());
+}
+
+#[test]
+fn episode_discovery_handles_movie_ep0_duplicate_ids_not_yet_aired_and_init_errors() {
+    use native_anime_core::extensions::discovery::{
+        classify_non_retryable_episode_error, map_discovered_episodes,
+    };
+    use native_anime_core::extensions::types::{
+        EpisodeAvailabilityStatus, EpisodeDiscoveryRequest, ExtensionEpisode,
+    };
+
+    let movie_eps = map_discovered_episodes(
+        50,
+        "Your Name",
+        Some("MOVIE"),
+        Some(106),
+        "p",
+        "P",
+        &[ExtensionEpisode {
+            id: "m-1".to_owned(),
+            number: 0,
+            title: None,
+            thumbnail_url: Some("https://cdn.example/m.jpg".to_owned()),
+            has_sub: true,
+            has_dub: true,
+            release_info: None,
+        }],
+        Some(7),
+    );
+    assert_eq!(movie_eps.len(), 1);
+    assert_eq!(movie_eps[0].number, 1);
+    assert_eq!(movie_eps[0].key, "al-50-ep-1");
+    assert_eq!(movie_eps[0].title, "Your Name");
+    assert_eq!(movie_eps[0].catalog_reference, Some(7));
+
+    let dup_eps = map_discovered_episodes(
+        60,
+        "Dup Show",
+        Some("TV"),
+        Some(24),
+        "p",
+        "P",
+        &[
+            ExtensionEpisode {
+                id: "b".to_owned(),
+                number: 1,
+                title: Some("Part B".to_owned()),
+                thumbnail_url: None,
+                has_sub: true,
+                has_dub: false,
+                release_info: None,
+            },
+            ExtensionEpisode {
+                id: "a".to_owned(),
+                number: 1,
+                title: Some("Part A".to_owned()),
+                thumbnail_url: None,
+                has_sub: true,
+                has_dub: false,
+                release_info: None,
+            },
+        ],
+        None,
+    );
+    assert_eq!(dup_eps[0].key, "al-60-ep-1-a");
+    assert_eq!(dup_eps[1].key, "al-60-ep-1-b");
+
+    let classified = classify_non_retryable_episode_error(
+        "BadProvider",
+        &ExtensionError::InitFailed {
+            detail: "syntax error".to_owned(),
+        },
+    )
+    .unwrap();
+    assert_eq!(classified.kind, "InitFailed");
+    assert!(!classified.can_retry);
+    assert!(classified.open_settings);
+
+    let (storage, cache) = temp_dirs("phase2-not-yet-aired");
+    let mgr = ExtensionManager::new(true).unwrap();
+    mgr.configure_dirs(storage.clone(), cache).unwrap();
+    let snap = test_rt()
+        .block_on(mgr.discover_episodes(EpisodeDiscoveryRequest {
+            request_key: "ep:upcoming".to_owned(),
+            query: AnimeQuery {
+                anilist_id: Some(99999),
+                title: "Upcoming".to_owned(),
+                title_hints: vec![],
+                season: None,
+                format: Some("TV".to_owned()),
+                release_year: Some(2027),
+            },
+            anime_status: Some("NOT_YET_RELEASED".to_owned()),
+            next_airing_episode: None,
+            duration_minutes: None,
+            preferred_provider_id: None,
+            force_refresh: false,
+            speculative: false,
+            priority: TaskPriority::High,
+            trace_id: 0,
+        }))
+        .unwrap();
+    assert_eq!(snap.status, EpisodeAvailabilityStatus::NotYetAired);
+    let _ = fs::remove_dir_all(storage.parent().unwrap());
+}
+
+

@@ -1,7 +1,9 @@
-use crate::extensions::cache::{ExtensionCache, unix_ms};
+use crate::extensions::cache::{CacheFreshness, ExtensionCache, unix_ms};
 use crate::extensions::discovery::{
-    EnabledExtension, cached_provider_episodes, discover_sources_progressive,
-    load_provider_episodes, resolve_single_provider_streams,
+    EnabledExtension, cached_provider_episodes, cached_provider_episodes_with_freshness,
+    discover_episodes_concurrently, discover_sources_progressive, is_movie_or_single_format,
+    load_provider_episodes, map_discovered_episodes, rank_providers,
+    resolve_single_provider_streams,
 };
 use crate::extensions::latency::{self, Metric};
 use crate::extensions::manifest::{
@@ -15,18 +17,20 @@ use crate::extensions::runtime::{
     LOW_MEMORY_LIMIT_BYTES,
 };
 use crate::extensions::scheduler::{CancelHandle, PriorityScheduler};
-use crate::extensions::security::compare_versions;
+use crate::extensions::security::{compare_versions, sha256_hex};
 use crate::extensions::matching::{build_bounded_search_queries, evaluate_candidate};
 use crate::extensions::types::{
     AnimeMatch, AnimeMatchCandidate, AnimeQuery, AvailableExtensionRecord, DiscoveryResult,
-    EpisodeLookupHint, ExtensionDeviceConfig, ExtensionEpisode, ExtensionEpisodeCatalog,
-    ExtensionError, ExtensionHealthSnapshot, ExtensionLifecycleState, ExtensionManifest,
-    ExtensionStateSnapshot, ExtensionTrustState, InstalledExtensionRecord, MatchConfidence,
-    NetworkPermissions, PlaybackSource, RepositoryManifest, RepositoryRecord, RuntimePoolStats,
-    RuntimeTestStats, STILL_SDK_VERSION, StreamPreferences, TaskPriority,
+    EpisodeAvailabilityStatus, EpisodeCacheFreshness, EpisodeDiscoveryRequest,
+    EpisodeDiscoverySnapshot, EpisodeLookupHint, EpisodeProviderRoster, EpisodeProviderSummary,
+    ExtensionDeviceConfig, ExtensionEpisode, ExtensionEpisodeCatalog, ExtensionError,
+    ExtensionHealthSnapshot, ExtensionLifecycleState, ExtensionManifest, ExtensionStateSnapshot,
+    ExtensionTrustState, InstalledExtensionRecord, MatchConfidence, NetworkPermissions,
+    PlaybackSource, RepositoryManifest, RepositoryRecord,
+    RuntimePoolStats, RuntimeTestStats, STILL_SDK_VERSION, StreamPreferences, TaskPriority,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{
@@ -37,6 +41,107 @@ use std::time::{Duration, Instant};
 
 const WARMUP_KEY: &str = "startup/provider-warmup";
 const STATE_FILE: &str = "state.json";
+const MAX_AVAILABILITY_MEM_ENTRIES: usize = 48;
+const AVAILABILITY_FRESH_WITH_EPISODES: Duration = Duration::from_secs(90);
+const AVAILABILITY_DISPLAY_WITH_EPISODES: Duration = Duration::from_secs(300);
+const AVAILABILITY_EMPTY_TTL: Duration = Duration::from_secs(15);
+pub const EPISODE_LOOKUP_BUDGET: Duration = Duration::from_secs(12);
+
+type AvailabilityKey = (u32, Option<String>);
+
+struct CachedAvailability {
+    snapshot: EpisodeDiscoverySnapshot,
+    fresh_until: Instant,
+    display_until: Instant,
+}
+
+struct AvailabilityMemCache {
+    entries: HashMap<AvailabilityKey, CachedAvailability>,
+    order: VecDeque<AvailabilityKey>,
+}
+
+impl AvailabilityMemCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn get_fresh(&mut self, key: &AvailabilityKey, now: Instant) -> Option<EpisodeDiscoverySnapshot> {
+        let entry = self.entries.get(key)?;
+        if entry.fresh_until > now {
+            Some(entry.snapshot.clone())
+        } else {
+            None
+        }
+    }
+
+    fn get_display(
+        &mut self,
+        key: &AvailabilityKey,
+        now: Instant,
+    ) -> Option<(EpisodeDiscoverySnapshot, EpisodeCacheFreshness)> {
+        let entry = self.entries.get(key)?;
+        if entry.fresh_until > now {
+            Some((entry.snapshot.clone(), EpisodeCacheFreshness::Fresh))
+        } else if entry.display_until > now {
+            let mut snap = entry.snapshot.clone();
+            snap.cache_freshness = EpisodeCacheFreshness::Stale;
+            Some((snap, EpisodeCacheFreshness::Stale))
+        } else {
+            self.entries.remove(key);
+            self.order.retain(|k| k != key);
+            None
+        }
+    }
+
+    fn insert(&mut self, key: AvailabilityKey, snapshot: EpisodeDiscoverySnapshot, now: Instant) {
+        let has_episodes = !snapshot.episodes.is_empty();
+        let (fresh_ttl, display_ttl) = if has_episodes {
+            (AVAILABILITY_FRESH_WITH_EPISODES, AVAILABILITY_DISPLAY_WITH_EPISODES)
+        } else {
+            (AVAILABILITY_EMPTY_TTL, AVAILABILITY_EMPTY_TTL)
+        };
+        if !self.entries.contains_key(&key) {
+            self.order.push_back(key.clone());
+        }
+        self.entries.insert(
+            key,
+            CachedAvailability {
+                snapshot,
+                fresh_until: now + fresh_ttl,
+                display_until: now + display_ttl,
+            },
+        );
+        while self.entries.len() > MAX_AVAILABILITY_MEM_ENTRIES {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn remove(&mut self, key: &AvailabilityKey) {
+        self.entries.remove(key);
+        self.order.retain(|k| k != key);
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+}
+
+struct ActiveEpisodeOp {
+    request_key: String,
+    speculative: bool,
+    force_refresh: bool,
+    cancel: CancelHandle,
+    expand_tx: tokio::sync::watch::Sender<bool>,
+    done_rx: tokio::sync::watch::Receiver<Option<EpisodeDiscoverySnapshot>>,
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct PersistedState {
@@ -59,6 +164,9 @@ pub struct ExtensionManager {
     cache: Arc<ExtensionCache>,
     provider_snapshot: RwLock<Option<Vec<EnabledExtension>>>,
     provider_generation: AtomicU64,
+    availability_generation: AtomicU64,
+    availability_cache: Mutex<AvailabilityMemCache>,
+    active_episode_ops: Mutex<HashMap<AvailabilityKey, Arc<ActiveEpisodeOp>>>,
     provider_snapshot_loader: Mutex<()>,
     network: Arc<ExtensionNetworkBridge>,
     storage: Arc<ExtensionStorage>,
@@ -107,6 +215,9 @@ impl ExtensionManager {
             cache: Arc::new(ExtensionCache::default()),
             provider_snapshot: RwLock::new(None),
             provider_generation: AtomicU64::new(0),
+            availability_generation: AtomicU64::new(0),
+            availability_cache: Mutex::new(AvailabilityMemCache::new()),
+            active_episode_ops: Mutex::new(HashMap::new()),
             provider_snapshot_loader: Mutex::new(()),
             network,
             storage: Arc::new(ExtensionStorage::default()),
@@ -131,6 +242,7 @@ impl ExtensionManager {
             detail: format!("Failed creating extension cache dir: {e}"),
         })?;
         self.cache.configure_root(cache_dir);
+        self.storage.configure_root(&storage_dir);
         let state_path = storage_dir.join(STATE_FILE);
         let loaded = if state_path.exists() {
             fs::read_to_string(&state_path)
@@ -206,6 +318,10 @@ impl ExtensionManager {
         self.scheduler.set_memory_pressure(level);
         if level >= 10 {
             self.cache.trim_memory();
+            self.availability_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
         }
         if let Some(rt) = self
             .runtime
@@ -251,6 +367,31 @@ impl ExtensionManager {
             .unwrap_or_else(|e| e.into_inner());
         self.provider_generation.fetch_add(1, Ordering::Release);
         *snapshot = None;
+        drop(snapshot);
+        self.invalidate_episode_availability();
+    }
+
+    pub fn availability_generation(&self) -> u64 {
+        self.availability_generation.load(Ordering::Acquire)
+    }
+
+    pub fn invalidate_episode_availability(&self) {
+        self.availability_generation.fetch_add(1, Ordering::AcqRel);
+        self.availability_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        let ops: Vec<Arc<ActiveEpisodeOp>> = self
+            .active_episode_ops
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .map(|(_, op)| op)
+            .collect();
+        for op in ops {
+            op.cancel.cancel();
+            self.cancel_request(&op.request_key);
+        }
     }
 
     fn persist_state_locked(&self, state: &PersistedState) -> Result<(), ExtensionError> {
@@ -1853,8 +1994,396 @@ impl ExtensionManager {
         Ok(candidates)
     }
 
+    pub fn provider_roster(&self) -> EpisodeProviderRoster {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let registry_generation = self.provider_generation.load(Ordering::Acquire);
+        let mut enabled: Vec<&InstalledExtensionRecord> = guard
+            .installed
+            .values()
+            .filter(|rec| rec.enabled && rec.trust_state == ExtensionTrustState::Trusted)
+            .collect();
+        enabled.sort_by(|a, b| {
+            a.priority
+                .cmp(&b.priority)
+                .then_with(|| a.manifest.id.cmp(&b.manifest.id))
+        });
+        let fp_payload: Vec<(&str, &str, &str, &str)> = enabled
+            .iter()
+            .map(|r| {
+                (
+                    r.manifest.id.as_str(),
+                    r.manifest.version.as_str(),
+                    r.manifest.sha256.as_str(),
+                    r.settings_json.as_str(),
+                )
+            })
+            .collect();
+        let cache_fingerprint = sha256_hex(
+            &serde_json::to_vec(&fp_payload).unwrap_or_default(),
+        );
+        let providers = enabled
+            .into_iter()
+            .map(|r| EpisodeProviderSummary {
+                id: r.manifest.id.clone(),
+                name: r.manifest.name.clone(),
+            })
+            .collect();
+        EpisodeProviderRoster {
+            registry_generation,
+            providers,
+            cache_fingerprint,
+        }
+    }
+
+    pub fn get_cached_episode_snapshot_memory(
+        &self,
+        anilist_id: u32,
+        preferred_provider_id: Option<String>,
+    ) -> Option<EpisodeDiscoverySnapshot> {
+        if anilist_id == 0 {
+            return None;
+        }
+        let key = (anilist_id, preferred_provider_id);
+        let now = Instant::now();
+        self.availability_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_display(&key, now)
+            .map(|(snap, _)| snap)
+    }
+
+    pub fn get_cached_episode_snapshot(
+        &self,
+        anilist_id: u32,
+        preferred_provider_id: Option<String>,
+        season: Option<u32>,
+        duration_minutes: Option<u32>,
+        allow_stale: bool,
+    ) -> Option<EpisodeDiscoverySnapshot> {
+        if anilist_id == 0 {
+            return None;
+        }
+        let key = (anilist_id, preferred_provider_id.clone());
+        let now = Instant::now();
+        {
+            let mut mem = self
+                .availability_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some((snap, freshness)) = mem.get_display(&key, now)
+                && (allow_stale || freshness == EpisodeCacheFreshness::Fresh || !snap.episodes.is_empty())
+            {
+                return Some(snap);
+            }
+        }
+        let providers = self.load_enabled_providers(None).ok()?;
+        if providers.is_empty() {
+            return None;
+        }
+        let ranked = rank_providers(
+            providers,
+            preferred_provider_id.as_deref(),
+            None,
+            &self.network,
+        );
+        let all_ids: Vec<String> = ranked.iter().map(|p| p.manifest.id.clone()).collect();
+        let all_names: Vec<String> = ranked.iter().map(|p| p.manifest.name.clone()).collect();
+        let probe_query = AnimeQuery {
+            anilist_id: Some(anilist_id),
+            title: String::new(),
+            title_hints: Vec::new(),
+            season,
+            format: None,
+            release_year: None,
+        };
+        let op_gen = self.availability_generation.load(Ordering::Acquire);
+        for provider in &ranked {
+            if let Some((matched, episodes, freshness)) =
+                cached_provider_episodes_with_freshness(
+                    provider,
+                    &probe_query,
+                    &self.cache,
+                    allow_stale,
+                )
+                && !episodes.is_empty()
+            {
+                let reference =
+                    self.cache
+                        .remember_episode_reference(provider, &probe_query, &matched, &episodes);
+                let items = map_discovered_episodes(
+                    anilist_id,
+                    &matched.title,
+                    matched.format.as_deref(),
+                    duration_minutes,
+                    &provider.manifest.id,
+                    &provider.manifest.name,
+                    &episodes,
+                    reference,
+                );
+                if !items.is_empty() {
+                    let is_single = is_movie_or_single_format(matched.format.as_deref(), None);
+                    return Some(EpisodeDiscoverySnapshot {
+                        request_key: String::new(),
+                        operation_generation: op_gen,
+                        status: EpisodeAvailabilityStatus::Available,
+                        status_message: format!(
+                            "{} episode(s) ready via {}",
+                            items.len(),
+                            provider.manifest.name
+                        ),
+                        anime_match: Some(matched),
+                        episodes: items,
+                        is_movie_or_single: is_single,
+                        active_provider_id: Some(provider.manifest.id.clone()),
+                        active_provider_name: Some(provider.manifest.name.clone()),
+                        has_enabled_extensions: true,
+                        available_provider_ids: all_ids,
+                        available_provider_names: all_names,
+                        cache_freshness: match freshness {
+                            CacheFreshness::Fresh => EpisodeCacheFreshness::Fresh,
+                            CacheFreshness::Stale => EpisodeCacheFreshness::Stale,
+                        },
+                        is_initializing: false,
+                        error_title: None,
+                        error_kind: None,
+                        can_retry: false,
+                        open_extensions_settings: false,
+                        provider_outcomes: Vec::new(),
+                        cancelled: false,
+                        first_catalog_ms: Some(0),
+                        total_ms: 0,
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    pub fn promote_episode_discovery(&self, request_key: &str) {
+        let op = {
+            let ops = self
+                .active_episode_ops
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            ops.values()
+                .find(|op| op.request_key == request_key)
+                .cloned()
+        };
+        if let Some(op) = op {
+            let _ = op.expand_tx.send(true);
+            latency::add(Metric::SpeculativePromoted, 1);
+            self.promote_request(&op.request_key);
+        } else {
+            self.promote_request(request_key);
+        }
+    }
+
+    pub async fn discover_episodes(
+        &self,
+        request: EpisodeDiscoveryRequest,
+    ) -> Result<EpisodeDiscoverySnapshot, ExtensionError> {
+        if request.priority != TaskPriority::Low && !request.speculative {
+            self.promote_warmup();
+        }
+        let anilist_id = request.query.anilist_id.unwrap_or(0);
+        let key: AvailabilityKey = (anilist_id, request.preferred_provider_id.clone());
+        let op_gen = self.availability_generation.load(Ordering::Acquire);
+
+        if !request.force_refresh && anilist_id > 0 {
+            let mut mem = self
+                .availability_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = mem.get_fresh(&key, Instant::now()) {
+                return Ok(cached);
+            }
+        }
+
+        // Coalesce equivalent in-flight lookups and promote/expand speculative runs when foreground joins.
+        let join_op = if anilist_id > 0 {
+            let mut ops = self
+                .active_episode_ops
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = ops.get(&key) {
+                if !request.force_refresh || existing.force_refresh {
+                    let cloned = Arc::clone(existing);
+                    if !request.speculative && cloned.speculative {
+                        let _ = cloned.expand_tx.send(true);
+                        self.promote_request(&cloned.request_key);
+                    }
+                    Some(cloned)
+                } else {
+                    if let Some(superseded) = ops.remove(&key) {
+                        superseded.cancel.cancel();
+                        self.cancel_request(&superseded.request_key);
+                    }
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(op) = join_op {
+            let mut done_rx = op.done_rx.clone();
+            loop {
+                if let Some(snap) = done_rx.borrow().clone() {
+                    return Ok(snap);
+                }
+                if done_rx.changed().await.is_err() {
+                    return Err(ExtensionError::Cancelled {
+                        detail: "Coalesced episode lookup was cancelled".to_owned(),
+                    });
+                }
+            }
+        }
+
+        let providers = self.load_enabled_providers(None)?;
+        let deadline = Instant::now() + EPISODE_LOOKUP_BUDGET;
+        let op_cancel = self.register_cancel(&request.request_key);
+        let (expand_tx, expand_rx) = tokio::sync::watch::channel(!request.speculative);
+        let (done_tx, done_rx) = tokio::sync::watch::channel(None);
+        let op = Arc::new(ActiveEpisodeOp {
+            request_key: request.request_key.clone(),
+            speculative: request.speculative,
+            force_refresh: request.force_refresh,
+            cancel: op_cancel.clone(),
+            expand_tx,
+            done_rx,
+        });
+        if anilist_id > 0 {
+            self.active_episode_ops
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key.clone(), Arc::clone(&op));
+        }
+
+        let pinned_matches = if anilist_id > 0 {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            providers
+                .iter()
+                .filter_map(|p| {
+                    let pk = pin_key(&p.manifest.id, anilist_id, request.query.season);
+                    guard
+                        .pinned_matches
+                        .get(&pk)
+                        .cloned()
+                        .map(|m| (p.manifest.id.clone(), m))
+                })
+                .collect()
+        } else {
+            HashMap::new()
+        };
+
+        let request_key_for_cleanup = request.request_key.clone();
+        let force_refresh = request.force_refresh;
+        let speculative = request.speculative;
+        let runtime = self.ensure_runtime();
+        let snapshot = self
+            .cache
+            .track_generation(discover_episodes_concurrently(
+                request,
+                providers,
+                op_gen,
+                deadline,
+                runtime,
+                Arc::clone(&self.cache),
+                Arc::clone(&self.network),
+                Arc::clone(&self.scheduler),
+                op_cancel.clone(),
+                Some(expand_rx),
+                pinned_matches,
+                |per_key, handle| {
+                    self.active_cancels
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(per_key.to_owned(), handle);
+                },
+                |per_key| {
+                    self.active_cancels
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(per_key);
+                },
+                |provider_id| {
+                    self.set_lifecycle_state(provider_id, ExtensionLifecycleState::Ready);
+                },
+                |provider_id, err| {
+                    if matches!(
+                        err,
+                        ExtensionError::InitFailed { .. }
+                            | ExtensionError::IncompatibleSdk { .. }
+                            | ExtensionError::InvalidManifest { .. }
+                            | ExtensionError::MemoryLimit { .. }
+                            | ExtensionError::IntegrityMismatch { .. }
+                    ) {
+                        latency::add(Metric::ProviderFailure, 1);
+                        self.set_lifecycle_state(provider_id, ExtensionLifecycleState::Failed);
+                    }
+                },
+            ))
+            .await;
+
+        // Clean up active registration and cancel handle.
+        {
+            let mut ops = self
+                .active_episode_ops
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if ops
+                .get(&key)
+                .is_some_and(|current| Arc::ptr_eq(current, &op))
+            {
+                ops.remove(&key);
+            }
+        }
+        {
+            let mut cancels = self
+                .active_cancels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if cancels
+                .get(&request_key_for_cleanup)
+                .is_some_and(|h| h.is_same_request(&op_cancel))
+            {
+                cancels.remove(&request_key_for_cleanup);
+            }
+        }
+
+        let current_gen = self.availability_generation.load(Ordering::Acquire);
+        let cacheable = !snapshot.cancelled
+            && snapshot.status != EpisodeAvailabilityStatus::RetryableError
+            && !snapshot.is_initializing
+            && snapshot.has_enabled_extensions
+            && snapshot.error_kind.is_none()
+            && !(speculative && snapshot.episodes.is_empty())
+            && current_gen == op_gen;
+        if cacheable && anilist_id > 0 {
+            self.availability_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key, snapshot.clone(), Instant::now());
+        } else if force_refresh && cacheable && anilist_id > 0 {
+            self.availability_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key);
+        }
+
+        let _ = done_tx.send(Some(snapshot.clone()));
+        Ok(snapshot)
+    }
+
     pub fn clear_cache(&self) {
+        self.invalidate_episode_availability();
         self.cache.clear_all();
+    }
+
+    pub fn storage(&self) -> &ExtensionStorage {
+        &self.storage
     }
 }
 

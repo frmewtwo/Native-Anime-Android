@@ -23,7 +23,6 @@ type InflightGetsMap = HashMap<String, Weak<AsyncMutex<Option<HttpResponse>>>>;
 
 static EXT_GLOBAL_SLOTS: Semaphore = Semaphore::const_new(4);
 static HOST_SLOTS: OnceLock<Mutex<HashMap<String, Arc<Semaphore>>>> = OnceLock::new();
-static INFLIGHT_GETS: OnceLock<Mutex<InflightGetsMap>> = OnceLock::new();
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HttpRequest {
@@ -102,6 +101,7 @@ pub struct ExtensionNetworkBridge {
     client: reqwest::Client,
     budgets: Mutex<HashMap<String, ProviderBudgetState>>,
     conditional: Mutex<(HashMap<String, ConditionalEntry>, VecDeque<String>)>,
+    inflight_gets: Mutex<InflightGetsMap>,
     allow_loopback_tests: bool,
 }
 
@@ -121,7 +121,7 @@ impl ExtensionNetworkBridge {
                     detail: format!("Failed building extension HTTP client: {e}"),
                 })?
         } else {
-            // Reuse STILL's persistent, rustls-backed, redirect-disabled Reqwest client.
+            // Reuse STILL's persistent, rustls-backed, DNS-SSRF-guarded, redirect-disabled Reqwest client.
             crate::network::client()
                 .map_err(|e| ExtensionError::ProviderUnavailable {
                     detail: e.to_string(),
@@ -132,6 +132,7 @@ impl ExtensionNetworkBridge {
             client,
             budgets: Mutex::new(HashMap::new()),
             conditional: Mutex::new((HashMap::new(), VecDeque::new())),
+            inflight_gets: Mutex::new(HashMap::new()),
             allow_loopback_tests,
         })
     }
@@ -380,8 +381,8 @@ impl ExtensionNetworkBridge {
             }))
         .then(key);
         let coalesced_slot = dedup_key.as_ref().map(|key| {
-            let mut map = INFLIGHT_GETS
-                .get_or_init(|| Mutex::new(HashMap::new()))
+            let mut map = self
+                .inflight_gets
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if let Some(slot) = map.get(key).and_then(Weak::upgrade) {
@@ -423,6 +424,7 @@ impl ExtensionNetworkBridge {
                 safe_headers,
                 request.body,
                 dedup_key.as_deref(),
+                deadline,
             ),
         )
         .await
@@ -469,6 +471,7 @@ impl ExtensionNetworkBridge {
         headers: Vec<ExtensionHeader>,
         body: Option<String>,
         conditional_key: Option<&str>,
+        deadline: tokio::time::Instant,
     ) -> Result<HttpResponse, ExtensionError> {
         let initial_origin = current_url.origin();
         let mut forward_headers = true;
@@ -505,9 +508,16 @@ impl ExtensionNetworkBridge {
 
             let mut attempt = 0u32;
             let response = loop {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(ExtensionError::NetworkTimeout {
+                        detail: "HTTP request budget exhausted".to_owned(),
+                    });
+                }
                 let mut req = self
                     .client
-                    .request(current_method.clone(), current_url.clone());
+                    .request(current_method.clone(), current_url.clone())
+                    .timeout(remaining);
                 for h in &headers {
                     if forward_headers
                         || matches!(
@@ -545,6 +555,7 @@ impl ExtensionNetworkBridge {
                 match result {
                     Ok(resp) => {
                         let status = resp.status();
+                        let retry_delay = Duration::from_millis(200);
                         if matches!(
                             status,
                             StatusCode::BAD_GATEWAY
@@ -553,9 +564,11 @@ impl ExtensionNetworkBridge {
                         ) && !resp.headers().contains_key("retry-after")
                             && attempt == 0
                             && current_method == Method::GET
+                            && deadline.saturating_duration_since(tokio::time::Instant::now())
+                                > retry_delay + Duration::from_millis(100)
                         {
                             attempt += 1;
-                            tokio::time::sleep(Duration::from_millis(200)).await;
+                            tokio::time::sleep(retry_delay).await;
                             continue;
                         }
                         break resp;
@@ -563,7 +576,9 @@ impl ExtensionNetworkBridge {
                     Err(err)
                         if (err.is_connect() || err.is_timeout())
                             && attempt == 0
-                            && current_method == Method::GET =>
+                            && current_method == Method::GET
+                            && deadline.saturating_duration_since(tokio::time::Instant::now())
+                                > Duration::from_millis(300) =>
                     {
                         attempt += 1;
                         tokio::time::sleep(Duration::from_millis(200)).await;

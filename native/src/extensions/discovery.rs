@@ -1,6 +1,6 @@
 use crate::extensions::cache::{
-    CacheNamespace, EPISODE_TTL, ExtensionCache, ExtensionCacheKey, MAPPING_TTL, WINNER_TTL,
-    unix_ms,
+    CacheFreshness, CacheNamespace, EPISODE_STALE_GRACE, EPISODE_TTL, ExtensionCache,
+    ExtensionCacheKey, MAPPING_STALE_GRACE, MAPPING_TTL, WINNER_TTL, unix_ms,
 };
 use crate::extensions::latency::{self, Metric};
 use crate::extensions::network_bridge::ExtensionNetworkBridge;
@@ -8,9 +8,11 @@ use crate::extensions::runtime::ExtensionRuntimeHost;
 use crate::extensions::scheduler::{CancelHandle, PriorityScheduler, WorkerPermit};
 use crate::extensions::security::validate_media_url;
 use crate::extensions::types::{
-    AnimeMatch, AnimeQuery, AudioVariant, DiscoveryResult, DiscoveryUpdate, EpisodeLookupHint,
-    ExtensionEpisode, ExtensionError, ExtensionManifest, PlaybackSource, ProviderDiscoveryOutcome,
-    ProviderHealthStatus, StreamPreferences, StreamTransport, SubtitleTrack, TaskPriority,
+    AnimeMatch, AnimeQuery, AudioVariant, DiscoveredEpisodeItem, DiscoveryResult, DiscoveryUpdate,
+    EpisodeAvailabilityStatus, EpisodeCacheFreshness, EpisodeDiscoveryRequest,
+    EpisodeDiscoverySnapshot, EpisodeLookupHint, ExtensionEpisode, ExtensionError,
+    ExtensionManifest, PlaybackSource, ProviderDiscoveryOutcome, ProviderHealthStatus,
+    StreamPreferences, StreamTransport, SubtitleTrack, TaskPriority,
 };
 use futures_util::{StreamExt, stream};
 use serde::Deserialize;
@@ -209,20 +211,22 @@ pub fn anime_match_is_compatible(query: &AnimeQuery, matched: &AnimeMatch) -> bo
     true
 }
 
-fn mapping_key(provider: &EnabledExtension, query: &AnimeQuery) -> String {
-    ExtensionCacheKey::mapping(
+pub fn mapping_key(provider: &EnabledExtension, query: &AnimeQuery) -> String {
+    ExtensionCacheKey::mapping_with_content(
         &provider.manifest.id,
         &provider.manifest.version,
+        &provider.manifest.sha256,
         query.anilist_id.unwrap_or(0),
         query.season,
         &provider.settings_json,
     )
 }
 
-fn episodes_key(provider: &EnabledExtension, matched: &AnimeMatch) -> String {
-    ExtensionCacheKey::episodes(
+pub fn episodes_key(provider: &EnabledExtension, matched: &AnimeMatch) -> String {
+    ExtensionCacheKey::episodes_with_content(
         &provider.manifest.id,
         &provider.manifest.version,
+        &provider.manifest.sha256,
         &matched.provider_anime_id,
         &provider.settings_json,
     )
@@ -233,10 +237,19 @@ fn cached_mapping(
     query: &AnimeQuery,
     cache: &ExtensionCache,
 ) -> Option<AnimeMatch> {
+    cached_mapping_with_freshness(provider, query, cache, false).map(|(m, _)| m)
+}
+
+fn cached_mapping_with_freshness(
+    provider: &EnabledExtension,
+    query: &AnimeQuery,
+    cache: &ExtensionCache,
+    allow_stale: bool,
+) -> Option<(AnimeMatch, CacheFreshness)> {
     query.anilist_id.filter(|id| *id > 0)?;
     cache
-        .get_mapping(&mapping_key(provider, query))
-        .filter(|matched| anime_match_is_compatible(query, matched))
+        .get_mapping_with_freshness(&mapping_key(provider, query), allow_stale)
+        .filter(|(matched, _)| anime_match_is_compatible(query, matched))
 }
 
 pub fn cached_provider_episodes(
@@ -244,10 +257,25 @@ pub fn cached_provider_episodes(
     query: &AnimeQuery,
     cache: &ExtensionCache,
 ) -> Option<(AnimeMatch, Vec<ExtensionEpisode>)> {
-    let matched = cached_mapping(provider, query, cache)?;
-    cache
-        .get_episodes(&episodes_key(provider, &matched))
-        .map(|episodes| (matched, episodes))
+    cached_provider_episodes_with_freshness(provider, query, cache, false)
+        .map(|(matched, episodes, _)| (matched, episodes))
+}
+
+pub fn cached_provider_episodes_with_freshness(
+    provider: &EnabledExtension,
+    query: &AnimeQuery,
+    cache: &ExtensionCache,
+    allow_stale: bool,
+) -> Option<(AnimeMatch, Vec<ExtensionEpisode>, CacheFreshness)> {
+    let (matched, map_fresh) = cached_mapping_with_freshness(provider, query, cache, allow_stale)?;
+    let (episodes, ep_fresh) =
+        cache.get_episodes_with_freshness(&episodes_key(provider, &matched), allow_stale)?;
+    let freshness = if map_fresh == CacheFreshness::Fresh && ep_fresh == CacheFreshness::Fresh {
+        CacheFreshness::Fresh
+    } else {
+        CacheFreshness::Stale
+    };
+    Some((matched, episodes, freshness))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -327,7 +355,8 @@ pub async fn load_provider_episodes(
             })?;
         let Some(matched) = matched else {
             if al_id > 0 {
-                cache.put(
+                // Memory-only negative sentinel: never persist transient absence to disk.
+                cache.put_memory_only(
                     CacheNamespace::Mappings,
                     &missing_key,
                     &provider.manifest.id,
@@ -349,13 +378,14 @@ pub async fn load_provider_episodes(
             });
         }
         if al_id > 0 {
-            cache.put(
+            cache.put_with_stale(
                 CacheNamespace::Mappings,
                 &map_key,
                 &provider.manifest.id,
                 &provider.manifest.version,
                 &matched,
                 MAPPING_TTL,
+                MAPPING_STALE_GRACE,
             );
         }
         matched
@@ -398,14 +428,27 @@ pub async fn load_provider_episodes(
                 serde_json::from_str(&raw).map_err(|_| ExtensionError::EpisodeUnavailable {
                     detail: format!("{} returned invalid episode list", provider.manifest.name),
                 })?;
-            cache.put(
-                CacheNamespace::Episodes,
-                &ep_key,
-                &provider.manifest.id,
-                &provider.manifest.version,
-                &list,
-                EPISODE_TTL,
-            );
+            if !list.is_empty() {
+                cache.put_with_stale(
+                    CacheNamespace::Episodes,
+                    &ep_key,
+                    &provider.manifest.id,
+                    &provider.manifest.version,
+                    &list,
+                    EPISODE_TTL,
+                    EPISODE_STALE_GRACE,
+                );
+            } else {
+                // Avoid long-lived disk caching of empty episode lists.
+                cache.put_memory_only(
+                    CacheNamespace::Episodes,
+                    &ep_key,
+                    &provider.manifest.id,
+                    &provider.manifest.version,
+                    &list,
+                    Duration::from_secs(15),
+                );
+            }
             list
         };
 
@@ -445,9 +488,10 @@ pub async fn resolve_single_provider_streams(
     let make_stream_key = |reference: Option<&(AnimeMatch, ExtensionEpisode)>| {
         format!(
             "{}:s={}:quality={:?}:server={:?}:episode_id={:?}",
-            ExtensionCacheKey::stream(
+            ExtensionCacheKey::stream_with_content(
                 &provider.manifest.id,
                 &provider.manifest.version,
+                &provider.manifest.sha256,
                 al_id,
                 episode_number,
                 prefs.audio,
@@ -804,6 +848,731 @@ pub fn error_kind_label(err: &ExtensionError) -> &'static str {
         ExtensionError::QueueFull { .. } => "QueueFull",
         ExtensionError::Cancelled { .. } => "Cancelled",
         ExtensionError::Internal { .. } => "Internal",
+    }
+}
+
+pub const NO_EXTENSIONS_ENABLED_MESSAGE: &str =
+    "No playback extensions are enabled. Add and trust an extension in Settings → Extensions.";
+
+pub fn is_movie_or_single_format(format: Option<&str>, episode_count_hint: Option<u32>) -> bool {
+    match format.map(|f| f.trim().to_ascii_uppercase()).as_deref() {
+        Some("MOVIE") => true,
+        Some("OVA" | "SPECIAL" | "ONA") if episode_count_hint == Some(1) => true,
+        _ => false,
+    }
+}
+
+pub fn episode_request_key(base_key: &str, provider_id: &str) -> String {
+    format!("{base_key}|{provider_id}")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn map_discovered_episodes(
+    anilist_id: u32,
+    anime_title: &str,
+    format: Option<&str>,
+    duration_minutes: Option<u32>,
+    provider_id: &str,
+    provider_name: &str,
+    raw_episodes: &[ExtensionEpisode],
+    catalog_reference: Option<u64>,
+) -> Vec<DiscoveredEpisodeItem> {
+    let is_single = is_movie_or_single_format(format, None);
+    let duration_ms = duration_minutes
+        .filter(|m| *m > 0)
+        .map(|m| m as u64 * 60_000);
+    let mut number_counts = std::collections::HashMap::<u32, usize>::new();
+    for ep in raw_episodes {
+        *number_counts.entry(ep.number).or_insert(0) += 1;
+    }
+    let mut sorted: Vec<&ExtensionEpisode> = raw_episodes.iter().collect();
+    sorted.sort_by(|a, b| a.number.cmp(&b.number).then_with(|| a.id.cmp(&b.id)));
+    let mut out = Vec::with_capacity(sorted.len());
+    for ep in sorted {
+        let ep_num = if ep.number == 0 && is_single && raw_episodes.len() == 1 {
+            1
+        } else {
+            ep.number
+        };
+        if ep_num == 0 || ep.id.trim().is_empty() {
+            continue;
+        }
+        let base_key = format!("al-{anilist_id}-ep-{ep_num}");
+        let key = if number_counts.get(&ep.number).copied().unwrap_or(0) == 1 {
+            base_key
+        } else {
+            format!("{base_key}-{}", ep.id)
+        };
+        let title = ep
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                if is_single {
+                    if anime_title.trim().is_empty() {
+                        "Movie".to_owned()
+                    } else {
+                        anime_title.trim().to_owned()
+                    }
+                } else {
+                    format!("Episode {ep_num}")
+                }
+            });
+        let thumbnail_url = ep
+            .thumbnail_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| s.starts_with("https://"))
+            .map(str::to_owned);
+        let release_label = ep
+            .release_info
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        out.push(DiscoveredEpisodeItem {
+            key,
+            number: ep_num,
+            title,
+            thumbnail_url,
+            duration_ms,
+            release_label,
+            has_sub: ep.has_sub,
+            has_dub: ep.has_dub,
+            provider_id: provider_id.to_owned(),
+            provider_name: provider_name.to_owned(),
+            provider_episode_id: ep.id.clone(),
+            catalog_reference,
+        });
+    }
+    out
+}
+
+pub struct ClassifiedEpisodeError {
+    pub kind: String,
+    pub title: String,
+    pub message: String,
+    pub can_retry: bool,
+    pub open_settings: bool,
+}
+
+pub fn is_retryable_extension_error(err: &ExtensionError) -> bool {
+    matches!(
+        err,
+        ExtensionError::NetworkTimeout { .. }
+            | ExtensionError::Timeout { .. }
+            | ExtensionError::RateLimited { .. }
+            | ExtensionError::QueueFull { .. }
+            | ExtensionError::ProviderUnavailable { .. }
+    )
+}
+
+pub fn classify_non_retryable_episode_error(
+    provider_name: &str,
+    err: &ExtensionError,
+) -> Option<ClassifiedEpisodeError> {
+    match err {
+        ExtensionError::InitFailed { detail } => Some(ClassifiedEpisodeError {
+            kind: "InitFailed".to_owned(),
+            title: "Extension failed to initialize".to_owned(),
+            message: format!(
+                "{provider_name} failed to start: {detail}. Update or reinstall it in Settings → Extensions."
+            ),
+            can_retry: false,
+            open_settings: true,
+        }),
+        ExtensionError::PermissionViolation { detail } => Some(ClassifiedEpisodeError {
+            kind: "PermissionViolation".to_owned(),
+            title: "Permission denied".to_owned(),
+            message: format!("{provider_name} attempted an unauthorized request: {detail}."),
+            can_retry: false,
+            open_settings: true,
+        }),
+        ExtensionError::InvalidManifest { detail } => Some(ClassifiedEpisodeError {
+            kind: "InvalidManifest".to_owned(),
+            title: "Invalid extension manifest".to_owned(),
+            message: format!("{provider_name} has an invalid manifest: {detail}."),
+            can_retry: false,
+            open_settings: true,
+        }),
+        ExtensionError::IncompatibleSdk { detail } => Some(ClassifiedEpisodeError {
+            kind: "IncompatibleSdk".to_owned(),
+            title: "Incompatible extension SDK".to_owned(),
+            message: format!("{provider_name} requires a different SDK version: {detail}."),
+            can_retry: false,
+            open_settings: true,
+        }),
+        ExtensionError::Untrusted { .. } => Some(ClassifiedEpisodeError {
+            kind: "Untrusted".to_owned(),
+            title: "Extension not trusted".to_owned(),
+            message: format!(
+                "{provider_name} is untrusted and disabled. Trust its repository in Settings → Extensions."
+            ),
+            can_retry: false,
+            open_settings: true,
+        }),
+        ExtensionError::MemoryLimit { .. } => Some(ClassifiedEpisodeError {
+            kind: "MemoryLimit".to_owned(),
+            title: "Extension memory limit exceeded".to_owned(),
+            message: format!("{provider_name} exceeded the runtime memory limit."),
+            can_retry: true,
+            open_settings: true,
+        }),
+        ExtensionError::IntegrityMismatch { detail } => Some(ClassifiedEpisodeError {
+            kind: "IntegrityMismatch".to_owned(),
+            title: "Extension integrity check failed".to_owned(),
+            message: format!(
+                "{provider_name} failed checksum verification: {detail}. Reinstall it in Settings → Extensions."
+            ),
+            can_retry: false,
+            open_settings: true,
+        }),
+        ExtensionError::Internal { detail } => Some(ClassifiedEpisodeError {
+            kind: "Internal".to_owned(),
+            title: "Internal extension error".to_owned(),
+            message: format!("{provider_name} hit an internal error: {detail}."),
+            can_retry: true,
+            open_settings: false,
+        }),
+        ExtensionError::AnimeNotFound { .. }
+        | ExtensionError::EpisodeUnavailable { .. }
+        | ExtensionError::AudioUnavailable { .. }
+        | ExtensionError::Cancelled { .. } => None,
+        other => Some(ClassifiedEpisodeError {
+            kind: error_kind_label(other).to_owned(),
+            title: "Extension error".to_owned(),
+            message: other.to_string(),
+            can_retry: true,
+            open_settings: false,
+        }),
+    }
+}
+
+struct CancelHandlesGuard(Vec<CancelHandle>);
+
+impl Drop for CancelHandlesGuard {
+    fn drop(&mut self) {
+        for handle in &self.0 {
+            handle.cancel();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn discover_episodes_concurrently(
+    request: EpisodeDiscoveryRequest,
+    providers: Vec<EnabledExtension>,
+    operation_generation: u64,
+    deadline: Instant,
+    runtime: Arc<ExtensionRuntimeHost>,
+    cache: Arc<ExtensionCache>,
+    network: Arc<ExtensionNetworkBridge>,
+    scheduler: Arc<PriorityScheduler>,
+    op_cancel: CancelHandle,
+    mut expand_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    pinned_matches: std::collections::HashMap<String, AnimeMatch>,
+    register_provider_cancel: impl Fn(&str, CancelHandle),
+    clear_provider_cancel: impl Fn(&str),
+    on_provider_ready: impl Fn(&str),
+    on_provider_failed: impl Fn(&str, &ExtensionError),
+) -> EpisodeDiscoverySnapshot {
+    let started = Instant::now();
+    let is_single = is_movie_or_single_format(request.query.format.as_deref(), None);
+    let status_upper = request
+        .anime_status
+        .as_deref()
+        .map(|s| s.trim().to_ascii_uppercase())
+        .unwrap_or_default();
+
+    let empty_base = |status: EpisodeAvailabilityStatus, message: String, has_ext: bool| {
+        EpisodeDiscoverySnapshot {
+            request_key: request.request_key.clone(),
+            operation_generation,
+            status,
+            status_message: message,
+            anime_match: None,
+            episodes: Vec::new(),
+            is_movie_or_single: is_single,
+            active_provider_id: None,
+            active_provider_name: None,
+            has_enabled_extensions: has_ext,
+            available_provider_ids: Vec::new(),
+            available_provider_names: Vec::new(),
+            cache_freshness: EpisodeCacheFreshness::None,
+            is_initializing: false,
+            error_title: None,
+            error_kind: None,
+            can_retry: false,
+            open_extensions_settings: false,
+            provider_outcomes: Vec::new(),
+            cancelled: false,
+            first_catalog_ms: None,
+            total_ms: started.elapsed().as_millis() as u64,
+        }
+    };
+
+    if status_upper == "NOT_YET_RELEASED" {
+        return empty_base(
+            EpisodeAvailabilityStatus::NotYetAired,
+            "This title has not aired yet.".to_owned(),
+            !providers.is_empty(),
+        );
+    }
+
+    if providers.is_empty() {
+        return empty_base(
+            EpisodeAvailabilityStatus::Unavailable,
+            NO_EXTENSIONS_ENABLED_MESSAGE.to_owned(),
+            false,
+        );
+    }
+
+    // Order eligible providers: preferred first, then health tier, priority, and ID.
+    let ranked = rank_providers(
+        providers,
+        request.preferred_provider_id.as_deref(),
+        None,
+        &network,
+    );
+    let all_provider_ids: Vec<String> = ranked.iter().map(|p| p.manifest.id.clone()).collect();
+    let all_provider_names: Vec<String> = ranked.iter().map(|p| p.manifest.name.clone()).collect();
+    let anilist_id = request.query.anilist_id.unwrap_or(0);
+
+    // Check fast in-memory/disk cache across ranked providers before launching worker tasks.
+    if !request.force_refresh && anilist_id > 0 {
+        for provider in &ranked {
+            if let Some((matched, episodes, freshness)) =
+                cached_provider_episodes_with_freshness(provider, &request.query, &cache, false)
+                && !episodes.is_empty()
+            {
+                let reference =
+                    cache.remember_episode_reference(provider, &request.query, &matched, &episodes);
+                let items = map_discovered_episodes(
+                    anilist_id,
+                    &request.query.title,
+                    request.query.format.as_deref(),
+                    request.duration_minutes,
+                    &provider.manifest.id,
+                    &provider.manifest.name,
+                    &episodes,
+                    reference,
+                );
+                if !items.is_empty() {
+                    latency::add(Metric::MappingHit, 1);
+                    latency::add(Metric::EpisodesHit, 1);
+                    latency::set_outcome("cache-hit");
+                    return EpisodeDiscoverySnapshot {
+                        request_key: request.request_key.clone(),
+                        operation_generation,
+                        status: EpisodeAvailabilityStatus::Available,
+                        status_message: format!(
+                            "{} episode(s) ready via {}",
+                            items.len(),
+                            provider.manifest.name
+                        ),
+                        anime_match: Some(matched),
+                        episodes: items,
+                        is_movie_or_single: is_single,
+                        active_provider_id: Some(provider.manifest.id.clone()),
+                        active_provider_name: Some(provider.manifest.name.clone()),
+                        has_enabled_extensions: true,
+                        available_provider_ids: all_provider_ids,
+                        available_provider_names: all_provider_names,
+                        cache_freshness: match freshness {
+                            CacheFreshness::Fresh => EpisodeCacheFreshness::Fresh,
+                            CacheFreshness::Stale => EpisodeCacheFreshness::Stale,
+                        },
+                        is_initializing: false,
+                        error_title: None,
+                        error_kind: None,
+                        can_retry: false,
+                        open_extensions_settings: false,
+                        provider_outcomes: vec![ProviderDiscoveryOutcome {
+                            provider_id: provider.manifest.id.clone(),
+                            provider_name: provider.manifest.name.clone(),
+                            succeeded: true,
+                            source_count: episodes.len() as u32,
+                            latency_ms: started.elapsed().as_millis() as u64,
+                            error_kind: None,
+                            error_message: None,
+                        }],
+                        cancelled: false,
+                        first_catalog_ms: Some(started.elapsed().as_millis() as u64),
+                        total_ms: started.elapsed().as_millis() as u64,
+                    };
+                }
+            }
+        }
+    }
+
+    let (initial_providers, mut pending_extras): (Vec<_>, Vec<_>) =
+        if request.speculative && expand_rx.as_ref().is_some_and(|rx| !*rx.borrow()) && ranked.len() > 1 {
+            let mut iter = ranked.into_iter();
+            let first = iter.next().into_iter().collect();
+            let rest = iter.collect();
+            (first, rest)
+        } else {
+            (ranked, Vec::new())
+        };
+
+    let mut cancel_guard = CancelHandlesGuard(Vec::new());
+    let mut active_futures = futures_util::stream::FuturesUnordered::new();
+
+    let spawn_provider = |provider: EnabledExtension,
+                              active_futures: &mut futures_util::stream::FuturesUnordered<_>,
+                              cancel_guard: &mut CancelHandlesGuard| {
+        let provider_id = provider.manifest.id.clone();
+        let provider_name = provider.manifest.name.clone();
+        let per_key = episode_request_key(&request.request_key, &provider_id);
+        let cancel = CancelHandle::new();
+        register_provider_cancel(&per_key, cancel.clone());
+        cancel_guard.0.push(cancel.clone());
+
+        let pinned = pinned_matches.get(&provider_id).cloned();
+        let query = request.query.clone();
+        let runtime = Arc::clone(&runtime);
+        let cache = Arc::clone(&cache);
+        let scheduler = Arc::clone(&scheduler);
+        let priority = request.priority;
+        let force_refresh = request.force_refresh && pinned.is_none();
+        let trace_id = request.trace_id;
+        let started_p = Instant::now();
+
+        active_futures.push(latency::measure(trace_id, "episodes", async move {
+            latency::set_provider(&provider_id);
+            let res: Result<(AnimeMatch, Vec<ExtensionEpisode>), ExtensionError> = async {
+                if let Some(ref p) = pinned
+                    && anilist_id > 0
+                {
+                    let map_k = mapping_key(&provider, &query);
+                    cache.put_with_stale(
+                        CacheNamespace::Mappings,
+                        &map_k,
+                        &provider.manifest.id,
+                        &provider.manifest.version,
+                        p,
+                        MAPPING_TTL,
+                        MAPPING_STALE_GRACE,
+                    );
+                }
+                let remaining_queue = deadline.saturating_duration_since(Instant::now());
+                if remaining_queue.is_zero() {
+                    latency::add(Metric::TimeoutScheduler, 1);
+                    latency::set_outcome("timeout-scheduler");
+                    return Err(ExtensionError::Timeout {
+                        detail: "Episode lookup timed out waiting for worker (stage=scheduler-queue)".to_owned(),
+                    });
+                }
+                let permit = tokio::time::timeout(
+                    remaining_queue,
+                    scheduler.acquire_for(Some(&provider_id), priority, cancel.clone()),
+                )
+                .await
+                .map_err(|_| {
+                    latency::add(Metric::TimeoutScheduler, 1);
+                    latency::set_outcome("timeout-scheduler");
+                    ExtensionError::Timeout {
+                        detail: "Episode lookup timed out waiting for worker (stage=scheduler-queue)".to_owned(),
+                    }
+                })??;
+                if cancel.is_cancelled() {
+                    latency::add(Metric::CancelledCount, 1);
+                    latency::set_outcome("cancelled");
+                    return Err(ExtensionError::Cancelled {
+                        detail: "Episode lookup cancelled before execution".to_owned(),
+                    });
+                }
+                let remaining_exec = deadline.saturating_duration_since(Instant::now());
+                if remaining_exec.is_zero() {
+                    latency::add(Metric::TimeoutRuntime, 1);
+                    latency::set_outcome("timeout-runtime");
+                    return Err(ExtensionError::Timeout {
+                        detail: "Episode lookup timed out (stage=provider-exec)".to_owned(),
+                    });
+                }
+                load_provider_episodes(
+                    &provider,
+                    &query,
+                    &runtime,
+                    &cache,
+                    &permit,
+                    cancel,
+                    remaining_exec,
+                    force_refresh,
+                )
+                .await
+            }
+            .await;
+            let latency_ms = started_p.elapsed().as_millis() as u64;
+            (provider, provider_name, per_key, res, latency_ms)
+        }));
+    };
+
+    for provider in initial_providers {
+        spawn_provider(provider, &mut active_futures, &mut cancel_guard);
+    }
+
+    let mut outcomes = Vec::new();
+    let mut retryable_error: Option<String> = None;
+    let mut non_retryable_error: Option<ClassifiedEpisodeError> = None;
+    let mut matched_without_episodes: Option<String> = None;
+    let mut expanded = pending_extras.is_empty();
+
+    loop {
+        if op_cancel.is_cancelled() {
+            return EpisodeDiscoverySnapshot {
+                request_key: request.request_key,
+                operation_generation,
+                status: EpisodeAvailabilityStatus::Unavailable,
+                status_message: "Cancelled".to_owned(),
+                anime_match: None,
+                episodes: Vec::new(),
+                is_movie_or_single: is_single,
+                active_provider_id: None,
+                active_provider_name: None,
+                has_enabled_extensions: true,
+                available_provider_ids: all_provider_ids,
+                available_provider_names: all_provider_names,
+                cache_freshness: EpisodeCacheFreshness::None,
+                is_initializing: false,
+                error_title: None,
+                error_kind: Some("Cancelled".to_owned()),
+                can_retry: true,
+                open_extensions_settings: false,
+                provider_outcomes: outcomes,
+                cancelled: true,
+                first_catalog_ms: None,
+                total_ms: started.elapsed().as_millis() as u64,
+            };
+        }
+
+        // Pull any late foreground promotion expansion immediately if queued.
+        if !expanded && expand_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+            expanded = true;
+            for provider in pending_extras.drain(..) {
+                spawn_provider(provider, &mut active_futures, &mut cancel_guard);
+            }
+        }
+
+        let next_item = if !expanded && let Some(ref mut rx) = expand_rx {
+            let expand_event = {
+                let cancel_fut = std::pin::pin!(op_cancel.cancelled());
+                let next_fut = std::pin::pin!(active_futures.next());
+                let expand_fut = std::pin::pin!(rx.changed());
+                match futures_util::future::select(
+                    cancel_fut,
+                    futures_util::future::select(expand_fut, next_fut),
+                )
+                .await
+                {
+                    futures_util::future::Either::Left(_) => None,
+                    futures_util::future::Either::Right((
+                        futures_util::future::Either::Left((_, _)),
+                        _,
+                    )) => Some(Err(())),
+                    futures_util::future::Either::Right((
+                        futures_util::future::Either::Right((item, _)),
+                        _,
+                    )) => Some(Ok(item)),
+                }
+            };
+            match expand_event {
+                None => continue,
+                Some(Err(())) => {
+                    if *rx.borrow() {
+                        expanded = true;
+                        for provider in pending_extras.drain(..) {
+                            spawn_provider(provider, &mut active_futures, &mut cancel_guard);
+                        }
+                    }
+                    continue;
+                }
+                Some(Ok(item)) => item,
+            }
+        } else {
+            let cancel_fut = std::pin::pin!(op_cancel.cancelled());
+            let next_fut = std::pin::pin!(active_futures.next());
+            match futures_util::future::select(cancel_fut, next_fut).await {
+                futures_util::future::Either::Left(_) => continue,
+                futures_util::future::Either::Right((item, _)) => item,
+            }
+        };
+
+        let Some((provider, provider_name, per_key, result, latency_ms)) = next_item else {
+            break;
+        };
+        clear_provider_cancel(&per_key);
+
+        match result {
+            Ok((matched, episodes)) => {
+                on_provider_ready(&provider.manifest.id);
+                let reference =
+                    cache.remember_episode_reference(&provider, &request.query, &matched, &episodes);
+                let items = map_discovered_episodes(
+                    anilist_id,
+                    &request.query.title,
+                    request.query.format.as_deref(),
+                    request.duration_minutes,
+                    &provider.manifest.id,
+                    &provider_name,
+                    &episodes,
+                    reference,
+                );
+                outcomes.push(ProviderDiscoveryOutcome {
+                    provider_id: provider.manifest.id.clone(),
+                    provider_name: provider_name.clone(),
+                    succeeded: true,
+                    source_count: items.len() as u32,
+                    latency_ms,
+                    error_kind: None,
+                    error_message: None,
+                });
+                if !items.is_empty() {
+                    let elapsed_ms = started.elapsed().as_millis() as u64;
+                    // Dropping `active_futures` and `cancel_guard` cancels all losing providers immediately.
+                    return EpisodeDiscoverySnapshot {
+                        request_key: request.request_key,
+                        operation_generation,
+                        status: EpisodeAvailabilityStatus::Available,
+                        status_message: format!(
+                            "{} episode(s) ready via {}",
+                            items.len(),
+                            provider_name
+                        ),
+                        anime_match: Some(matched),
+                        episodes: items,
+                        is_movie_or_single: is_single,
+                        active_provider_id: Some(provider.manifest.id),
+                        active_provider_name: Some(provider_name),
+                        has_enabled_extensions: true,
+                        available_provider_ids: all_provider_ids,
+                        available_provider_names: all_provider_names,
+                        cache_freshness: EpisodeCacheFreshness::Fresh,
+                        is_initializing: false,
+                        error_title: None,
+                        error_kind: None,
+                        can_retry: false,
+                        open_extensions_settings: false,
+                        provider_outcomes: outcomes,
+                        cancelled: false,
+                        first_catalog_ms: Some(elapsed_ms),
+                        total_ms: elapsed_ms,
+                    };
+                }
+                matched_without_episodes = Some(provider_name);
+            }
+            Err(err) => {
+                on_provider_failed(&provider.manifest.id, &err);
+                let kind_label = error_kind_label(&err).to_owned();
+                let msg = err.to_string();
+                outcomes.push(ProviderDiscoveryOutcome {
+                    provider_id: provider.manifest.id.clone(),
+                    provider_name: provider_name.clone(),
+                    succeeded: false,
+                    source_count: 0,
+                    latency_ms,
+                    error_kind: Some(kind_label),
+                    error_message: Some(msg.clone()),
+                });
+                if is_retryable_extension_error(&err) {
+                    retryable_error = Some(msg);
+                } else if let Some(classified) =
+                    classify_non_retryable_episode_error(&provider_name, &err)
+                    && non_retryable_error.is_none()
+                {
+                    non_retryable_error = Some(classified);
+                }
+            }
+        }
+    }
+
+    let total_ms = started.elapsed().as_millis() as u64;
+    if let Some(msg) = retryable_error {
+        return EpisodeDiscoverySnapshot {
+            request_key: request.request_key,
+            operation_generation,
+            status: EpisodeAvailabilityStatus::RetryableError,
+            status_message: msg,
+            anime_match: None,
+            episodes: Vec::new(),
+            is_movie_or_single: is_single,
+            active_provider_id: None,
+            active_provider_name: None,
+            has_enabled_extensions: true,
+            available_provider_ids: all_provider_ids,
+            available_provider_names: all_provider_names,
+            cache_freshness: EpisodeCacheFreshness::None,
+            is_initializing: false,
+            error_title: Some("Temporary provider error".to_owned()),
+            error_kind: None,
+            can_retry: true,
+            open_extensions_settings: false,
+            provider_outcomes: outcomes,
+            cancelled: false,
+            first_catalog_ms: None,
+            total_ms,
+        };
+    }
+    if let Some(classified) = non_retryable_error {
+        return EpisodeDiscoverySnapshot {
+            request_key: request.request_key,
+            operation_generation,
+            status: EpisodeAvailabilityStatus::Unavailable,
+            status_message: classified.message,
+            anime_match: None,
+            episodes: Vec::new(),
+            is_movie_or_single: is_single,
+            active_provider_id: None,
+            active_provider_name: None,
+            has_enabled_extensions: true,
+            available_provider_ids: all_provider_ids,
+            available_provider_names: all_provider_names,
+            cache_freshness: EpisodeCacheFreshness::None,
+            is_initializing: false,
+            error_title: Some(classified.title),
+            error_kind: Some(classified.kind),
+            can_retry: classified.can_retry,
+            open_extensions_settings: classified.open_settings,
+            provider_outcomes: outcomes,
+            cancelled: false,
+            first_catalog_ms: None,
+            total_ms,
+        };
+    }
+    let empty_message = if let Some(name) = matched_without_episodes {
+        format!("Matched on {name}, but no episodes are published yet.")
+    } else if status_upper == "RELEASING"
+        && let Some(next_ep) = request.next_airing_episode
+    {
+        format!("Not yet available from enabled extensions. Episode {next_ep} airs soon.")
+    } else {
+        "No enabled extension matched this title.".to_owned()
+    };
+    EpisodeDiscoverySnapshot {
+        request_key: request.request_key,
+        operation_generation,
+        status: EpisodeAvailabilityStatus::Unavailable,
+        status_message: empty_message,
+        anime_match: None,
+        episodes: Vec::new(),
+        is_movie_or_single: is_single,
+        active_provider_id: None,
+        active_provider_name: None,
+        has_enabled_extensions: true,
+        available_provider_ids: all_provider_ids,
+        available_provider_names: all_provider_names,
+        cache_freshness: EpisodeCacheFreshness::None,
+        is_initializing: false,
+        error_title: None,
+        error_kind: None,
+        can_retry: false,
+        open_extensions_settings: false,
+        provider_outcomes: outcomes,
+        cancelled: false,
+        first_catalog_ms: None,
+        total_ms,
     }
 }
 
