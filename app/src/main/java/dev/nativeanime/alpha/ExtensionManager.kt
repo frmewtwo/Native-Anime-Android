@@ -17,14 +17,17 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.sync.withLock
 import uniffi.native_anime_core.AnimeMatch
 import uniffi.native_anime_core.AnimeMatchCandidate
 import uniffi.native_anime_core.AnimeQuery
 import uniffi.native_anime_core.AudioVariant
 import uniffi.native_anime_core.AvailableExtensionRecord
+import uniffi.native_anime_core.DiscoveryOperationHandle
 import uniffi.native_anime_core.DiscoveryResult
 import uniffi.native_anime_core.DiscoveryUpdate
+import uniffi.native_anime_core.EpisodeDiscoveryRequest
+import uniffi.native_anime_core.EpisodeDiscoverySnapshot
+import uniffi.native_anime_core.EpisodeProviderRoster
 import uniffi.native_anime_core.ExtensionDiscoveryListener
 import uniffi.native_anime_core.ExtensionDeviceConfig
 import uniffi.native_anime_core.ExtensionException
@@ -47,15 +50,20 @@ import uniffi.native_anime_core.clearExtensionCache
 import uniffi.native_anime_core.clearExtensionMatchPin
 import uniffi.native_anime_core.configureExtensionDevice
 import uniffi.native_anime_core.configureExtensions
+import uniffi.native_anime_core.discoverExtensionEpisodes
 import uniffi.native_anime_core.discoverExtensionSources
 import uniffi.native_anime_core.discoverExtensionSourcesProgressively
 import uniffi.native_anime_core.extensionSdkVersion
-import uniffi.native_anime_core.getExtensionRegistryGeneration
+import uniffi.native_anime_core.getCachedExtensionEpisodes
+import uniffi.native_anime_core.getCachedExtensionEpisodesMemory
+import uniffi.native_anime_core.getEpisodeProviderRoster
+import uniffi.native_anime_core.getExtensionAvailabilityGeneration
 import uniffi.native_anime_core.getExtensionStateSnapshot
 import uniffi.native_anime_core.installExtensionFromRepository
-import uniffi.native_anime_core.listInstalledExtensions
+import uniffi.native_anime_core.invalidateExtensionEpisodeAvailability
 import uniffi.native_anime_core.notifyExtensionMemoryPressure
 import uniffi.native_anime_core.pinExtensionMatch
+import uniffi.native_anime_core.promoteExtensionEpisodeDiscovery
 import uniffi.native_anime_core.refreshExtensionRepository
 import uniffi.native_anime_core.removeExtensionRepository
 import uniffi.native_anime_core.removeInstalledExtension
@@ -821,16 +829,90 @@ internal object StillExtensionController {
         val initError: String? = null,
     )
 
+    fun availabilityGeneration(): Long =
+        if (initialized) runCatching { getExtensionAvailabilityGeneration().toLong() }.getOrDefault(0L)
+        else 0L
+
+    fun invalidateEpisodeAvailability() {
+        if (initialized) runCatching { invalidateExtensionEpisodeAvailability() }
+    }
+
+    fun cachedEpisodeSnapshotMemory(
+        anilistId: UInt,
+        preferredProviderId: String? = null,
+    ): EpisodeDiscoverySnapshot? =
+        if (initialized) {
+            runCatching { getCachedExtensionEpisodesMemory(anilistId, preferredProviderId) }.getOrNull()
+        } else null
+
+    suspend fun cachedEpisodeSnapshot(
+        context: Context,
+        anilistId: UInt,
+        preferredProviderId: String? = null,
+        season: UInt? = null,
+        durationMinutes: UInt? = null,
+        foreground: Boolean = true,
+        allowStale: Boolean = false,
+    ): EpisodeDiscoverySnapshot? = withContext(Dispatchers.IO) {
+        if (foreground) promoteStartupWarmup()
+        ensureInitialized(context)
+        if (!initialized) return@withContext null
+        runCatching {
+            getCachedExtensionEpisodes(
+                anilistId = anilistId,
+                preferredProviderId = preferredProviderId,
+                season = season,
+                durationMinutes = durationMinutes,
+                allowStale = allowStale,
+            )
+        }.getOrNull()
+    }
+
+    suspend fun discoverEpisodes(
+        context: Context,
+        request: EpisodeDiscoveryRequest,
+        handle: DiscoveryOperationHandle,
+    ): Result<EpisodeDiscoverySnapshot> = withContext(Dispatchers.IO) {
+        if (request.priority != TaskPriority.LOW && !request.speculative) {
+            promoteStartupWarmup()
+        }
+        ensureInitialized(context)
+        if (request.priority != TaskPriority.LOW && !request.speculative) {
+            promoteStartupWarmup()
+        }
+        if (!initialized) {
+            return@withContext Result.failure(
+                ExtensionException.InitFailed(lastInitError ?: "Extension runtime failed to initialize"),
+            )
+        }
+        var completed = false
+        try {
+            val snapshot = discoverExtensionEpisodes(request)
+            completed = true
+            Result.success(snapshot)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            Result.failure(error)
+        } finally {
+            if (!completed) cancelDiscoveryOperation(handle)
+        }
+    }
+
+    fun promoteDiscoveryOperation(handle: DiscoveryOperationHandle) {
+        if (initialized) runCatching { uniffi.native_anime_core.promoteDiscoveryOperation(handle) }
+    }
+
+    fun cancelDiscoveryOperation(handle: DiscoveryOperationHandle) {
+        if (initialized) runCatching { uniffi.native_anime_core.cancelDiscoveryOperation(handle) }
+    }
+
+    fun promoteEpisodeDiscovery(requestKey: String) {
+        if (initialized) runCatching { promoteExtensionEpisodeDiscovery(requestKey) }
+    }
+
     suspend fun getEnabledExtensionSummaries(context: Context): List<Pair<String, String>> =
         getEpisodeProviderSnapshot(context).providers
-
-    private data class VersionedEpisodeSnapshot(
-        val availabilityGeneration: Long,
-        val registryGeneration: Long,
-        val snapshot: EpisodeProviderSnapshot,
-    )
-    @Volatile private var episodeSnapshot: VersionedEpisodeSnapshot? = null
-    private val episodeSnapshotMutex = kotlinx.coroutines.sync.Mutex()
 
     suspend fun getEpisodeProviderSnapshot(context: Context, foreground: Boolean = true): EpisodeProviderSnapshot =
         withContext(Dispatchers.IO) {
@@ -844,88 +926,20 @@ internal object StillExtensionController {
                     initError = lastInitError ?: "Extension runtime failed to initialize",
                 )
             }
-            episodeSnapshotMutex.withLock {
-                val generation = ProviderCatalog.currentAvailabilityGeneration()
-                val registryGen = runCatching { getExtensionRegistryGeneration().toLong() }.getOrDefault(-1L)
-                if (registryGen >= 0L) {
-                    episodeSnapshot?.takeIf {
-                        it.availabilityGeneration == generation && it.registryGeneration == registryGen
-                    }?.snapshot?.let { return@withLock it }
-                }
-                val installed = runCatching { listInstalledExtensions() }.getOrNull()
-                if (installed == null) {
-                    return@withLock EpisodeProviderSnapshot(
-                        providers = emptyList(),
-                        cacheKey = "",
-                        initError = "Could not read installed extensions",
-                    )
-                }
-                val providers = installed.filter { it.enabled && it.trustState == ExtensionTrustState.TRUSTED }
-                    .sortedWith(compareBy({ it.priority }, { it.manifest.id }))
-                val digest = java.security.MessageDigest.getInstance("SHA-256")
-                val fingerprint = org.json.JSONArray(providers.map {
-                    org.json.JSONArray(listOf(it.manifest.id, it.manifest.version, it.settingsJson))
-                }).toString()
-                val snapshot = EpisodeProviderSnapshot(
-                    providers = providers.map { it.manifest.id to it.manifest.name },
-                    cacheKey = digest.digest(fingerprint.toByteArray()).joinToString("") { "%02x".format(it) },
+            try {
+                val roster: EpisodeProviderRoster = getEpisodeProviderRoster()
+                EpisodeProviderSnapshot(
+                    providers = roster.providers.map { it.id to it.name },
+                    cacheKey = roster.cacheFingerprint,
                 )
-                if (registryGen >= 0L) {
-                    episodeSnapshot = VersionedEpisodeSnapshot(generation, registryGen, snapshot)
-                }
-                snapshot
+            } catch (error: Exception) {
+                EpisodeProviderSnapshot(
+                    providers = emptyList(),
+                    cacheKey = "",
+                    initError = ExtensionSourcePolicy.formatExtensionError(error),
+                )
             }
         }
-
-    suspend fun loadEpisodesForProvider(
-        context: Context,
-        providerId: String,
-        anilistId: UInt?,
-        title: String,
-        titleHints: List<String>,
-        season: UInt?,
-        format: String?,
-        releaseYear: UShort?,
-        priority: TaskPriority = TaskPriority.HIGH,
-        requestKey: String? = null,
-        forceRefresh: Boolean = false,
-        traceId: ULong = 0uL,
-    ): Result<uniffi.native_anime_core.ExtensionEpisodeCatalog> = withContext(Dispatchers.IO) {
-        if (priority != TaskPriority.LOW) promoteStartupWarmup()
-        ensureInitialized(context)
-        if (priority != TaskPriority.LOW) promoteStartupWarmup()
-        if (!initialized) {
-            return@withContext Result.failure(
-                ExtensionException.InitFailed(lastInitError ?: "Extension runtime is not initialized"),
-            )
-        }
-        var completed = false
-        try {
-            val episodes = uniffi.native_anime_core.getExtensionEpisodes(
-                providerId = providerId,
-                query = AnimeQuery(
-                    anilistId = anilistId,
-                    title = title,
-                    titleHints = titleHints,
-                    season = season,
-                    format = format,
-                    releaseYear = releaseYear,
-                ),
-                priority = priority,
-                forceRefresh = forceRefresh,
-                traceId = traceId,
-                requestKey = requestKey,
-            )
-            completed = true
-            Result.success(episodes)
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (error: Exception) {
-            Result.failure(error)
-        } finally {
-            if (!completed && requestKey != null) cancelDiscovery(requestKey)
-        }
-    }
 
     suspend fun resetProviderHealth(context: Context, providerId: String) = withContext(Dispatchers.IO) {
         ensureInitialized(context)

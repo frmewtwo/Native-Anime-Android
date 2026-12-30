@@ -1,7 +1,6 @@
 package dev.nativeanime.alpha
 
 import androidx.media3.common.MimeTypes
-import kotlinx.coroutines.async
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -81,62 +80,53 @@ class ExtensionPolicyTest {
         )
     }
 
-    private fun sampleAnime(id: UInt = 21u, status: String = "FINISHED"): uniffi.native_anime_core.Details =
-        uniffi.native_anime_core.Details(
-            id = id,
-            title = uniffi.native_anime_core.Titles(english = "Sample Anime", romaji = "Sample Anime", native = null),
-            synonyms = emptyList(),
-            description = null,
-            format = "TV",
-            status = status,
-            duration = 24u,
-            season = null,
-            seasonYear = 2024u,
-            genres = emptyList(),
-            studios = emptyList(),
-            episodes = 12u,
-            averageScore = 80u,
-            startDate = uniffi.native_anime_core.ReleaseDate(year = 2024u, month = 1u, day = 1u),
-            coverImage = null,
-            bannerImage = null,
-            trailer = null,
-            nextAiringEpisode = null,
-            related = emptyList(),
-            hasPrequel = false,
-        )
-
     @Test
-    fun extensionAvailabilityRestoresWatchAndPreservesContinueWatchingKeys() = kotlinx.coroutines.runBlocking {
-        val gateway = object : ProviderCatalog.ExtensionGateway {
-            override suspend fun listEnabledProviders() = listOf("ext.a" to "Provider A", "ext.b" to "Provider B")
-            override suspend fun loadEpisodes(
-                providerId: String,
-                anime: uniffi.native_anime_core.Details,
-            ): Result<List<uniffi.native_anime_core.ExtensionEpisode>> =
-                if (providerId == "ext.a") {
-                    Result.failure(ExtensionException.AnimeNotFound("Not found on A"))
-                } else {
-                    Result.success(
-                        listOf(
-                            uniffi.native_anime_core.ExtensionEpisode(
-                                id = "ep-1",
-                                number = 1u,
-                                title = "Pilot",
-                                thumbnailUrl = null,
-                                hasSub = true,
-                                hasDub = false,
-                                releaseInfo = null,
-                            ),
-                        ),
-                    )
-                }
-        }
-        val anime = sampleAnime()
-        val availability = ProviderCatalog.loadAnimeAvailability(anime, gateway)
+    fun mapsRustAvailableDiscoverySnapshotAndPreservesContinueWatchingKeys() {
+        val snapshot = uniffi.native_anime_core.EpisodeDiscoverySnapshot(
+            requestKey = "ep:1:21",
+            operationGeneration = 3uL,
+            status = uniffi.native_anime_core.EpisodeAvailabilityStatus.AVAILABLE,
+            statusMessage = "1 episode(s) ready via Provider B",
+            animeMatch = null,
+            episodes = listOf(
+                uniffi.native_anime_core.DiscoveredEpisodeItem(
+                    key = "al-21-ep-1",
+                    number = 1u,
+                    title = "Pilot",
+                    thumbnailUrl = "https://cdn.example/1.jpg",
+                    durationMs = 1_440_000uL,
+                    releaseLabel = "2024",
+                    hasSub = true,
+                    hasDub = false,
+                    providerId = "ext.b",
+                    providerName = "Provider B",
+                    providerEpisodeId = "ep-1",
+                    catalogReference = 42uL,
+                ),
+            ),
+            isMovieOrSingle = false,
+            activeProviderId = "ext.b",
+            activeProviderName = "Provider B",
+            hasEnabledExtensions = true,
+            availableProviderIds = listOf("ext.a", "ext.b"),
+            availableProviderNames = listOf("Provider A", "Provider B"),
+            cacheFreshness = uniffi.native_anime_core.EpisodeCacheFreshness.FRESH,
+            isInitializing = false,
+            errorTitle = null,
+            errorKind = null,
+            canRetry = false,
+            openExtensionsSettings = false,
+            providerOutcomes = emptyList(),
+            cancelled = false,
+            firstCatalogMs = 12uL,
+            totalMs = 12uL,
+        )
+        val availability = ProviderCatalog.mapDiscoverySnapshot(snapshot)
         assertEquals(PlaybackAvailabilityStatus.Available, availability.status)
         assertEquals("ext.b", availability.activeProviderId)
         assertEquals("Provider B", availability.activeProviderName)
         assertEquals(true, availability.hasEnabledExtensions)
+        assertEquals(listOf("Provider A", "Provider B"), availability.availableProviders)
 
         val playable = ProviderCatalog.selectPlayableItems(availability)
         assertEquals(1, playable.size)
@@ -144,59 +134,7 @@ class ExtensionPolicyTest {
         assertEquals("ext.b", playable[0].extensionProviderId)
         assertEquals(true, playable[0].isPlayableNatively)
         assertEquals("ep-1", playable[0].extensionEpisodeId)
-    }
-
-    @Test
-    fun availabilityReturnsFastProviderWhilePreferredProviderIsWaiting() = kotlinx.coroutines.runBlocking {
-        val slowStarted = kotlinx.coroutines.CompletableDeferred<Unit>()
-        val releaseCleanup = kotlinx.coroutines.CompletableDeferred<Unit>()
-        val firstPublished = kotlinx.coroutines.CompletableDeferred<ProviderAnimeAvailability>()
-        val slowCancelled = kotlinx.coroutines.CompletableDeferred<Unit>()
-        val gateway = object : ProviderCatalog.ExtensionGateway {
-            override suspend fun listEnabledProviders() = listOf("slow" to "Slow", "second-slow" to "Second Slow", "fast" to "Fast")
-
-            override suspend fun loadEpisodes(
-                providerId: String,
-                anime: uniffi.native_anime_core.Details,
-            ): Result<List<uniffi.native_anime_core.ExtensionEpisode>> {
-                if (providerId == "slow") {
-                    slowStarted.complete(Unit)
-                    try {
-                        kotlinx.coroutines.awaitCancellation()
-                    } finally {
-                        kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { releaseCleanup.await() }
-                        slowCancelled.complete(Unit)
-                    }
-                }
-                if (providerId == "second-slow") kotlinx.coroutines.awaitCancellation()
-                slowStarted.await()
-                return Result.success(listOf(uniffi.native_anime_core.ExtensionEpisode(
-                    id = "episode-1",
-                    number = 1u,
-                    title = "Pilot",
-                    thumbnailUrl = null,
-                    hasSub = true,
-                    hasDub = false,
-                    releaseInfo = null,
-                )))
-            }
-        }
-
-        val result = async {
-            ProviderCatalog.loadAnimeAvailability(
-                sampleAnime(), gateway, preferredProviderId = "slow",
-                onFirstEpisodes = { firstPublished.complete(it) },
-            )
-        }
-        try {
-            val first = kotlinx.coroutines.withTimeout(2_000) { firstPublished.await() }
-            assertEquals("fast", first.activeProviderId)
-            assertTrue(!slowCancelled.isCompleted)
-        } finally {
-            releaseCleanup.complete(Unit)
-        }
-        assertEquals("fast", result.await().activeProviderId)
-        assertTrue(slowCancelled.isCompleted)
+        assertEquals(42uL, playable[0].extensionCatalogReference)
     }
 
     @Test
@@ -212,50 +150,67 @@ class ExtensionPolicyTest {
     }
 
     @Test
-    fun zeroEnabledExtensionsExplainsHowToEnableProviders() = kotlinx.coroutines.runBlocking {
-        val gateway = object : ProviderCatalog.ExtensionGateway {
-            override suspend fun listEnabledProviders() = emptyList<Pair<String, String>>()
-            override suspend fun loadEpisodes(providerId: String, anime: uniffi.native_anime_core.Details) =
-                Result.success(emptyList<uniffi.native_anime_core.ExtensionEpisode>())
-        }
-        val availability = ProviderCatalog.loadAnimeAvailability(sampleAnime(), gateway)
-        assertEquals(PlaybackAvailabilityStatus.Unavailable, availability.status)
-        assertEquals(false, availability.hasEnabledExtensions)
-        assertEquals(ProviderCatalog.NO_EXTENSIONS_ENABLED_MESSAGE, availability.statusMessage)
-    }
+    fun mapsZeroEnabledAndTypedErrorSnapshotsFromRust() {
+        val emptySnap = uniffi.native_anime_core.EpisodeDiscoverySnapshot(
+            requestKey = "ep:2:21",
+            operationGeneration = 1uL,
+            status = uniffi.native_anime_core.EpisodeAvailabilityStatus.UNAVAILABLE,
+            statusMessage = ProviderCatalog.NO_EXTENSIONS_ENABLED_MESSAGE,
+            animeMatch = null,
+            episodes = emptyList(),
+            isMovieOrSingle = false,
+            activeProviderId = null,
+            activeProviderName = null,
+            hasEnabledExtensions = false,
+            availableProviderIds = emptyList(),
+            availableProviderNames = emptyList(),
+            cacheFreshness = uniffi.native_anime_core.EpisodeCacheFreshness.NONE,
+            isInitializing = false,
+            errorTitle = null,
+            errorKind = null,
+            canRetry = false,
+            openExtensionsSettings = false,
+            providerOutcomes = emptyList(),
+            cancelled = false,
+            firstCatalogMs = null,
+            totalMs = 1uL,
+        )
+        val noExt = ProviderCatalog.mapDiscoverySnapshot(emptySnap)
+        assertEquals(PlaybackAvailabilityStatus.Unavailable, noExt.status)
+        assertEquals(false, noExt.hasEnabledExtensions)
+        assertEquals(ProviderCatalog.NO_EXTENSIONS_ENABLED_MESSAGE, noExt.statusMessage)
 
-    @Test
-    fun retryableExtensionErrorSurfacesHonestlyWhenNoProviderMatches() = kotlinx.coroutines.runBlocking {
-        val gateway = object : ProviderCatalog.ExtensionGateway {
-            override suspend fun listEnabledProviders() = listOf("ext.slow" to "Slow Provider")
-            override suspend fun loadEpisodes(providerId: String, anime: uniffi.native_anime_core.Details) =
-                Result.failure<List<uniffi.native_anime_core.ExtensionEpisode>>(
-                    ExtensionException.NetworkTimeout("Timed out"),
-                )
-        }
-        val availability = ProviderCatalog.loadAnimeAvailability(sampleAnime(), gateway)
-        assertEquals(PlaybackAvailabilityStatus.RetryableError, availability.status)
-        assertEquals(true, availability.hasEnabledExtensions)
-        assertEquals("Timed out", availability.statusMessage)
-    }
+        val retryable = ProviderCatalog.mapDiscoverySnapshot(
+            emptySnap.copy(
+                status = uniffi.native_anime_core.EpisodeAvailabilityStatus.RETRYABLE_ERROR,
+                statusMessage = "Timed out",
+                hasEnabledExtensions = true,
+                errorTitle = "Temporary provider error",
+                canRetry = true,
+            ),
+        )
+        assertEquals(PlaybackAvailabilityStatus.RetryableError, retryable.status)
+        assertEquals(true, retryable.hasEnabledExtensions)
+        assertEquals("Timed out", retryable.statusMessage)
 
-    @Test
-    fun initFailedDisplaysTypedErrorInsteadOfNoMatch() = kotlinx.coroutines.runBlocking {
-        val gateway = object : ProviderCatalog.ExtensionGateway {
-            override suspend fun listEnabledProviders() = listOf("ext.bad" to "Broken Provider")
-            override suspend fun loadEpisodes(providerId: String, anime: uniffi.native_anime_core.Details) =
-                Result.failure<List<uniffi.native_anime_core.ExtensionEpisode>>(
-                    ExtensionException.InitFailed("SyntaxError: unexpected token"),
-                )
-        }
-        val availability = ProviderCatalog.loadAnimeAvailability(sampleAnime(), gateway)
-        assertEquals(PlaybackAvailabilityStatus.Unavailable, availability.status)
-        assertEquals("InitFailed", availability.errorKind)
-        assertEquals("Extension failed to initialize", availability.errorTitle)
-        assertEquals(false, availability.canRetry)
-        assertEquals(true, availability.openExtensionsSettings)
-        assertTrue(availability.statusMessage.contains("Broken Provider"))
-        assertTrue(!availability.statusMessage.contains("No enabled extension matched"))
+        val initFailed = ProviderCatalog.mapDiscoverySnapshot(
+            emptySnap.copy(
+                status = uniffi.native_anime_core.EpisodeAvailabilityStatus.UNAVAILABLE,
+                statusMessage = "Broken Provider failed to start: SyntaxError: unexpected token.",
+                hasEnabledExtensions = true,
+                errorTitle = "Extension failed to initialize",
+                errorKind = "InitFailed",
+                canRetry = false,
+                openExtensionsSettings = true,
+            ),
+        )
+        assertEquals(PlaybackAvailabilityStatus.Unavailable, initFailed.status)
+        assertEquals("InitFailed", initFailed.errorKind)
+        assertEquals("Extension failed to initialize", initFailed.errorTitle)
+        assertEquals(false, initFailed.canRetry)
+        assertEquals(true, initFailed.openExtensionsSettings)
+        assertTrue(initFailed.statusMessage.contains("Broken Provider"))
+        assertTrue(!initFailed.statusMessage.contains("No enabled extension matched"))
     }
 
     @Test
