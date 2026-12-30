@@ -46,6 +46,10 @@ pub fn clear_catalog_cache() -> bool {
         return true;
     };
     let _write = WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    dir_index_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&root);
     match fs::remove_dir_all(root) {
         Ok(()) => true,
         Err(error) => error.kind() == std::io::ErrorKind::NotFound,
@@ -105,7 +109,14 @@ pub(crate) async fn remove(key: &str) {
         let path = path_for(&root, key);
         let _ = tokio::task::spawn_blocking(move || {
             let _write = WRITES.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = fs::remove_file(path);
+            let _ = fs::remove_file(&path);
+            if let Some(index) = dir_index_map()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(&root)
+            {
+                index.remove(&path);
+            }
         })
         .await;
     }
@@ -161,6 +172,69 @@ fn read<T: DeserializeOwned>(
     ))
 }
 
+static DIR_INDEX: OnceLock<Mutex<HashMap<PathBuf, DirIndex>>> = OnceLock::new();
+
+#[derive(Default)]
+struct DirIndex {
+    initialized: bool,
+    entries: HashMap<PathBuf, SystemTime>,
+}
+
+impl DirIndex {
+    fn ensure_loaded(&mut self, root: &Path) -> std::io::Result<()> {
+        if self.initialized {
+            return Ok(());
+        }
+        self.entries.clear();
+        for entry in fs::read_dir(root)?.filter_map(Result::ok) {
+            let path = entry.path();
+            match path.extension().and_then(|ext| ext.to_str()) {
+                Some("json") => {
+                    let modified = fs::metadata(&path)
+                        .and_then(|m| m.modified())
+                        .unwrap_or(UNIX_EPOCH);
+                    self.entries.insert(path, modified);
+                }
+                Some("partial") => {
+                    let _ = fs::remove_file(path);
+                }
+                _ => {}
+            }
+        }
+        self.initialized = true;
+        Ok(())
+    }
+
+    fn record_and_evict(&mut self, root: &Path, path: PathBuf, modified: SystemTime) {
+        if self.ensure_loaded(root).is_err() {
+            return;
+        }
+        self.entries.insert(path, modified);
+        let excess = self.entries.len().saturating_sub(FILE_LIMIT);
+        if excess == 0 {
+            return;
+        }
+        let mut sorted: Vec<_> = self
+            .entries
+            .iter()
+            .map(|(p, t)| (*t, p.clone()))
+            .collect();
+        sorted.sort_unstable();
+        for (_, old_path) in sorted.into_iter().take(excess) {
+            let _ = fs::remove_file(&old_path);
+            self.entries.remove(&old_path);
+        }
+    }
+
+    fn remove(&mut self, path: &Path) {
+        self.entries.remove(path);
+    }
+}
+
+fn dir_index_map() -> &'static Mutex<HashMap<PathBuf, DirIndex>> {
+    DIR_INDEX.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 fn write<T: Serialize>(
     root: &Path,
     key: &str,
@@ -196,33 +270,12 @@ fn write<T: Serialize>(
         return Err(error);
     }
 
-    let mut json_paths = Vec::new();
-    for entry in fs::read_dir(root)?.filter_map(Result::ok) {
-        let path = entry.path();
-        match path.extension().and_then(|ext| ext.to_str()) {
-            Some("json") => json_paths.push(path),
-            Some("partial") => {
-                let _ = fs::remove_file(path);
-            }
-            _ => {}
-        }
-    }
-    let excess = json_paths.len().saturating_sub(FILE_LIMIT);
-    if excess > 0 {
-        let mut entries: Vec<_> = json_paths
-            .into_iter()
-            .map(|path| {
-                let modified = fs::metadata(&path)
-                    .and_then(|metadata| metadata.modified())
-                    .ok();
-                (modified, path)
-            })
-            .collect();
-        entries.sort_unstable();
-        for (_, path) in entries.into_iter().take(excess) {
-            let _ = fs::remove_file(path);
-        }
-    }
+    let modified = fs::metadata(&target)
+        .and_then(|m| m.modified())
+        .unwrap_or_else(|_| SystemTime::now());
+    let mut indices = dir_index_map().lock().unwrap_or_else(|e| e.into_inner());
+    let index = indices.entry(root.to_path_buf()).or_default();
+    index.record_and_evict(root, target, modified);
     Ok(())
 }
 

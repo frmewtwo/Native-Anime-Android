@@ -462,7 +462,15 @@ impl ExtensionCache {
         if ns.allow_disk()
             && let Some(root) = self.root.read().unwrap_or_else(|e| e.into_inner()).clone()
         {
-            let _ = fs::remove_file(disk_path(&root, ns, key));
+            let path = disk_path(&root, ns, key);
+            let _ = fs::remove_file(&path);
+            if let Some(entries) = ext_dir_index()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(&root.join(ns.dir_name()))
+            {
+                entries.remove(&path);
+            }
         }
     }
 
@@ -509,14 +517,21 @@ impl ExtensionCache {
             CacheNamespace::Winner,
         ] {
             let dir = root.join(ns.dir_name());
-            if let Ok(entries) = fs::read_dir(dir) {
+            if let Ok(entries) = fs::read_dir(&dir) {
                 for entry in entries.flatten() {
                     let path = entry.path();
                     if let Ok(text) = fs::read_to_string(&path)
                         && let Ok(parsed) = serde_json::from_str::<DiskEntry>(&text)
                         && parsed.extension_id == extension_id
                     {
-                        let _ = fs::remove_file(path);
+                        let _ = fs::remove_file(&path);
+                        if let Some(indexed) = ext_dir_index()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get_mut(&dir)
+                        {
+                            indexed.remove(&path);
+                        }
                     }
                 }
             }
@@ -543,6 +558,7 @@ impl ExtensionCache {
             .clear();
         self.trim_memory();
         if let Some(root) = self.root.read().unwrap_or_else(|e| e.into_inner()).clone() {
+            clear_ext_dir_index(&root);
             let _ = fs::remove_dir_all(root);
         }
     }
@@ -603,6 +619,18 @@ fn read_disk_entry(path: &Path, expected_key: &str, now_secs: u64) -> Option<Dis
     Some(entry)
 }
 
+static EXT_DIR_INDEX: std::sync::OnceLock<Mutex<HashMap<PathBuf, HashMap<PathBuf, SystemTime>>>> =
+    std::sync::OnceLock::new();
+
+fn ext_dir_index() -> &'static Mutex<HashMap<PathBuf, HashMap<PathBuf, SystemTime>>> {
+    EXT_DIR_INDEX.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn clear_ext_dir_index(root: &Path) {
+    let mut map = ext_dir_index().lock().unwrap_or_else(|e| e.into_inner());
+    map.retain(|dir, _| !dir.starts_with(root));
+}
+
 fn write_disk_entry(
     root: &Path,
     ns: CacheNamespace,
@@ -630,16 +658,33 @@ fn write_disk_entry(
         let _ = fs::remove_file(&tmp);
         return Err(err);
     }
-    let mut files: Vec<_> = fs::read_dir(&dir)?
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
-        .collect();
-    if files.len() > MAX_DISK_FILES {
-        files.sort_by_key(|p| fs::metadata(p).and_then(|m| m.modified()).ok());
-        let remove_count = files.len() - MAX_DISK_FILES;
-        for path in files.into_iter().take(remove_count) {
-            let _ = fs::remove_file(path);
+    let modified = fs::metadata(&target)
+        .and_then(|m| m.modified())
+        .unwrap_or_else(|_| SystemTime::now());
+    let mut all_dirs = ext_dir_index().lock().unwrap_or_else(|e| e.into_inner());
+    let dir_entries = all_dirs.entry(dir.clone()).or_insert_with(|| {
+        let mut loaded = HashMap::new();
+        if let Ok(read) = fs::read_dir(&dir) {
+            for e in read.filter_map(Result::ok) {
+                let p = e.path();
+                if p.extension().and_then(|ext| ext.to_str()) == Some("json") {
+                    let m = fs::metadata(&p)
+                        .and_then(|meta| meta.modified())
+                        .unwrap_or(UNIX_EPOCH);
+                    loaded.insert(p, m);
+                }
+            }
+        }
+        loaded
+    });
+    dir_entries.insert(target, modified);
+    if dir_entries.len() > MAX_DISK_FILES {
+        let mut sorted: Vec<_> = dir_entries.iter().map(|(p, t)| (*t, p.clone())).collect();
+        sorted.sort_unstable();
+        let remove_count = dir_entries.len() - MAX_DISK_FILES;
+        for (_, path) in sorted.into_iter().take(remove_count) {
+            let _ = fs::remove_file(&path);
+            dir_entries.remove(&path);
         }
     }
     Ok(())
@@ -806,5 +851,30 @@ mod tests {
         }));
         assert_eq!(cache.get::<bool>(CacheNamespace::Winner, "before"), None);
         assert_eq!(cache.get::<bool>(CacheNamespace::Winner, "after"), None);
+    }
+
+    #[test]
+    fn incremental_disk_index_enforces_file_limit() {
+        let root = std::env::temp_dir().join(format!("still-ext-evict-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let cache = ExtensionCache::new(Some(root.clone()));
+        for i in 0..(MAX_DISK_FILES + 8) {
+            cache.put(
+                CacheNamespace::Winner,
+                &format!("win-{i}"),
+                "ext.a",
+                "1.0.0",
+                &i,
+                Duration::from_secs(60),
+            );
+        }
+        let count = fs::read_dir(root.join("winner"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("json"))
+            .count();
+        assert_eq!(count, MAX_DISK_FILES);
+        cache.clear_all();
+        let _ = fs::remove_dir_all(&root);
     }
 }

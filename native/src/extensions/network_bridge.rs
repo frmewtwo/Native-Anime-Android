@@ -193,6 +193,35 @@ impl ExtensionNetworkBridge {
         guard.remove(provider_id);
     }
 
+    fn check_admit(&self, provider_id: &str) -> Result<(), ExtensionError> {
+        let now = Instant::now();
+        let mut guard = self.budgets.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(state) = guard.get_mut(provider_id) else {
+            return Ok(());
+        };
+        if let Some(until) = state.cooldown_until
+            && until > now
+        {
+            let secs = until.saturating_duration_since(now).as_secs().max(1);
+            return Err(ExtensionError::RateLimited {
+                detail: format!("Provider '{provider_id}' is cooling down ({secs}s remaining)"),
+            });
+        }
+        while state
+            .requests
+            .front()
+            .is_some_and(|old| now.duration_since(*old) >= Duration::from_secs(60))
+        {
+            state.requests.pop_front();
+        }
+        if state.requests.len() >= state.rpm_limit {
+            return Err(ExtensionError::RateLimited {
+                detail: format!("Provider '{provider_id}' request budget reached"),
+            });
+        }
+        Ok(())
+    }
+
     fn admit(&self, provider_id: &str) -> Result<(), ExtensionError> {
         let now = Instant::now();
         let mut guard = self.budgets.lock().unwrap_or_else(|e| e.into_inner());
@@ -406,7 +435,7 @@ impl ExtensionNetworkBridge {
             Ok(resp) => {
                 self.record_outcome(provider_id, resp.status < 500, elapsed, None);
                 if let Some(mut guard) = _leader_guard
-                    && resp.status < 500
+                    && (200..400).contains(&resp.status)
                     && !resp.headers.get("cache-control").is_some_and(|value| {
                         value
                             .split(',')
@@ -448,6 +477,7 @@ impl ExtensionNetworkBridge {
         let mut redirects = 0usize;
 
         loop {
+            self.check_admit(provider_id)?;
             let host = current_url
                 .host_str()
                 .unwrap_or_default()
@@ -950,5 +980,70 @@ mod tests {
         assert!(!one.unwrap().from_cache);
         assert!(two.unwrap().from_cache);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn does_not_coalesce_http_4xx_error_responses() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_s = Arc::clone(&hits);
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req = [0u8; 512];
+                let _ = stream.read(&mut req);
+                let n = hits_s.fetch_add(1, Ordering::SeqCst);
+                let reply = if n == 0 {
+                    std::thread::sleep(Duration::from_millis(60));
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\nConnection: close\r\n\r\nmiss"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                };
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        let bridge = ExtensionNetworkBridge::new(true).unwrap();
+        let perms = NetworkPermissions {
+            domains: vec!["127.0.0.1".to_owned()],
+            allow_http_loopback_for_tests: true,
+        };
+        let req = || local_request(format!("http://{addr}/missing"));
+        let (one, two) = test_rt().block_on(futures_util::future::join(
+            bridge.fetch("nocache4xx.fixture", &perms, req()),
+            bridge.fetch("nocache4xx.fixture", &perms, req()),
+        ));
+        let r1 = one.unwrap();
+        let r2 = two.unwrap();
+        assert_eq!(r1.status, 404);
+        assert_eq!(r2.status, 200);
+        assert!(!r2.from_cache);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn cooling_down_provider_fails_without_acquiring_host_slots() {
+        let bridge = ExtensionNetworkBridge::new(true).unwrap();
+        bridge.cool_down("cooldown.slot.fixture", 60);
+        let perms = NetworkPermissions {
+            domains: vec!["127.0.0.3".to_owned()],
+            allow_http_loopback_for_tests: true,
+        };
+        test_rt().block_on(async {
+            let host = ExtensionNetworkBridge::host_semaphore("127.0.0.3");
+            let _held = host.acquire_many(host.available_permits() as u32).await.unwrap();
+            let result = tokio::time::timeout(
+                Duration::from_millis(200),
+                bridge.fetch(
+                    "cooldown.slot.fixture",
+                    &perms,
+                    local_request("http://127.0.0.3:9/blocked".to_owned()),
+                ),
+            )
+            .await
+            .expect("cooling-down provider must not block waiting for host slot");
+            assert!(matches!(result, Err(ExtensionError::RateLimited { .. })));
+        });
     }
 }

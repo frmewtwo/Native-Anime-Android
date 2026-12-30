@@ -188,6 +188,16 @@ pub fn set_installed_extension_enabled(
 }
 
 #[uniffi::export]
+pub fn get_extension_state_snapshot() -> Result<ExtensionStateSnapshot, ExtensionError> {
+    Ok(manager()?.state_snapshot())
+}
+
+#[uniffi::export]
+pub fn reorder_extension_priorities(ordered_ids: Vec<String>) -> Result<(), ExtensionError> {
+    manager()?.reorder_extension_priorities(&ordered_ids)
+}
+
+#[uniffi::export]
 pub fn set_installed_extension_priority(
     extension_id: String,
     priority: i32,

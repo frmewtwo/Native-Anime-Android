@@ -57,6 +57,25 @@ impl Budget {
         }
     }
 
+    fn check_admit(&self) -> Result<(), CatalogError> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if state.1.is_some_and(|until| until > now) {
+            return Err(CatalogError::RateLimited);
+        }
+        while state
+            .0
+            .front()
+            .is_some_and(|old| now.duration_since(*old) >= Duration::from_secs(60))
+        {
+            state.0.pop_front();
+        }
+        if state.0.len() >= self.limit {
+            return Err(CatalogError::RateLimited);
+        }
+        Ok(())
+    }
+
     fn admit(&self) -> Result<(), CatalogError> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
@@ -157,6 +176,8 @@ async fn fetch<T: DeserializeOwned>(
     budget: &Budget,
     request: RequestBuilder,
 ) -> Result<T, FetchError> {
+    // Check cooldown and RPM budget before taking global/per-origin network slots.
+    budget.check_admit()?;
     let _global_permit = GLOBAL_SLOTS
         .acquire()
         .await
@@ -381,5 +402,25 @@ mod tests {
 
         drop(client);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn rate_limited_request_does_not_occupy_network_slots() {
+        let rt = test_runtime();
+        let client = test_client();
+        let budget = Budget::new(1);
+        budget.cool_down(60);
+
+        rt.block_on(async {
+            // Saturate per-origin semaphore completely.
+            let _held = budget.slots.acquire_many(2).await.unwrap();
+            let result = tokio::time::timeout(
+                Duration::from_millis(200),
+                json_with_budget::<serde_json::Value>(&budget, client.get("http://127.0.0.1:9/unused")),
+            )
+            .await
+            .expect("rate-limited request must not wait on occupied network slots");
+            assert!(matches!(result, Err(CatalogError::RateLimited)));
+        });
     }
 }

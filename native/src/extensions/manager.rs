@@ -21,9 +21,9 @@ use crate::extensions::types::{
     AnimeMatch, AnimeMatchCandidate, AnimeQuery, AvailableExtensionRecord, DiscoveryResult,
     EpisodeLookupHint, ExtensionDeviceConfig, ExtensionEpisode, ExtensionEpisodeCatalog,
     ExtensionError, ExtensionHealthSnapshot, ExtensionLifecycleState, ExtensionManifest,
-    ExtensionTrustState, InstalledExtensionRecord, MatchConfidence, NetworkPermissions,
-    PlaybackSource, RepositoryManifest, RepositoryRecord, RuntimePoolStats, RuntimeTestStats,
-    StreamPreferences, TaskPriority,
+    ExtensionStateSnapshot, ExtensionTrustState, InstalledExtensionRecord, MatchConfidence,
+    NetworkPermissions, PlaybackSource, RepositoryManifest, RepositoryRecord, RuntimePoolStats,
+    RuntimeTestStats, STILL_SDK_VERSION, StreamPreferences, TaskPriority,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -373,6 +373,87 @@ impl ExtensionManager {
             }
         }
         out
+    }
+
+    pub fn state_snapshot(&self) -> ExtensionStateSnapshot {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let registry_generation = self.provider_generation.load(Ordering::Acquire);
+        let repositories = guard.repositories.clone();
+        let lifecycle_map = self
+            .lifecycle_states
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut installed: Vec<_> = guard
+            .installed
+            .values()
+            .cloned()
+            .map(|mut rec| {
+                let h = self.network.health_snapshot(&rec.manifest.id);
+                rec.health_status = h.status;
+                rec.consecutive_failures = h.consecutive_failures;
+                rec.cooldown_remaining_secs = h.cooldown_remaining_secs;
+                if rec.last_error.is_none() {
+                    rec.last_error = h.last_error;
+                }
+                rec.lifecycle_state = if rec.trust_state != ExtensionTrustState::Trusted {
+                    ExtensionLifecycleState::Untrusted
+                } else if !rec.enabled {
+                    ExtensionLifecycleState::Disabled
+                } else {
+                    lifecycle_map
+                        .get(&rec.manifest.id)
+                        .copied()
+                        .unwrap_or(ExtensionLifecycleState::Registered)
+                };
+                rec
+            })
+            .collect();
+        drop(lifecycle_map);
+        installed.sort_by(|a, b| {
+            a.priority
+                .cmp(&b.priority)
+                .then_with(|| a.manifest.id.cmp(&b.manifest.id))
+        });
+
+        let mut available_entries = Vec::new();
+        for repo in &guard.repositories {
+            if repo.trust_state == ExtensionTrustState::Revoked {
+                continue;
+            }
+            if let Some(manifest) = guard.repo_manifests.get(&repo.id) {
+                for ext in &manifest.extensions {
+                    if available_entries
+                        .iter()
+                        .any(|existing: &AvailableExtensionRecord| existing.manifest.id == ext.id)
+                    {
+                        continue;
+                    }
+                    let inst = guard.installed.get(&ext.id);
+                    let is_update = inst.is_some_and(|item| {
+                        compare_versions(&ext.version, &item.manifest.version)
+                            .is_ok_and(|o| o == std::cmp::Ordering::Greater)
+                    });
+                    available_entries.push(AvailableExtensionRecord {
+                        manifest: ext.clone(),
+                        repository_id: repo.id.clone(),
+                        repository_name: repo.name.clone(),
+                        trust_state: repo.trust_state,
+                        is_installed: inst.is_some(),
+                        is_update,
+                    });
+                }
+            }
+        }
+        drop(guard);
+        let pool_stats = self.pool_stats();
+        ExtensionStateSnapshot {
+            sdk_version: STILL_SDK_VERSION.to_owned(),
+            registry_generation,
+            repositories,
+            installed,
+            available_entries,
+            pool_stats,
+        }
     }
 
     pub fn add_repository_from_json(
@@ -896,6 +977,45 @@ impl ExtensionManager {
         self.persist_state_locked(&guard)
     }
 
+    pub fn reorder_extension_priorities(
+        &self,
+        ordered_ids: &[String],
+    ) -> Result<(), ExtensionError> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for ext_id in ordered_ids {
+            if !guard.installed.contains_key(ext_id) {
+                return Err(ExtensionError::RepositoryFailed {
+                    detail: format!("Extension '{ext_id}' is not installed"),
+                });
+            }
+        }
+        let mut assigned = std::collections::HashSet::with_capacity(ordered_ids.len());
+        let mut next_priority = 0i32;
+        for ext_id in ordered_ids {
+            if assigned.insert(ext_id.as_str())
+                && let Some(rec) = guard.installed.get_mut(ext_id)
+            {
+                rec.priority = next_priority;
+                next_priority += 1;
+            }
+        }
+        // Preserve deterministic ordering for any installed extensions not listed in ordered_ids.
+        let mut remaining: Vec<(i32, String)> = guard
+            .installed
+            .iter()
+            .filter(|(id, _)| !assigned.contains(id.as_str()))
+            .map(|(id, rec)| (rec.priority, id.clone()))
+            .collect();
+        remaining.sort();
+        for (_, id) in remaining {
+            if let Some(rec) = guard.installed.get_mut(&id) {
+                rec.priority = next_priority;
+                next_priority += 1;
+            }
+        }
+        self.persist_state_locked(&guard)
+    }
+
     pub fn set_extension_settings(
         &self,
         extension_id: &str,
@@ -1160,18 +1280,19 @@ impl ExtensionManager {
                     latency::add(Metric::EpisodesHit, 1);
                     cached
                 } else {
-                    let cancel = CancelHandle::new();
-                    let _registration = request_key.map(|key| {
-                        self.active_cancels
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(key.to_owned(), cancel.clone());
-                        DiscoveryCancellation {
-                            requests: &self.active_cancels,
-                            key,
-                            handle: cancel.clone(),
-                        }
-                    });
+                    let (cancel, _registration) = if let Some(key) = request_key {
+                        let cancel = self.register_cancel(key);
+                        (
+                            cancel.clone(),
+                            Some(DiscoveryCancellation {
+                                requests: &self.active_cancels,
+                                key,
+                                handle: cancel,
+                            }),
+                        )
+                    } else {
+                        (CancelHandle::new(), None)
+                    };
                     let pinned = query
                         .anilist_id
                         .and_then(|al_id| self.get_pinned_match(provider_id, al_id, query.season));
@@ -1620,5 +1741,106 @@ impl ExtensionManager {
 
     pub fn clear_cache(&self) {
         self.cache.clear_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::extensions::security::sha256_hex;
+
+    fn test_manifest(id: &str, script: &str) -> ExtensionManifest {
+        ExtensionManifest {
+            schema_version: 1,
+            id: id.to_owned(),
+            name: format!("Test {id}"),
+            description: "desc".to_owned(),
+            author: "tester".to_owned(),
+            version: "1.0.0".to_owned(),
+            sdk_version: STILL_SDK_VERSION.to_owned(),
+            entry_point: "index.js".to_owned(),
+            icon: None,
+            language: "en".to_owned(),
+            capabilities: Default::default(),
+            network_permissions: NetworkPermissions::default(),
+            sha256: sha256_hex(script.as_bytes()),
+            signature: None,
+            publisher_id: None,
+            settings: vec![],
+            nsfw: false,
+        }
+    }
+
+    #[test]
+    fn duplicate_request_key_registration_cancels_previous_handle() {
+        let mgr = ExtensionManager::new(true).unwrap();
+        let first = mgr.register_cancel("same-key");
+        assert!(!first.is_cancelled());
+        let second = mgr.register_cancel("same-key");
+        assert!(first.is_cancelled());
+        assert!(!second.is_cancelled());
+        mgr.cancel_request("same-key");
+        assert!(second.is_cancelled());
+    }
+
+    #[test]
+    fn atomic_reorder_and_state_snapshot_stay_coherent() {
+        let base = std::env::temp_dir().join(format!("still-ext-mgr-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let mgr = ExtensionManager::new(true).unwrap();
+        mgr.configure_dirs(base.join("storage"), base.join("cache"))
+            .unwrap();
+        let script = "export function searchAnime() { return []; }";
+        mgr.install_extension_bytes(
+            test_manifest("ext.alpha", script),
+            script.as_bytes(),
+            None,
+            ExtensionTrustState::Trusted,
+            None,
+            false,
+        )
+        .unwrap();
+        mgr.install_extension_bytes(
+            test_manifest("ext.beta", script),
+            script.as_bytes(),
+            None,
+            ExtensionTrustState::Trusted,
+            None,
+            false,
+        )
+        .unwrap();
+        mgr.install_extension_bytes(
+            test_manifest("ext.gamma", script),
+            script.as_bytes(),
+            None,
+            ExtensionTrustState::Trusted,
+            None,
+            false,
+        )
+        .unwrap();
+
+        let gen_before = mgr.registry_generation();
+        mgr.reorder_extension_priorities(&["ext.gamma".to_owned(), "ext.alpha".to_owned()])
+            .unwrap();
+        let gen_after = mgr.registry_generation();
+        // Exactly one snapshot invalidation per atomic reorder.
+        assert_eq!(gen_after, gen_before + 1);
+
+        let snap = mgr.state_snapshot();
+        assert_eq!(snap.sdk_version, STILL_SDK_VERSION);
+        assert_eq!(snap.registry_generation, gen_after);
+        let ids: Vec<&str> = snap
+            .installed
+            .iter()
+            .map(|r| r.manifest.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["ext.gamma", "ext.alpha", "ext.beta"]);
+        assert!(
+            mgr.reorder_extension_priorities(&["ext.missing".to_owned()])
+                .is_err()
+        );
+        // Failed reorder must not alter existing order or bump generation.
+        assert_eq!(mgr.registry_generation(), gen_after);
+        let _ = fs::remove_dir_all(&base);
     }
 }

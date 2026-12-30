@@ -490,3 +490,13 @@ pub struct RuntimeTestStats {
     pub cached_episode_us: u64,
     pub source_count: u32,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct ExtensionStateSnapshot {
+    pub sdk_version: String,
+    pub registry_generation: u64,
+    pub repositories: Vec<RepositoryRecord>,
+    pub installed: Vec<InstalledExtensionRecord>,
+    pub available_entries: Vec<AvailableExtensionRecord>,
+    pub pool_stats: RuntimePoolStats,
+}
