@@ -1,128 +1,133 @@
-# STILL — Phase 1.1 Handover (`perf/phase-1-high-impact`)
+# STILL — Phase 2 Handover (`refactor/phase-2-rust-backend`)
 
 ## Project and repository state
 
 - **Project:** STILL (`Native-Anime-Android`)
 - **Repository URL:** `https://github.com/frmewtwo/Native-Anime-Android`
-- **Active phase:** Phase 1.1 — Cold-Start Extension Discovery Investigation & Fix (built on top of Phase 1 + merged `fix/player-alignment-mini-player-stability`; Phase 2 not started, awaiting user approval after POCO X6 Pro testing)
-- **Base branch & audit baseline commit:** `main` at `e35acdebfaddb429b6bc57b68b1b8ccfe0270c17` (untouched)
-- **Merged player branch:** `fix/player-alignment-mini-player-stability` at `fe169bfdfe64eb62430c8905bcb93b6c42585acd` (untouched)
-- **Working branch:** `perf/phase-1-high-impact`
-- **Previous Phase 1 merge commit:** `d5855ddc7ff49c10ad9895612383cb4041d1c3b4` (handover `ea22702148ad18fa675aea2de87ca050645fb5c8`)
-- **Latest implementation commit SHA (Phase 1.1):** `042e0ee4b97e1f0091a793328f86607c56b895a1`
-- **Remote branch URL:** `https://github.com/frmewtwo/Native-Anime-Android/tree/perf/phase-1-high-impact`
-- **Push / working-tree status:** This handover update is committed immediately on top of `042e0ee4b97e1f0091a793328f86607c56b895a1` and pushed to `origin/perf/phase-1-high-impact`. See the final delivery message for the handover commit SHA. No uncommitted changes remain after committing.
-- **Pending merge/conflict/dependency issues:** None. Pinned dependencies remain unchanged. Note: `native/Cargo.toml` retains the merged `d8a8bfe` release profile (`opt-level = "s"`, `lto = "fat"`, `--gc-sections`, `--icf=safe`, symbol retention + `--strip-all`).
+- **Active phase:** Phase 2 — Rust Extension Backend, Networking & Storage Consolidation (complete on host; physical-device validation pending; Phase 3 not started)
+- **Starting branch & commit:** `perf/phase-1-high-impact` at `f3b9eb5b4e43fdc97b174153d8201a4e96b01b84` (Phase 1.1 implementation `042e0ee4b97e1f0091a793328f86607c56b895a1`, merged player branch `fe169bfdfe64eb62430c8905bcb93b6c42585acd` via `d5855dd`) — untouched
+- **Base branch:** `main` at `e35acdebfaddb429b6bc57b68b1b8ccfe0270c17` — untouched
+- **Working branch:** `refactor/phase-2-rust-backend`
+- **Phase 2 implementation commits:**
+  - `6f24254` — `refactor(extensions): move episode discovery, SWR cache, durable KV storage, and DNS SSRF guard to Rust`
+  - `96f0e1cb19dda0ef1484e611faa14b081a6ceda4` — `refactor(android): slim ProviderCatalog and ExtensionManager to thin UniFFI adapters`
+- **Remote branch URL:** `https://github.com/frmewtwo/Native-Anime-Android/tree/refactor/phase-2-rust-backend`
+- **Release profile preserved:** `native/Cargo.toml` retains `d8a8bfe`'s merged release settings (`opt-level = "s"`, `lto = "fat"`, `codegen-units = 1`, `panic = "unwind"`, `debug = "line-tables-only"`, `strip = "none"`) with separate symbol retention (`app/build/outputs/native-debug-symbols/arm64-v8a/libnative_anime_core.so`) and `llvm-strip --strip-all`.
 - **Date of last verification:** `2026-12-30`
 
-## What changed
+## Completed Phase 2 changes
 
-### Phase 1.1 — Confirmed root causes & implemented fixes (`042e0ee`)
+### 2A — Rust-owned episode discovery (`types.rs`, `discovery.rs`, `manager.rs`, `mod.rs`)
+- Moved episode discovery orchestration, provider ordering/selection, concurrent racing (`FuturesUnordered`), speculative `take(1)` + foreground roster expansion (`tokio::sync::watch`), coordinated `12s` end-to-end deadline, cancellation & stale-result rejection, immediate first-valid-catalog publication (with automatic losing-task cancellation via `CancelHandlesGuard`), retryable vs permanent error classification, and canonical episode mapping (single-format ep `0 → 1`, duplicate number key disambiguation, title fallback, HTTPS thumbnail filtering, duration scaling, `catalog_reference`) into Rust.
+- Exported coarse-grained UniFFI contract:
+  - `EpisodeDiscoveryRequest`
+  - `EpisodeDiscoverySnapshot`
+  - `DiscoveredEpisodeItem`
+  - `EpisodeAvailabilityStatus` (`Available`, `Unavailable`, `RetryableError`, `NotYetAired`)
+  - `EpisodeCacheFreshness` (`None`, `Fresh`, `Stale`)
+  - `EpisodeProviderSummary` / `EpisodeProviderRoster`
+  - `DiscoveryOperationHandle` (implemented as an **API-28-safe `uniffi::Record`** rather than `uniffi::Object`, because UniFFI `0.33.0` emits API-33 `java.lang.ref.Cleaner` for objects, which breaks `minSdk = 28` lint/runtime) + `create_discovery_operation_handle`, `promote_discovery_operation`, `cancel_discovery_operation`
+  - `discover_extension_episodes`, `get_episode_provider_roster`, `get_cached_extension_episodes`, `get_cached_extension_episodes_memory`, `promote_extension_episode_discovery`, `get_extension_availability_generation`, `invalidate_extension_episode_availability`.
 
-Multiple interacting defects in the cold-start episode discovery path combined to produce `"Could not load episodes — Episode lookup timed out"` (especially on first lookup, restart/force-stop, or first extension activation):
+### 2B — Unified extension cache ownership (`cache.rs`, `discovery.rs`, `manager.rs`)
+- Rust now owns both the bounded in-memory availability cache (`AvailabilityMemCache`, max 48 entries, 90s fresh / 300s display with episodes, 15s empty) and persistent disk cache (`ExtensionCache`) with **stale-while-revalidate** (`stale_until_secs`, `MAPPING_STALE_GRACE` = 7d, `EPISODE_STALE_GRACE` = 7d).
+- Added `CACHE_SCHEMA_VERSION = 2` and content SHA-256 (`manifest.sha256[..12]`) to mapping, episode, and stream cache keys so replacing an extension script under the same version never serves stale cache.
+- Incompatible disk entries are cleanly rejected on read; user progress, watchlist, and preferences in Kotlin SQLite are untouched.
+- Negative absence (`resolveAnime` → `null`) and empty episode lists use `put_memory_only()` and are **never** persisted to disk.
+- Equivalent in-flight `discover_episodes` calls coalesce cleanly in Rust via `active_episode_ops`.
+- Added zero-I/O `get_cached_extension_episodes_memory()` so Compose initial state reads stay main-thread safe.
+- Removed Kotlin's duplicate `LinkedHashMap` availability cache, `episodeWrites` channel/writer, JSON encode/decode, `persistentAvailabilityKey`, and `StillDatabase.readEpisodeCatalog` / `writeEpisodeCatalog` calls.
 
-1. **Missing Kotlin→Rust cancellation (`ProviderCatalog.kt`, `ExtensionManager.kt`, `native/src/extensions/manager.rs`)**
-   - *Previous problem:* `cancelExtensionRequest()` had **zero callers in Kotlin**, foreground episode lookups passed `requestKey = null`, and UniFFI `0.33`'s generated `uniffiRustCallAsync` only invokes `poll`/`complete`/`free` (no `rust_future_cancel`). On an 8s timeout, Rust kept holding the provider's serialized worker slot and QuickJS thread until its 15s timeout expired, causing immediate retries to queue behind the abandoned zombie call and time out again.
-   - *New behavior:* Every episode lookup assigns a unique per-provider `requestKey` (`episodeRequestKey(baseKey, providerId) = "$baseKey|$providerId"`). `ExtensionManager.loadEpisodesForProvider()` and `discoverSourcesForEpisode()` invoke synchronous `cancelExtensionRequest(requestKey)` in `finally` whenever not completed. `ProviderCatalog` also cancels active keys on observer drop/invalidation/timeout. Rust `cancel_request()` and `promote_request()` support both exact keys and `"$baseKey|"` prefix matching so multi-provider lookups never collide inside `register_cancel()`.
-2. **Uncoordinated nested timeouts (`ProviderCatalog.kt`, `native/src/extensions/manager.rs`, `native/src/extensions/discovery.rs`)**
-   - *Previous problem:* Kotlin enforced `EPISODE_LOOKUP_TIMEOUT_MS = 8_000L` (including init, snapshot, scheduler queue wait, cold QuickJS init, `resolveAnime`, and `getEpisodes`), while Rust wrapped `get_episode_catalog` in `15s`, passed a **fresh** `15s` to `load_provider_episodes()` after scheduler admission, and gave **both** `resolveAnime` and `getEpisodes` a fresh `15s` each. Same pattern in `resolve_single_provider_streams()`.
-   - *New behavior:* Rust enforces a single coordinated `EPISODE_LOOKUP_BUDGET = 12s` from entry through scheduler wait, `resolveAnime`, and `getEpisodes`, propagating only remaining budget (`deadline.saturating_duration_since(Instant::now())`) across every step and reporting the exact stage (`snapshot`, `scheduler-queue`, `resolve-anime`, `get-episodes`). `resolve_single_provider_streams()` similarly shares one deadline across episode resolution and `getStreams`. Kotlin runs `getEpisodeProviderSnapshot()` outside the per-provider timer and uses `EPISODE_LOOKUP_TIMEOUT_MS = 13_500L` (`1.5s` safety-net buffer above Rust's `12s` deadline) so Rust owns deadline enforcement and emits stage diagnostics.
-3. **Speculative discovery trapped on `take(1)` provider after foreground promotion (`ProviderCatalog.kt`)**
-   - *Previous problem:* Speculative prefetch restricted `providers = snapshot.providers.take(1)` and used one shared `requestKey = "episode-prefetch:$traceId"`. When the user opened Details, foreground promoted that single handle but **never launched the remaining eligible providers**; if provider #1 was slow/failed, the user waited the full timeout before a recursive second lookup started from scratch.
-   - *New behavior:* `AvailabilityRequest` carries `expansion: CompletableDeferred<List<Pair<String, String>>>`. When foreground joins an in-flight speculative request, it promotes the active Rust handle(s) **and** expands the running `Channel` concurrently to all remaining eligible providers without cancelling or re-running provider #1. Unpromoted speculative requests close their channel immediately after provider #1 completes.
-4. **Queued warmup promoted ahead of foreground (`native/src/extensions/manager.rs`)**
-   - *Previous problem:* `promote_warmup()` unconditionally promoted `WARMUP_KEY` (a 750ms-bounded empty init) to `Critical` priority even when warmup was still queued and hadn't started.
-   - *New behavior:* Added `warmup_active: AtomicBool` with RAII reset (`ResetBoolOnDrop`). If warmup already holds the worker slot, `promote_warmup()` promotes it so foreground reuses the warm QuickJS runtime (preserving `first_uncached_title_and_second_uncached_title_reuse_provider_context`). If warmup is still queued, `promote_warmup()` cancels `WARMUP_KEY` immediately so foreground takes the worker slot first.
-5. **Initialization failure masked as "No playback extensions are enabled" & stale `registryGeneration = -1L` (`ExtensionManager.kt`, `ProviderCatalog.kt`)**
-   - *Previous problem:* When `ensureInitialized()` failed, `getEpisodeProviderSnapshot()` silently returned an empty provider list, causing `ProviderCatalog` to display `NO_EXTENSIONS_ENABLED_MESSAGE` instead of the actual init error. A failed `getExtensionRegistryGeneration()` returned `-1L`, risking a pinned stale snapshot. Only `installExtension()` called `ProviderCatalog.invalidateAvailability()` immediately.
-   - *New behavior:* Added `ExtensionRegistryState { Idle, Initializing, Ready, Failed }` (`registryState: StateFlow`) and `initError: String?` on `EpisodeProviderSnapshot`. `ProviderCatalog.initFailureAvailability()` returns `RetryableError` (`errorKind = "InitFailed"`, `canRetry = true`, real cause preserved). Snapshots are never cached when `registryGen < 0L`. All mutators (`setRepositoryTrust`, `removeRepository`, `installExtension`, `setEnabled`, `updatePriority`, `reorderPriorities`, `rollback`, `removeExtension`, `saveSettings`) invalidate `ProviderCatalog` immediately upon mutation success.
-6. **Lightweight redacted correlated diagnostics (`native/src/extensions/latency.rs`, `StartupLatency.kt`, `ProviderCatalog.kt`, `manager.rs`, `discovery.rs`)**
-   - Added `timeoutScheduler`, `timeoutRuntime`, `timeoutUpstream`, `speculativePromoted`, `cancelled`, `providerFailure`, sanitized `provider` ID, and static `outcome` tags in `latency.rs` (zero URLs, headers, or credentials logged).
-   - Added `StartupLatency.traceById()` / `incrementCounter()` and recorded `episode-snapshot`, `episode-lookup-total`, `speculative-episode-promoted`, `episode-timeout-host`, and `episode-cancelled`.
+### 2C — Durable Rust extension storage (`storage.rs`, `runtime.rs`, `manager.rs`)
+- Verified `__still.storage` was still memory-only at `f3b9eb5` (`HashMap` in `runtime.rs`).
+- Added dedicated `native/src/extensions/storage.rs` backing `globalThis.__still.storage` with:
+  - Identical synchronous JS API (`get`, `set`, `remove`) and exact `256 KiB` per-extension quota (`MAX_STORAGE_BYTES = 256 * 1024`).
+  - Strict namespace isolation (`ext-kv-v1/<sha256(ext_id)[..24]>.kv`, validated extension IDs, max 64 namespaces).
+  - `STILKV01` header + schema version `1` + raw SHA-256 digest + JSON payload.
+  - Atomic writes (`<hash>.kv.tmp` → `sync_all()` → `rename()`), automatic in-memory rollback on write failure, corruption recovery (deletes corrupt file, returns empty bucket safely), and per-extension bucket mutexes.
+  - Survives process death/restart and compatible extension updates; wiped on extension uninstall (`remove_extension`).
+  - Runs on the owning QuickJS worker thread (never blocks Tokio worker threads).
+- **SQLite evaluation:** `rusqlite`/`libsqlite3-sys` was intentionally **not** added because neither `rusqlite` nor NDK API 28 `libsqlite3.so` is in the pinned build stack, and bundling SQLite amalgamation would add ~1.2–1.5 MiB to the stripped ARM64 `.so` solely for a 256 KiB per-extension KV map. Playback progress and watchlist tables remain in Kotlin SQLite (deferred to Phase 3).
 
-### Files modified in Phase 1.1 (`042e0ee`)
+### 2D — Networking consolidation & SSRF hardening (`network.rs`, `network_bridge.rs`, `security.rs`)
+- Added connect-time `SafeDnsResolver` (`reqwest::dns::Resolve` using `spawn_blocking` + `std::net::ToSocketAddrs`, zero new Cargo features) to the shared production `reqwest::Client` in `network.rs`, blocking private/loopback/link-local/CGNAT/ULA/IPv4-mapped IPv6 targets to close DNS-rebinding / TOCTOU SSRF gaps.
+- Unified `validate_subtitle_url` to reuse `is_private_or_special_ip` (previously omitted CGNAT, ULA, link-local, multicast, and IPv4-mapped IPv6).
+- Propagated exact remaining operation deadline (`req.timeout(remaining)`) through redirects and retries in `fetch_with_redirects` and guarded retry backoff sleeps against remaining budget.
+- Moved `inflight_gets` onto the `ExtensionNetworkBridge` struct instance for clean isolation while remaining shared across the app singleton.
+- Preserved pre-slot rate limiting, `Retry-After` handling, HTTP 4xx/5xx non-coalescing, and header/credential isolation.
 
-- `native/src/extensions/latency.rs`
-- `native/src/extensions/discovery.rs`
-- `native/src/extensions/manager.rs`
-- `native/tests/extension_integration.rs`
-- `app/src/main/java/dev/nativeanime/alpha/StartupLatency.kt`
-- `app/src/main/java/dev/nativeanime/alpha/ExtensionManager.kt`
-- `app/src/main/java/dev/nativeanime/alpha/ProviderCatalog.kt`
-- `app/src/test/java/dev/nativeanime/alpha/ColdStartDiscoveryRegressionTest.kt` (new, 8 tests)
+### 2E — QuickJS runtime lifecycle (`runtime.rs`)
+- Verified existing reuse mechanisms: `MAX_WARM_CONTEXTS = 4` per worker thread and `STILBC01` verified bytecode cache (`rquickjs-0.15.0`).
+- Added `content_sha256` check to `LoadedSlot` warm-context reuse so same-version script replacements never reuse stale initialized contexts.
+- Replaced `InterruptState.deadline: Mutex<Instant>` with wait-free `AtomicU64` monotonic nanos to reduce mutex overhead during JS interrupt polling.
 
-### Prior completed work preserved (Phase 1 + merged player branch)
+### 2F — Thin Kotlin adapters (`ProviderCatalog.kt`, `ExtensionManager.kt`)
+- `ProviderCatalog.kt`: **995 → 430 lines (-565 lines / -56.8%)**. Removed `UniFfiExtensionGateway`, `LinkedHashMap` availability cache, `Channel` episode write queue, JSON encode/decode, Kotlin provider racing loop, speculative roster expansion `CompletableDeferred`, duplicate error classification, and episode mapping. Now translates UI requests, enforces the `13.5s` safety-net timeout (`1.5s` above Rust's `12s` budget), forwards cancellation via `DiscoveryOperationHandle`, and maps `EpisodeDiscoverySnapshot` to presentation state.
+- `ExtensionManager.kt`: Replaced Kotlin's `EpisodeProviderSnapshot` SHA-256 fingerprint computation and `versionedEpisodeSnapshot` mutex cache with Rust's `getEpisodeProviderRoster()`. Removed obsolete per-provider `loadEpisodesForProvider` wrapper and unused `withLock` / `getExtensionRegistryGeneration` / `listInstalledExtensions` imports.
+- All Phase 1.1 guarantees preserved: explicit cancellation, unique per-provider keys (`"$baseKey|$providerId"`), coordinated `12s`/`13.5s` deadlines, warmup active-vs-queued handoff, init-error propagation (`InitFailed`), immediate invalidation on all mutators, correlated diagnostics, incremental disk cache accounting, atomic snapshots & priority reordering.
 
-- All Phase 1 commits (`e72e4fe`, `9e95651`, `d237c5e`, `5d0265f`): incremental disk cache indexes, pre-slot rate limiting, HTTP 4xx coalescing fix, `ExtensionStateSnapshot` + atomic priority reorder, async `StillPreferencesStore` & `StillDatabase` migration, parallel home loading, off-main `Html.fromHtml`, single-flight `MpvEngineBridge` probe, `PlaybackHeaderPolicy` cross-origin external subtitle header isolation.
-- All merged `fix/player-alignment-mini-player-stability` commits (`fe169bf`, merge `d5855dd`): `MiniPlayer.kt`, V6 motion/dock/HUD redesign, `AniZipClient.kt` / episode artwork priority, `MpvSubtitleStylePolicy` ASS override fix & `SubtitleFontPreset`, `d8a8bfe` ARM64 release optimization config.
+## Architecture & ownership boundaries
 
-## Remaining work
-
-- **`VERIFIED` (host/mocked & APK packaging):**
-  - Cold-start deadline coordination, per-provider request keys & prefix cancel/promote, speculative foreground roster expansion, warmup active-vs-queued handoff, init-error surfacing, immediate cache invalidation on extension mutations, Rust & Kotlin regression suites, `clippy`, `lintDebug`, R8-minified 16 KiB ARM64 release APK build/verify, Buzzheavier upload.
-- **`IMPLEMENTED — UNVERIFIED` (requires POCO X6 Pro physical device, Android 16 / API 36):**
-  - Confirm cold-start / post-force-stop / fresh-install episode discovery against **real Miruro and AniKoto extensions** (extension repos were not modified and live third-party provider HTTP latencies were not benchmarked here).
-  - Verify whether upstream Miruro / AniKoto network latency itself ever exceeds the coordinated `12s` end-to-end episode lookup budget on mobile networks — if so, inspect `extensionStartupDiagnostics()` (now includes `stage=`, `provider=`, `outcome=`, `timeoutScheduler` vs `timeoutRuntime` vs `timeoutUpstream`).
-  - Confirm 120 Hz frame pacing, live `libmpv` ASS override & font export, cross-origin external subtitle header behavior under `libmpv`, Media3 → Spyou-MPV fallback while `Unknown`/`Probing`, mini-player gestures/dismissal, and landscape notch HUD on POCO X6 Pro.
-- **`DEFERRED`:**
-  - **Phase 2 (backend consolidation) & Phase 3 (session-based UniFFI / Rust playback engine):** Awaiting user approval after physical-device testing.
-  - **AniKoto reliability investigation & Miruro resolution tuning:** Separate tasks in `frmewtwo/still-extensions`.
-  - **AniZip removal/migration:** Explicitly out of scope.
-
-## Architecture and compatibility contracts
-
-- **Coordinated episode lookup deadline:** Rust `EPISODE_LOOKUP_BUDGET = 12s` (shared across scheduler queue wait, `resolveAnime`, and `getEpisodes`). Kotlin `EPISODE_LOOKUP_TIMEOUT_MS = 13_500L` (`1.5s` safety-net guard strictly above Rust's budget). Stream resolution similarly shares one deadline across episode resolution and `getStreams`.
-- **Per-provider cancellation keys:** Format `"$baseKey|$providerId"`. Rust `promote_request` / `cancel_request` match exact key or `"$baseKey|"` prefix. Kotlin invokes synchronous `cancelExtensionRequest` in `finally` whenever an episode/stream call exits without completing.
-- **Warmup handoff contract:** `promote_warmup()` promotes actively running warmup (`warmup_active == true`) to reuse the warm QuickJS runtime and cancels queued warmup (`warmup_active == false`) to avoid blocking foreground discovery.
-- **Init error contract:** `EpisodeProviderSnapshot.initError` distinguishes initialization failure (`RetryableError`, `errorKind = "InitFailed"`, `canRetry = true`) from genuinely having zero enabled extensions (`NO_EXTENSIONS_ENABLED_MESSAGE`).
-- **Rust release profile note:** `native/Cargo.toml` retains `d8a8bfe`'s merged release settings (`opt-level = "s"`, `lto = "fat"`, `codegen-units = 1`, `panic = "unwind"`, `debug = "line-tables-only"`, `strip = "none"`) with separate symbol retention (`app/build/outputs/native-debug-symbols/arm64-v8a/libnative_anime_core.so`) and `llvm-strip --strip-all` in `scripts/build-native.sh`. (Note: Phase 1's pre-merge baseline used `lto = "thin"`; the merged `fix/player-alignment-mini-player-stability` branch intentionally upgraded this to `lto = "fat"` + `opt-level = "s"`.)
-- **No JS extension SDK breaking changes:** SDK version remains compatible; neither `still-extensions` repo nor any extension code was modified.
+| Concern | Owner | Notes |
+|---|---|---|
+| Episode discovery & provider racing | **Rust** (`discovery.rs`, `manager.rs`) | Single `12s` deadline, speculative expansion, first-valid-catalog return |
+| Provider roster & cache fingerprint | **Rust** (`manager.rs`) | Priority order + SHA-256 of `(id, version, sha256, settings)` |
+| Extension mappings, episodes & stream cache | **Rust** (`cache.rs`, `manager.rs`) | Memory + disk SWR, schema v2, content SHA-256 keys, incremental eviction |
+| `__still.storage` durable KV | **Rust** (`storage.rs`) | Atomic `STILKV01` + SHA-256, 256 KiB quota, isolated per `ext_id` |
+| HTTP pooling, DNS SSRF guard & rate limits | **Rust** (`network.rs`, `network_bridge.rs`) | Shared client, `SafeDnsResolver`, per-attempt budget |
+| QuickJS runtime & bytecode cache | **Rust** (`runtime.rs`) | Warm slot reuse + `content_sha256` invalidation + wait-free deadline |
+| UI state, navigation, `13.5s` FFI safety net | **Kotlin** (`ProviderCatalog.kt`, `ExtensionManager.kt`) | Thin presentation/lifecycle adapter |
+| Watchlist, playback progress & preferences | **Kotlin** (`StillDatabase.kt`, `StillPreferences.kt`) | Unchanged; deferred to Phase 3 |
 
 ## Verification and performance
 
 | Check | Command | Result |
 |---|---|---|
-| Rust unit + integration tests | `cargo test --manifest-path native/Cargo.toml --locked` | Exit `0` — **`55` unit + `13` integration passed** (`0` failed, `0` doc tests) |
+| Rust unit + integration tests | `cargo test --manifest-path native/Cargo.toml --locked` | Exit `0` — **`59` unit + `18` integration passed** (`0` failed, `0` doc tests) |
 | Rust clippy | `cargo clippy --manifest-path native/Cargo.toml --locked --all-targets --all-features -- -D warnings` | Exit `0` |
-| Native ARM64 build + 16 KiB ELF check | `scripts/build-native.sh arm64-v8a` | Exit `0` — all `.so` verified 16 KiB aligned; `libnative_anime_core.so` stripped (`5,432,224` B) with symbols retained |
-| Kotlin unit tests | `./gradlew --no-daemon :app:testDebugUnitTest` | Exit `0` — **`117/117` passed** (`0` fail, `0` err, `0` skip), including 8 new tests in `ColdStartDiscoveryRegressionTest` |
-| Android Lint | `./gradlew --no-daemon :app:lintDebug` | Exit `0` — `0` errors, `56` warnings, `2` notes |
+| Native ARM64 build + 16 KiB ELF check | `scripts/build-native.sh arm64-v8a` | Exit `0` — all `.so` verified 16 KiB aligned; `libnative_anime_core.so` stripped (`5,589,688` B) with debug symbols retained |
+| Kotlin unit tests | `./gradlew --no-daemon :app:testDebugUnitTest` | Exit `0` — **`111/111` passed** (`0` fail, `0` err, `0` skip) |
+| Android Lint | `./gradlew --no-daemon :app:lintDebug` | Exit `0` — `0 errors, 56 warnings, 2 hints` |
 | Release APK build | `./gradlew --no-daemon :app:assembleRelease` | Exit `0` — R8 minification, resource shrinking, `lintVitalRelease` executed |
-| APK verification | `scripts/verify-apk.sh`, `apksigner verify`, `aapt2 dump badging` | Exit `0` — signature OK, `zipalign -P 16` OK, 13 ARM64 `.so` libs & `assets/mpv/*` verified |
+| APK verification | `scripts/verify-apk.sh`, `apksigner verify`, `aapt2 dump badging` | Exit `0` — signature OK, `zipalign -P 16` OK, 13 ARM64 `.so` libs & `assets/mpv/*` & `assets/licenses/*` verified |
 | Emulator tests | — | `NOT MEASURED` (no emulator in VM) |
 | Physical-device benchmarks (POCO X6 Pro) | — | `NOT MEASURED` (cold/warm startup, 120 Hz frame times, live Miruro/AniKoto latency) |
 
-### Host-observed comparison (Phase 1 pre-merge vs Phase 1.1)
+### Host-observed comparison (Phase 1.1 `f3b9eb5` vs Phase 2 `96f0e1c`)
 
-- **Packaged APK size:** `55,161,183` B (`53M`, `5d0265f`) → **`54,284,576` B (`52M`, `042e0ee`)** (`-876,607` B / `-1.6%`, even with `MiniPlayer`, Expressive V6 UI, Subtitle Studio, and `AniZipClient` merged in).
-- **Packaged `libnative_anime_core.so`:** `6,105,688` B → **`5,432,224` B** (`-673,464` B / `-11.0%`, from `d8a8bfe`'s `opt-level = "s"` + `lto = "fat"` + `--strip-all`).
-- **Rust integration test cold vs warm provider context (`first_uncached_title_and_second_uncached_title_reuse_provider_context`):** `cold_us=66562` (`66.6 ms`) vs `warm_us=19686` (`19.7 ms`) on host.
+| Metric | Phase 1.1 Baseline | Phase 2 | Delta |
+|---|---|---|---|
+| `ProviderCatalog.kt` lines | `995` | `430` | **`-565` (-56.8%)** |
+| Packaged `libnative_anime_core.so` (stripped ARM64) | `5,432,224` B | `5,589,688` B | `+157,464` B (+2.9%; avoids ~1.2–1.5 MiB SQLite bloat) |
+| Packaged APK size | `54,284,576` B (`52M`) | `54,464,800` B (`52M`) | `+180,224` B (+0.3%) |
+| `classes.dex` size | `5,554,412` B | `5,573,336` B | `+18,924` B (+0.3%) |
+| `BENCHMARK warm_call` (host debug) | `429 µs` | `306 µs` | **`-123 µs` (-28.7%)** |
+| `BENCHMARK cached_episode` (host debug) | `70 µs` | `46 µs` | **`-24 µs` (-34.3%)** |
+| `cold_us` / `warm_us` (`first_uncached_title...`) | `65,096 µs` / `50,294 µs` | `74,804 µs` / `28,749 µs` | warm **`-21,545 µs` (-42.8%)** |
+| Rust tests | `55` unit + `13` integration | `59` unit + `18` integration | **`+9` tests** |
 
 ## Delivery artifacts
 
-- **Filename:** `STILL-Phase1.1-ColdStart-Fix-ARM64-Minified.apk`
+- **Filename:** `STILL-Phase2-RustBackend-ARM64-Minified.apk`
 - **Variant / ABI / package:** `release`, `arm64-v8a`, `dev.nativeanime.alpha` (`versionCode=1`, `versionName=0.0.1`, `targetSdkVersion=36`)
-- **Size:** `54,284,576` bytes (`52M`)
-- **SHA-256:** `5b987310a2730ee75a27ed0a306d18abadfc1479934bbcbc3d5bcc0c4396b5ec`
-- **MD5 (Buzzheavier response):** `eb23c30ac2d3f656bf192c0e7b797805`
-- **Signature status:** **Test-signed** (self-signed temporary RSA-2048 key `CN=STILL Phase 1.1 Test Build, O=Local Test Signing, C=US`, cert SHA-256 `327f8829911b8538d00262ee958ae1190679a70176cef550fd9215c505de71bd`; keystore deleted after signing; `STILL_KEYSTORE` not configured). **Signing compatibility:** New temporary key (previous Phase 1 temporary keystore was deleted after signing), so uninstall the previous test-signed APK before installing this one.
-- **R8 & resource shrinking:** Verified (`classes.dex` = `5,554,412` B; `mapping.txt` = `525,501` lines; `usage.txt` = `71,771` lines; `resources.txt` = `882` lines; UniFFI/MPV seeds confirmed kept).
+- **Size:** `54,464,800` bytes (`52M`)
+- **SHA-256:** `d6fea6851a9e604199b7556b921db39168a0a1e36566ef56d4a72f6b39ca7c3c`
+- **MD5 (Buzzheavier response):** `5928bb901daddce02c3fdccc4dafe0b7`
+- **Signature status:** **Test-signed** (temporary RSA-2048 key `CN=STILL Phase 2 Test Build, O=Local Test Signing, C=US`, cert SHA-256 `367f47556d000e4d92203c4a56781070e1bdb429e71eb895ed06c7e37444d84d`; keystore deleted immediately after signing; `STILL_KEYSTORE` not configured). **Signing compatibility:** New temporary key, so uninstall the previous test-signed APK before installing.
+- **R8 & resource shrinking:** Verified (`classes.dex` = `5,573,336` B; `mapping.txt` = `524,267` lines; `usage.txt` = `71,698` lines; `resources.txt` = `882` lines).
 - **16 KiB alignment:** Verified via `zipalign -c -P 16 -v 4` and `llvm-readelf` across all 13 `lib/arm64-v8a/*.so` libraries; `assets/mpv/subfont.ttf`, `assets/mpv/cacert.pem`, and `assets/licenses/*` packaged.
-- **Buzzheavier download URL (anonymous upload, expires `2027-01-03T08:47:18.484339Z`):** `https://buzzheavier.com/o2ewfocqzxt6` (HTTP `201`, server-side SHA-256 confirmed match).
+- **Buzzheavier download URL (anonymous upload, expires `2027-01-03T09:25:12.479313Z`):** `https://buzzheavier.com/bxl3ilvvj69v` (HTTP `201`, server-side SHA-256 confirmed exact match).
 
-## Next-session instructions
+## Verification status summary
 
-- **Next authorized phase:** Awaiting user approval after POCO X6 Pro testing (do **not** start Phase 2 or merge into `main` automatically).
-- **What to test on POCO X6 Pro:**
-  1. Force-stop → cold launch → immediately tap an anime (with Miruro only, AniKoto only, and both enabled) to confirm first-attempt episode discovery succeeds without `"Episode lookup timed out"`.
-  2. Fresh install → add repo → install & enable extension → immediate episode lookup.
-  3. If any timeout still occurs, capture the redacted diagnostics (`extensionStartupDiagnostics()` / player diagnostics sheet) — they now identify `stage=` (`snapshot`, `scheduler-queue`, `resolve-anime`, `get-episodes`), `provider=`, and `outcome=`.
-- **Resume commands:**
-  ```sh
-  git fetch origin perf/phase-1-high-impact
-  git checkout perf/phase-1-high-impact
-  git log --oneline -n 8
-  cargo test --manifest-path native/Cargo.toml --locked
-  ./gradlew --no-daemon :app:testDebugUnitTest :app:lintDebug
-  ```
-- **Key files to inspect:** `docs/HANDOVER.md`, `app/src/main/java/dev/nativeanime/alpha/ProviderCatalog.kt`, `app/src/main/java/dev/nativeanime/alpha/ExtensionManager.kt`, `native/src/extensions/manager.rs`, `native/src/extensions/discovery.rs`, `native/src/extensions/latency.rs`.
+- **`VERIFIED` (host/mocked & APK packaging):** Rust episode discovery racing & speculative expansion, SWR cache & schema v2 + content SHA-256 keys, durable `__still.storage` across restart/update/uninstall/corruption/quota/rollback, connect-time `SafeDnsResolver` & subtitle SSRF hardening, QuickJS warm-slot `content_sha256` invalidation & lock-free deadline, slimmed Kotlin adapters, `cargo test` (77/77), `clippy`, `:app:testDebugUnitTest` (111/111), `:app:lintDebug` (0 errors), R8-minified 16 KiB ARM64 release APK, Buzzheavier upload.
+- **`IMPLEMENTED — UNVERIFIED` (requires POCO X6 Pro physical device, Android 16 / API 36):**
+  - Cold-start / force-stop / fresh-install episode discovery against **real Miruro and AniKoto extensions** (extension scripts were not modified and live network latency was not tested on mobile).
+  - Real-device DNS resolution under `SafeDnsResolver` across Wi-Fi / mobile carrier networks.
+  - Persistent `__still.storage` survival across Android process kill/restart with live extensions.
+  - 120 Hz frame pacing, live `libmpv` ASS override/fonts, Media3 → Spyou-MPV fallback, mini-player gestures, and landscape notch HUD.
+- **`DEFERRED` (Phase 3 / out of scope):**
+  - Full `StillApp` / playback-session state-machine migration to Rust.
+  - Watchlist and playback-progress database migration from Kotlin SQLite.
+  - AniZip removal/migration.
+  - Reusable CI/local test-signing keystore configuration.
