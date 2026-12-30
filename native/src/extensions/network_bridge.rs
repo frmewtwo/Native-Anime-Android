@@ -14,14 +14,17 @@ use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 const MAX_EXTENSION_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
-const DEFAULT_PROVIDER_RPM: usize = 30;
 const MAX_CONDITIONAL_CACHE_ENTRIES: usize = 96;
-const MAX_COOLDOWN_SECS: u64 = 600;
-const FAILURE_COOLDOWN_THRESHOLD: u32 = 3;
+const MAX_RETRY_AFTER_SECS: u64 = 300;
+const DEFAULT_429_RETRY_AFTER_SECS: u64 = 30;
+const MAX_RECENT_ERRORS: usize = 10;
+const PLAYBACK_FAILURE_WINDOW: Duration = Duration::from_secs(14 * 24 * 60 * 60);
+const PLAYBACK_BROKEN_TITLES: usize = 6;
+const HOST_CONCURRENCY_LIMIT: usize = 3;
 
 type InflightGetsMap = HashMap<String, Weak<AsyncMutex<Option<HttpResponse>>>>;
 
-static EXT_GLOBAL_SLOTS: Semaphore = Semaphore::const_new(4);
+static EXT_GLOBAL_SLOTS: Semaphore = Semaphore::const_new(6);
 static HOST_SLOTS: OnceLock<Mutex<HashMap<String, Arc<Semaphore>>>> = OnceLock::new();
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -51,40 +54,58 @@ pub struct HttpResponse {
     pub from_cache: bool,
 }
 
-struct ProviderBudgetState {
-    rpm_limit: usize,
-    requests: VecDeque<Instant>,
-    cooldown_until: Option<Instant>,
+#[derive(Clone, Debug)]
+struct HostBackoff {
+    retry_after_until: Instant,
+    status: u16,
+}
+
+#[derive(Default)]
+struct ProviderHealthState {
     consecutive_failures: u32,
     last_error: Option<String>,
     last_latency_ms: Option<u64>,
+    recent_errors: VecDeque<String>,
+    failed_playback_titles: HashMap<String, Instant>,
 }
 
-impl ProviderBudgetState {
-    fn new(rpm_limit: usize) -> Self {
-        Self {
-            rpm_limit,
-            requests: VecDeque::new(),
-            cooldown_until: None,
-            consecutive_failures: 0,
-            last_error: None,
-            last_latency_ms: None,
-        }
+impl ProviderHealthState {
+    fn prune_playback(&mut self, now: Instant) {
+        self.failed_playback_titles
+            .retain(|_, ts| now.saturating_duration_since(*ts) < PLAYBACK_FAILURE_WINDOW);
     }
 
-    fn status(&self, now: Instant) -> (ProviderHealthStatus, u64) {
-        if let Some(until) = self.cooldown_until
-            && until > now
-        {
-            return (
-                ProviderHealthStatus::Cooldown,
-                until.saturating_duration_since(now).as_secs().max(1),
-            );
+    fn record_latency(&mut self, latency_ms: u64) {
+        self.last_latency_ms = Some(match self.last_latency_ms {
+            Some(prev) => (prev.saturating_mul(2).saturating_add(latency_ms)) / 3,
+            None => latency_ms,
+        });
+    }
+
+    fn push_error(&mut self, err: String) {
+        if self.recent_errors.len() >= MAX_RECENT_ERRORS {
+            self.recent_errors.pop_front();
         }
-        let status = match self.consecutive_failures {
-            0 => ProviderHealthStatus::Healthy,
-            1..=2 => ProviderHealthStatus::Degraded,
-            _ => ProviderHealthStatus::Broken,
+        self.recent_errors.push_back(err.clone());
+        self.last_error = Some(err);
+    }
+
+    fn status(&self, max_retry_after_secs: u64, now: Instant) -> (ProviderHealthStatus, u64) {
+        if max_retry_after_secs > 0 {
+            return (ProviderHealthStatus::Cooldown, max_retry_after_secs);
+        }
+        let active_failed_titles = self
+            .failed_playback_titles
+            .values()
+            .filter(|ts| now.saturating_duration_since(**ts) < PLAYBACK_FAILURE_WINDOW)
+            .count();
+        let status = if self.consecutive_failures >= 6 || active_failed_titles >= PLAYBACK_BROKEN_TITLES
+        {
+            ProviderHealthStatus::Broken
+        } else if self.consecutive_failures > 0 {
+            ProviderHealthStatus::Degraded
+        } else {
+            ProviderHealthStatus::Healthy
         };
         (status, 0)
     }
@@ -99,7 +120,8 @@ struct ConditionalEntry {
 
 pub struct ExtensionNetworkBridge {
     client: reqwest::Client,
-    budgets: Mutex<HashMap<String, ProviderBudgetState>>,
+    health: Mutex<HashMap<String, ProviderHealthState>>,
+    host_backoffs: Mutex<HashMap<(String, String), HostBackoff>>,
     conditional: Mutex<(HashMap<String, ConditionalEntry>, VecDeque<String>)>,
     inflight_gets: Mutex<InflightGetsMap>,
     allow_loopback_tests: bool,
@@ -130,27 +152,51 @@ impl ExtensionNetworkBridge {
         };
         Ok(Self {
             client,
-            budgets: Mutex::new(HashMap::new()),
+            health: Mutex::new(HashMap::new()),
+            host_backoffs: Mutex::new(HashMap::new()),
             conditional: Mutex::new((HashMap::new(), VecDeque::new())),
             inflight_gets: Mutex::new(HashMap::new()),
             allow_loopback_tests,
         })
     }
 
+    fn active_retry_after_secs_for_provider(&self, provider_id: &str, now: Instant) -> u64 {
+        let mut guard = self
+            .host_backoffs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, backoff| backoff.retry_after_until > now);
+        guard
+            .iter()
+            .filter(|((pid, _), _)| pid == provider_id)
+            .map(|(_, b)| b.retry_after_until.saturating_duration_since(now).as_secs().max(1))
+            .max()
+            .unwrap_or(0)
+    }
+
     pub fn health_snapshot(&self, provider_id: &str) -> ExtensionHealthSnapshot {
         let now = Instant::now();
-        let guard = self.budgets.lock().unwrap_or_else(|e| e.into_inner());
+        let retry_secs = self.active_retry_after_secs_for_provider(provider_id, now);
+        let guard = self.health.lock().unwrap_or_else(|e| e.into_inner());
         let Some(state) = guard.get(provider_id) else {
             return ExtensionHealthSnapshot {
                 provider_id: provider_id.to_owned(),
-                status: ProviderHealthStatus::Healthy,
+                status: if retry_secs > 0 {
+                    ProviderHealthStatus::Cooldown
+                } else {
+                    ProviderHealthStatus::Healthy
+                },
                 consecutive_failures: 0,
-                cooldown_remaining_secs: 0,
-                last_error: None,
+                cooldown_remaining_secs: retry_secs,
+                last_error: if retry_secs > 0 {
+                    Some(format!("Upstream requested retry in {retry_secs}s"))
+                } else {
+                    None
+                },
                 last_latency_ms: None,
             };
         };
-        let (status, cooldown_remaining_secs) = state.status(now);
+        let (status, cooldown_remaining_secs) = state.status(retry_secs, now);
         ExtensionHealthSnapshot {
             provider_id: provider_id.to_owned(),
             status,
@@ -161,6 +207,7 @@ impl ExtensionNetworkBridge {
         }
     }
 
+    /// Records advisory upstream outcome only. Never imposes a generic lockout.
     pub fn record_outcome(
         &self,
         provider_id: &str,
@@ -168,99 +215,116 @@ impl ExtensionNetworkBridge {
         latency_ms: u64,
         err: Option<String>,
     ) {
-        let mut guard = self.budgets.lock().unwrap_or_else(|e| e.into_inner());
-        let state = guard
-            .entry(provider_id.to_owned())
-            .or_insert_with(|| ProviderBudgetState::new(DEFAULT_PROVIDER_RPM));
-        state.last_latency_ms = Some(latency_ms);
+        let mut guard = self.health.lock().unwrap_or_else(|e| e.into_inner());
+        let state = guard.entry(provider_id.to_owned()).or_default();
+        state.record_latency(latency_ms);
         if ok {
             state.consecutive_failures = 0;
             state.last_error = None;
         } else {
             state.consecutive_failures = state.consecutive_failures.saturating_add(1);
-            state.last_error = err;
-            if state.consecutive_failures >= FAILURE_COOLDOWN_THRESHOLD {
-                let backoff_secs = (15u64
-                    << (state.consecutive_failures - FAILURE_COOLDOWN_THRESHOLD).min(4))
-                .min(MAX_COOLDOWN_SECS);
-                let until = Instant::now() + Duration::from_secs(backoff_secs);
-                state.cooldown_until = Some(state.cooldown_until.map_or(until, |p| p.max(until)));
+            if let Some(detail) = err {
+                state.push_error(detail);
             }
         }
     }
 
+    /// Records per-title playback resolution health (advisory only; one success clears all).
+    pub fn record_playback_outcome(&self, provider_id: &str, title_key: &str, ok: bool) {
+        let now = Instant::now();
+        let mut guard = self.health.lock().unwrap_or_else(|e| e.into_inner());
+        let state = guard.entry(provider_id.to_owned()).or_default();
+        if ok {
+            state.failed_playback_titles.clear();
+        } else if !title_key.is_empty() {
+            state.prune_playback(now);
+            state
+                .failed_playback_titles
+                .insert(title_key.to_owned(), now);
+        }
+    }
+
     pub fn reset_provider(&self, provider_id: &str) {
-        let mut guard = self.budgets.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.health.lock().unwrap_or_else(|e| e.into_inner());
         guard.remove(provider_id);
+        drop(guard);
+        let mut backoffs = self
+            .host_backoffs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        backoffs.retain(|(pid, _), _| pid != provider_id);
     }
 
-    fn check_admit(&self, provider_id: &str) -> Result<(), ExtensionError> {
+    /// Checks only legitimate upstream Retry-After backoff scoped to `(provider_id, host)`.
+    /// Does not mutate failure counts or extend the backoff timer.
+    fn check_host_backoff(&self, provider_id: &str, host: &str) -> Result<(), ExtensionError> {
         let now = Instant::now();
-        let mut guard = self.budgets.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(state) = guard.get_mut(provider_id) else {
-            return Ok(());
-        };
-        if let Some(until) = state.cooldown_until
-            && until > now
-        {
-            let secs = until.saturating_duration_since(now).as_secs().max(1);
-            return Err(ExtensionError::RateLimited {
-                detail: format!("Provider '{provider_id}' is cooling down ({secs}s remaining)"),
-            });
-        }
-        while state
-            .requests
-            .front()
-            .is_some_and(|old| now.duration_since(*old) >= Duration::from_secs(60))
-        {
-            state.requests.pop_front();
-        }
-        if state.requests.len() >= state.rpm_limit {
-            return Err(ExtensionError::RateLimited {
-                detail: format!("Provider '{provider_id}' request budget reached"),
-            });
+        let key = (provider_id.to_owned(), host.to_ascii_lowercase());
+        let mut guard = self
+            .host_backoffs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(backoff) = guard.get(&key) {
+            if backoff.retry_after_until > now {
+                let secs = backoff
+                    .retry_after_until
+                    .saturating_duration_since(now)
+                    .as_secs()
+                    .max(1);
+                return Err(ExtensionError::RateLimited {
+                    detail: format!(
+                        "Host '{host}' returned HTTP {} and requested retry in {secs}s",
+                        backoff.status
+                    ),
+                });
+            }
+            guard.remove(&key);
         }
         Ok(())
     }
 
-    fn admit(&self, provider_id: &str) -> Result<(), ExtensionError> {
-        let now = Instant::now();
-        let mut guard = self.budgets.lock().unwrap_or_else(|e| e.into_inner());
-        let state = guard
-            .entry(provider_id.to_owned())
-            .or_insert_with(|| ProviderBudgetState::new(DEFAULT_PROVIDER_RPM));
-        if let Some(until) = state.cooldown_until
-            && until > now
+    fn record_host_backoff(&self, provider_id: &str, host: &str, status: u16, seconds: u64) {
+        let clamped = seconds.clamp(1, MAX_RETRY_AFTER_SECS);
+        let until = Instant::now() + Duration::from_secs(clamped);
+        let key = (provider_id.to_owned(), host.to_ascii_lowercase());
         {
-            let secs = until.saturating_duration_since(now).as_secs().max(1);
-            return Err(ExtensionError::RateLimited {
-                detail: format!("Provider '{provider_id}' is cooling down ({secs}s remaining)"),
+            let mut guard = self
+                .host_backoffs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let entry = guard.entry(key).or_insert(HostBackoff {
+                retry_after_until: until,
+                status,
             });
+            if until > entry.retry_after_until {
+                entry.retry_after_until = until;
+                entry.status = status;
+            }
         }
-        while state
-            .requests
-            .front()
-            .is_some_and(|old| now.duration_since(*old) >= Duration::from_secs(60))
-        {
-            state.requests.pop_front();
-        }
-        if state.requests.len() >= state.rpm_limit {
-            return Err(ExtensionError::RateLimited {
-                detail: format!("Provider '{provider_id}' request budget reached"),
-            });
-        }
-        state.requests.push_back(now);
-        Ok(())
+        let mut health = self.health.lock().unwrap_or_else(|e| e.into_inner());
+        let state = health.entry(provider_id.to_owned()).or_default();
+        state.push_error(format!(
+            "Host '{host}' returned HTTP {status}; retry after {clamped}s"
+        ));
     }
 
-    fn cool_down(&self, provider_id: &str, seconds: u64) {
-        let until = Instant::now() + Duration::from_secs(seconds.clamp(1, u32::MAX as u64));
-        let mut guard = self.budgets.lock().unwrap_or_else(|e| e.into_inner());
-        let state = guard
-            .entry(provider_id.to_owned())
-            .or_insert_with(|| ProviderBudgetState::new(DEFAULT_PROVIDER_RPM));
-        state.cooldown_until = Some(state.cooldown_until.map_or(until, |p| p.max(until)));
-        state.last_error = Some(format!("Rate limited ({seconds}s cooldown)"));
+    fn clear_expired_host_backoff(&self, provider_id: &str, host: &str) {
+        let key = (provider_id.to_owned(), host.to_ascii_lowercase());
+        let mut guard = self
+            .host_backoffs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard
+            .get(&key)
+            .is_some_and(|b| b.retry_after_until <= Instant::now())
+        {
+            guard.remove(&key);
+        }
+    }
+
+    #[cfg(test)]
+    fn cool_down(&self, provider_id: &str, host: &str, seconds: u64) {
+        self.record_host_backoff(provider_id, host, 429, seconds);
     }
 
     fn host_semaphore(host: &str) -> Arc<Semaphore> {
@@ -274,7 +338,7 @@ impl ExtensionNetworkBridge {
         if map.len() > 64 {
             map.retain(|_, sem| Arc::strong_count(sem) > 1);
         }
-        let sem = Arc::new(Semaphore::new(2));
+        let sem = Arc::new(Semaphore::new(HOST_CONCURRENCY_LIMIT));
         map.insert(host.to_owned(), Arc::clone(&sem));
         sem
     }
@@ -435,24 +499,47 @@ impl ExtensionNetworkBridge {
         let elapsed = started.elapsed().as_millis() as u64;
         match &res {
             Ok(resp) => {
-                self.record_outcome(provider_id, resp.status < 500, elapsed, None);
-                if let Some(mut guard) = _leader_guard
-                    && (200..400).contains(&resp.status)
-                    && !resp.headers.get("cache-control").is_some_and(|value| {
-                        value
-                            .split(',')
-                            .any(|directive| directive.trim().eq_ignore_ascii_case("no-store"))
-                    })
-                {
-                    *guard = Some(resp.clone());
+                if (200..400).contains(&resp.status) {
+                    self.record_outcome(provider_id, true, elapsed, None);
+                    if let Some(mut guard) = _leader_guard
+                        && !resp.headers.get("cache-control").is_some_and(|value| {
+                            value
+                                .split(',')
+                                .any(|directive| directive.trim().eq_ignore_ascii_case("no-store"))
+                        })
+                    {
+                        *guard = Some(resp.clone());
+                    }
+                } else if resp.status >= 500 {
+                    // Advisory diagnostic only; never locks out provider.
+                    self.record_outcome(
+                        provider_id,
+                        false,
+                        elapsed,
+                        Some(format!("HTTP {}", resp.status)),
+                    );
+                } else if matches!(resp.status, 401 | 403) {
+                    self.record_outcome(
+                        provider_id,
+                        false,
+                        elapsed,
+                        Some(format!("HTTP {} rejected request", resp.status)),
+                    );
                 }
+                // HTTP 404 / other 4xx neither penalize nor falsely clear unrelated failures.
             }
             Err(err) => {
+                // Never penalize provider health or extend backoff for local errors,
+                // cancellations, queue congestion, permissions, or Retry-After rejections.
                 if !matches!(
                     err,
                     ExtensionError::PermissionViolation { .. }
                         | ExtensionError::Cancelled { .. }
                         | ExtensionError::QueueFull { .. }
+                        | ExtensionError::RateLimited { .. }
+                        | ExtensionError::AnimeNotFound { .. }
+                        | ExtensionError::EpisodeUnavailable { .. }
+                        | ExtensionError::AudioUnavailable { .. }
                 ) {
                     self.record_outcome(provider_id, false, elapsed, Some(err.to_string()));
                 }
@@ -480,11 +567,13 @@ impl ExtensionNetworkBridge {
         let mut redirects = 0usize;
 
         loop {
-            self.check_admit(provider_id)?;
             let host = current_url
                 .host_str()
                 .unwrap_or_default()
                 .to_ascii_lowercase();
+            // Fail fast on active host-scoped Retry-After without acquiring network slots
+            // and without extending backoff or counting as another failure.
+            self.check_host_backoff(provider_id, &host)?;
             let host_sem = Self::host_semaphore(&host);
             let _host_permit =
                 host_sem
@@ -546,7 +635,6 @@ impl ExtensionNetworkBridge {
                     }
                     req = req.body(b.clone());
                 }
-                self.admit(provider_id)?;
                 latency::add(Metric::HttpRequest, 1);
                 let result = {
                     let _span = latency::span(Metric::HttpHeaders);
@@ -617,12 +705,18 @@ impl ExtensionNetworkBridge {
             if status == StatusCode::TOO_MANY_REQUESTS
                 || (status == StatusCode::SERVICE_UNAVAILABLE && retry_after.is_some())
             {
-                let secs = retry_after.unwrap_or(60);
-                self.cool_down(provider_id, secs);
+                let secs = retry_after
+                    .unwrap_or(DEFAULT_429_RETRY_AFTER_SECS)
+                    .clamp(1, MAX_RETRY_AFTER_SECS);
+                self.record_host_backoff(provider_id, &host, status.as_u16(), secs);
                 return Err(ExtensionError::RateLimited {
-                    detail: format!("HTTP {} received; retry after {secs}s", status.as_u16()),
+                    detail: format!(
+                        "Host '{host}' returned HTTP {}; retry after {secs}s",
+                        status.as_u16()
+                    ),
                 });
             }
+            self.clear_expired_host_backoff(provider_id, &host);
 
             if status == StatusCode::NOT_MODIFIED
                 && let Some((_, _, mut cached)) = cond
@@ -1051,7 +1145,7 @@ mod tests {
     #[test]
     fn cooling_down_provider_fails_without_acquiring_host_slots() {
         let bridge = ExtensionNetworkBridge::new(true).unwrap();
-        bridge.cool_down("cooldown.slot.fixture", 60);
+        bridge.cool_down("cooldown.slot.fixture", "127.0.0.3", 60);
         let perms = NetworkPermissions {
             domains: vec!["127.0.0.3".to_owned()],
             allow_http_loopback_for_tests: true,
@@ -1068,8 +1162,191 @@ mod tests {
                 ),
             )
             .await
-            .expect("cooling-down provider must not block waiting for host slot");
+            .expect("host backoff must not block waiting for host slot");
             assert!(matches!(result, Err(ExtensionError::RateLimited { .. })));
         });
+    }
+
+    #[test]
+    fn allows_more_than_30_requests_per_minute_without_universal_rpm_cap() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..35 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req = [0u8; 512];
+                let _ = stream.read(&mut req);
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                    .unwrap();
+            }
+        });
+        let bridge = ExtensionNetworkBridge::new(true).unwrap();
+        let perms = NetworkPermissions {
+            domains: vec!["127.0.0.1".to_owned()],
+            allow_http_loopback_for_tests: true,
+        };
+        let rt = test_rt();
+        for i in 0..35 {
+            let resp = rt
+                .block_on(bridge.fetch(
+                    "burst.fixture",
+                    &perms,
+                    local_request(format!("http://{addr}/item/{i}")),
+                ))
+                .expect("universal 30 RPM cap must not reject healthy burst");
+            assert_eq!(resp.status, 200);
+        }
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn ordinary_5xx_failures_never_lock_out_provider_and_recover_on_success() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_s = Arc::clone(&hits);
+        let server = std::thread::spawn(move || {
+            // 5 failures (POST avoids auto-retry so each fetch = 1 upstream call), then 1 success.
+            for _ in 0..6 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req = [0u8; 512];
+                let _ = stream.read(&mut req);
+                let n = hits_s.fetch_add(1, Ordering::SeqCst);
+                let reply = if n < 5 {
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 3\r\nConnection: close\r\n\r\nerr"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                };
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        let bridge = ExtensionNetworkBridge::new(true).unwrap();
+        let perms = NetworkPermissions {
+            domains: vec!["127.0.0.1".to_owned()],
+            allow_http_loopback_for_tests: true,
+        };
+        let rt = test_rt();
+        for i in 0..5 {
+            let req = HttpRequest {
+                url: format!("http://{addr}/ep/{i}"),
+                method: "POST".to_owned(),
+                headers: vec![],
+                body: Some("{}".to_owned()),
+                timeout_ms: Some(3_000),
+            };
+            let resp = rt.block_on(bridge.fetch("transient.fixture", &perms, req)).unwrap();
+            assert_eq!(resp.status, 500);
+        }
+        let health = bridge.health_snapshot("transient.fixture");
+        assert_eq!(health.cooldown_remaining_secs, 0);
+        assert_eq!(health.consecutive_failures, 5);
+
+        let ok = rt
+            .block_on(bridge.fetch(
+                "transient.fixture",
+                &perms,
+                local_request(format!("http://{addr}/ep/ok")),
+            ))
+            .unwrap();
+        assert_eq!(ok.status, 200);
+        let recovered = bridge.health_snapshot("transient.fixture");
+        assert_eq!(recovered.status, ProviderHealthStatus::Healthy);
+        assert_eq!(recovered.consecutive_failures, 0);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn retry_after_is_host_scoped_non_recursive_and_clamped() {
+        let limited = TcpListener::bind("127.0.0.1:0").unwrap();
+        let limited_addr = limited.local_addr().unwrap();
+        let healthy = TcpListener::bind("127.0.0.2:0").unwrap();
+        let healthy_addr = healthy.local_addr().unwrap();
+
+        let s1 = std::thread::spawn(move || {
+            for idx in 0..2 {
+                let (mut stream, _) = limited.accept().unwrap();
+                let mut req = [0u8; 512];
+                let _ = stream.read(&mut req);
+                let reply = if idx == 0 {
+                    "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nrecovered"
+                };
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        let s2 = std::thread::spawn(move || {
+            let (mut stream, _) = healthy.accept().unwrap();
+            let mut req = [0u8; 512];
+            let _ = stream.read(&mut req);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+            );
+        });
+
+        let bridge = ExtensionNetworkBridge::new(true).unwrap();
+        let perms = NetworkPermissions {
+            domains: vec!["127.0.0.1".to_owned(), "127.0.0.2".to_owned()],
+            allow_http_loopback_for_tests: true,
+        };
+        let rt = test_rt();
+
+        // First call gets 429 Retry-After: 1
+        let err = rt
+            .block_on(bridge.fetch(
+                "scoped.fixture",
+                &perms,
+                local_request(format!("http://{limited_addr}/a")),
+            ))
+            .unwrap_err();
+        assert!(matches!(err, ExtensionError::RateLimited { .. }));
+
+        // Repeated rejected requests must NOT increment consecutive_failures or extend backoff
+        for _ in 0..5 {
+            let err = rt
+                .block_on(bridge.fetch(
+                    "scoped.fixture",
+                    &perms,
+                    local_request(format!("http://{limited_addr}/a")),
+                ))
+                .unwrap_err();
+            assert!(matches!(err, ExtensionError::RateLimited { .. }));
+        }
+        let snap = bridge.health_snapshot("scoped.fixture");
+        assert_eq!(snap.consecutive_failures, 0);
+        assert!(snap.cooldown_remaining_secs <= 1);
+
+        // Second host on the SAME provider succeeds immediately!
+        let other = rt
+            .block_on(bridge.fetch(
+                "scoped.fixture",
+                &perms,
+                local_request(format!("http://{healthy_addr}/b")),
+            ))
+            .unwrap();
+        assert_eq!(other.body, "ok");
+
+        // After Retry-After expires, limited host recovers automatically.
+        std::thread::sleep(Duration::from_millis(1_150));
+        let recovered = rt
+            .block_on(bridge.fetch(
+                "scoped.fixture",
+                &perms,
+                local_request(format!("http://{limited_addr}/a")),
+            ))
+            .unwrap();
+        assert_eq!(recovered.body, "recovered");
+        assert_eq!(
+            bridge.health_snapshot("scoped.fixture").status,
+            ProviderHealthStatus::Healthy
+        );
+
+        // Huge Retry-After clamps safely to MAX_RETRY_AFTER_SECS (300s).
+        bridge.record_host_backoff("clamp.fixture", "example.com", 429, 999_999);
+        assert!(bridge.health_snapshot("clamp.fixture").cooldown_remaining_secs <= 300);
+
+        s1.join().unwrap();
+        s2.join().unwrap();
     }
 }

@@ -97,7 +97,7 @@ impl Budget {
     }
 
     fn cool_down(&self, seconds: u64) {
-        let until = Instant::now() + Duration::from_secs(seconds.clamp(1, 600));
+        let until = Instant::now() + Duration::from_secs(seconds.clamp(1, 300));
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.1 = Some(state.1.map_or(until, |previous| previous.max(until)));
     }

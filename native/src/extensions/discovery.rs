@@ -761,64 +761,63 @@ pub async fn discover_sources_progressive(
         async move {
             let started = Instant::now();
             let id = &provider.manifest.id;
-            let health = network.health_snapshot(id);
-            let result = if health.status == ProviderHealthStatus::Cooldown
-                && preferred_id != Some(id.as_str())
-            {
-                Err(ExtensionError::RateLimited {
-                    detail: format!(
-                        "Cooling down ({}s remaining)",
-                        health.cooldown_remaining_secs
+            let result = tokio::time::timeout_at(
+                deadline,
+                latency::measure(
+                    trace_id,
+                    "streams",
+                    resolve_single_provider_streams(
+                        &provider,
+                        query,
+                        episode_number,
+                        required_episode_id,
+                        force_refresh,
+                        prefs,
+                        runtime,
+                        cache,
+                        episode_hint,
+                        network,
+                        scheduler,
+                        priority,
+                        cancel,
+                        per_provider_timeout,
+                        allow_loopback_tests,
                     ),
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                Err(ExtensionError::Timeout {
+                    detail: "Provider source lookup exceeded its deadline".to_owned(),
                 })
-            } else {
-                tokio::time::timeout_at(
-                    deadline,
-                    latency::measure(
-                        trace_id,
-                        "streams",
-                        resolve_single_provider_streams(
-                            &provider,
-                            query,
-                            episode_number,
-                            required_episode_id,
-                            force_refresh,
-                            prefs,
-                            runtime,
-                            cache,
-                            episode_hint,
-                            network,
-                            scheduler,
-                            priority,
-                            cancel,
-                            per_provider_timeout,
-                            allow_loopback_tests,
-                        ),
-                    ),
-                )
-                .await
-                .unwrap_or_else(|_| {
-                    Err(ExtensionError::Timeout {
-                        detail: "Provider source lookup exceeded its deadline".to_owned(),
-                    })
-                })
-            };
+            });
             let latency_ms = started.elapsed().as_millis() as u64;
+            let title_key = query
+                .anilist_id
+                .map(|al| format!("al:{al}"))
+                .unwrap_or_else(|| query.title.to_ascii_lowercase());
             let (matched, sources, error_kind, error_message) = match result {
-                Ok((matched, sources, _)) => (Some(matched), sources, None, None),
+                Ok((matched, sources, _)) => {
+                    network.record_playback_outcome(id, &title_key, true);
+                    (Some(matched), sources, None, None)
+                }
                 Err(error) => {
                     let label = error_kind_label(&error).to_owned();
                     let message = error.to_string();
-                    if !matches!(
-                        error,
-                        ExtensionError::Cancelled { .. }
-                            | ExtensionError::AnimeNotFound { .. }
-                            | ExtensionError::EpisodeUnavailable { .. }
-                            | ExtensionError::AudioUnavailable { .. }
-                            | ExtensionError::RateLimited { .. }
-                            | ExtensionError::QueueFull { .. }
-                    ) {
-                        network.record_outcome(id, false, latency_ms, Some(message.clone()));
+                    // Do not double-count failures already recorded by network_bridge, and never
+                    // penalize provider health for cancellations, queue congestion, empty content,
+                    // or upstream Retry-After rejections.
+                    match &error {
+                        ExtensionError::Timeout { .. }
+                        | ExtensionError::InitFailed { .. }
+                        | ExtensionError::MemoryLimit { .. }
+                        | ExtensionError::IntegrityMismatch { .. } => {
+                            network.record_outcome(id, false, latency_ms, Some(message.clone()));
+                        }
+                        ExtensionError::UnsupportedMedia { .. } => {
+                            network.record_playback_outcome(id, &title_key, false);
+                        }
+                        _ => {}
                     }
                     (None, Vec::new(), Some(label), Some(message))
                 }

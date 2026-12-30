@@ -196,9 +196,6 @@ internal fun ExtensionsSheetContent(highlightedKey: String?) {
                                     }
                                 }
                             },
-                            onResetCooldown = {
-                                scope.launch { StillExtensionController.resetProviderHealth(context, item.id) }
-                            },
                             onMoveUp = {
                                 val reordered = installed.map { it.id }.toMutableList().apply {
                                     val moved = removeAt(index)
@@ -603,7 +600,6 @@ private fun InstalledExtensionRow(
     canMoveDown: Boolean,
     onToggleEnabled: (Boolean) -> Unit,
     onTrustAndEnable: (() -> Unit)? = null,
-    onResetCooldown: () -> Unit = {},
     onMoveUp: () -> Unit,
     onMoveDown: () -> Unit,
     onRollback: () -> Unit,
@@ -655,18 +651,16 @@ private fun InstalledExtensionRow(
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
             ) {
                 StillIcon(healthIcon, healthColor, Modifier.size(13.dp))
-                val healthLabel = if (item.healthStatus == ProviderHealthStatus.COOLDOWN && item.cooldownRemainingSecs > 0L) {
-                    "Cooldown (${item.cooldownRemainingSecs}s)"
-                } else {
-                    item.healthStatus.name.lowercase().replaceFirstChar { it.uppercase() }
+                val healthLabel = when {
+                    item.healthStatus == ProviderHealthStatus.COOLDOWN && item.cooldownRemainingSecs > 0L ->
+                        "Rate limited (${item.cooldownRemainingSecs}s)"
+                    item.healthStatus == ProviderHealthStatus.BROKEN -> "Unreachable"
+                    else -> item.healthStatus.name.lowercase().replaceFirstChar { it.uppercase() }
                 }
                 BasicText(
                     healthLabel,
                     style = TextStyle(fontFamily = StillTitleFont, color = healthColor, fontSize = 11.sp, fontWeight = FontWeight.Bold),
                 )
-            }
-            if (item.healthStatus == ProviderHealthStatus.COOLDOWN || item.healthStatus == ProviderHealthStatus.BROKEN) {
-                StillChip(label = "Clear cooldown", selected = false, onClick = onResetCooldown)
             }
             if (item.trustState != ExtensionTrustState.TRUSTED && onTrustAndEnable != null) {
                 StillChip(label = "Trust & Enable", selected = true, onClick = onTrustAndEnable)

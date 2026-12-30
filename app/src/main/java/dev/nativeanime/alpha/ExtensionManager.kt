@@ -387,6 +387,7 @@ internal object StillExtensionController {
     }
 
     private val lifecycleScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
+    private val signalScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val initialization = StartupSingleFlight(lifecycleScope)
     private val warmupScheduled = java.util.concurrent.atomic.AtomicBoolean()
     private val foregroundExtensionUse = java.util.concurrent.atomic.AtomicBoolean()
@@ -467,26 +468,26 @@ internal object StillExtensionController {
 
     fun onThermalStatus(severe: Boolean) {
         startupThermalSevere = severe
-        if (backendConfigured) lifecycleScope.launch {
+        if (backendConfigured) signalScope.launch {
             uniffi.native_anime_core.setExtensionThermalSevere(startupThermalSevere)
         }
     }
 
     fun setActivePlaybackIfInitialized(active: Boolean) {
         if (!backendConfigured) return
-        lifecycleScope.launch { runCatching { setExtensionActivePlayback(active) } }
+        signalScope.launch { runCatching { setExtensionActivePlayback(active) } }
     }
 
     fun onMemoryPressureIfInitialized(level: Int) {
         startupMemoryPressure = level.coerceAtLeast(0)
         if (!backendConfigured) return
-        lifecycleScope.launch { runCatching { notifyExtensionMemoryPressure(level.coerceAtLeast(0).toUInt()) } }
+        signalScope.launch { runCatching { notifyExtensionMemoryPressure(level.coerceAtLeast(0).toUInt()) } }
     }
 
     fun onAppForeground(context: Context) {
         if (startupMemoryPressure < 10) return
         val app = context.applicationContext
-        lifecycleScope.launch {
+        signalScope.launch {
             val manager = app.getSystemService(ActivityManager::class.java) ?: return@launch
             val memory = ActivityManager.MemoryInfo().also(manager::getMemoryInfo)
             if (!memory.lowMemory) {
@@ -958,7 +959,7 @@ internal object StillExtensionController {
         ensureInitialized(context)
         if (!backendConfigured) return@withContext
         resetExtensionProviderHealth(providerId)
-        updateNotices(statusMessage = "Cleared cooldown for $providerId", errorMessage = null)
+        updateNotices(statusMessage = "Reset diagnostics for $providerId", errorMessage = null)
         refreshState(context)
     }
 
