@@ -148,7 +148,7 @@ internal fun clampSeekPosition(positionMs: Long, durationMs: Long): Long =
     }
 
 internal fun computeResumePosition(positionMs: Long, durationMs: Long, completed: Boolean): Long =
-    if (completed) 0L else clampSeekPosition(positionMs, durationMs)
+    uniffi.native_anime_core.playbackResumePosition(positionMs, durationMs, completed)
 
 internal fun isValidStreamUri(uriString: String?): Boolean {
     val trimmed = uriString?.trim().orEmpty()

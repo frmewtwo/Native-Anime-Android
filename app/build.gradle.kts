@@ -110,9 +110,16 @@ dependencies {
         }
     }
     testImplementation("junit:junit:4.13.2")
+    testRuntimeOnly("net.java.dev.jna:jna:${libs.versions.jna.get()}@jar")
     androidTestImplementation(platform(libs.compose.bom))
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
     androidTestImplementation(libs.test.runner)
     androidTestImplementation(libs.test.junit)
+}
+
+
+tasks.withType<Test>().configureEach {
+    val hostNativeLibrary = rootProject.layout.projectDirectory.file("native/target/debug/libnative_anime_core.so")
+    systemProperty("uniffi.component.native_anime_core.libraryOverride", hostNativeLibrary.asFile.absolutePath)
 }

@@ -2,6 +2,10 @@ package dev.nativeanime.alpha
 
 import androidx.media3.common.MimeTypes
 import java.util.Locale
+import uniffi.native_anime_core.PlaybackSubtitleRole
+import uniffi.native_anime_core.PlaybackSubtitleSelection
+import uniffi.native_anime_core.PlaybackSubtitleTrack
+import uniffi.native_anime_core.choosePlaybackSubtitle
 
 internal enum class SubtitleTrackRole(val key: String, val badge: String) {
     Standard("standard", ""),
@@ -22,8 +26,8 @@ internal data class SubtitleResolution(
 )
 
 /**
- * Pure, JVM-testable subtitle format resolution, language normalization,
- * and track-selection policy shared by Media3 and libmpv.
+ * Android subtitle format resolution and normalization shared by Media3 and libmpv.
+ * Rust ranks the normalized tracks.
  */
 internal object SubtitlePolicy {
 
@@ -208,12 +212,17 @@ internal object SubtitlePolicy {
         autoSelectAss: Boolean = false,
     ): PlayerTrackOption? {
         if (primary?.subtitleRole !in listOf(SubtitleTrackRole.Standard, SubtitleTrackRole.Sdh)) return null
-        return tracks.filter {
-            it.kind == PlayerTrackKind.Text && it.id != primary?.id &&
-                (autoSelectAss || !it.isAss) &&
-                languagesMatch(it.language, primary?.language) &&
-                it.subtitleRole in listOf(SubtitleTrackRole.Forced, SubtitleTrackRole.SignsAndSongs)
-        }.minByOrNull { if (it.subtitleRole == SubtitleTrackRole.SignsAndSongs) 0 else 1 }
+        val index = choosePlaybackSubtitle(
+            tracks.map { track ->
+                track.toNative(track.kind == PlayerTrackKind.Text && track.id != primary?.id &&
+                    (autoSelectAss || !track.isAss))
+            },
+            normalizeLanguage(primary?.language),
+            null,
+            false,
+            PlaybackSubtitleSelection.SECONDARY,
+        )
+        return index?.let { tracks[it.toInt()] }
     }
 
     fun explicitRoleTrack(
@@ -223,11 +232,14 @@ internal object SubtitlePolicy {
     ): PlayerTrackOption? {
         val pref = decodePreference(preference)
         if (pref.role == null || pref.language == null) return null
-        return tracks.filter {
-            it.kind == PlayerTrackKind.Text && it.subtitleRole == pref.role &&
-                (autoSelectAss || !it.isAss) &&
-                languagesMatch(it.language, pref.language)
-        }.maxByOrNull { if (it.isDefault) 1 else 0 }
+        val index = choosePlaybackSubtitle(
+            tracks.map { it.toNative(it.kind == PlayerTrackKind.Text && (autoSelectAss || !it.isAss)) },
+            pref.language,
+            pref.role.toNative(),
+            pref.disabled,
+            PlaybackSubtitleSelection.EXACT_ROLE,
+        )
+        return index?.let { tracks[it.toInt()] }
     }
 
     fun languagesMatch(a: String?, b: String?): Boolean {
@@ -276,14 +288,15 @@ internal object SubtitlePolicy {
         textDisabled: Boolean,
         autoSelectAss: Boolean = false,
     ): PlayerTrackOption? {
-        val textTracks = tracks.filter { it.kind == PlayerTrackKind.Text }
-        val idx = selectPreferredTrackIndex(
-            tracks = textTracks.map { Triple(it.language.orEmpty(), it.label, it.isDefault) },
-            preferredLanguage = preferredLanguage,
-            textDisabled = textDisabled,
-            allowedMask = textTracks.map { autoSelectAss || !it.isAss },
+        val parsed = decodePreference(preferredLanguage)
+        val index = choosePlaybackSubtitle(
+            tracks.map { it.toNative(it.kind == PlayerTrackKind.Text && (autoSelectAss || !it.isAss)) },
+            parsed.language,
+            parsed.role?.toNative(),
+            textDisabled || parsed.disabled,
+            PlaybackSubtitleSelection.PREFERRED,
         )
-        return idx?.let { textTracks.getOrNull(it) }
+        return index?.let { tracks[it.toInt()] }
     }
 
     internal fun selectPreferredTrackIndex(
@@ -293,39 +306,28 @@ internal object SubtitlePolicy {
         allowedMask: List<Boolean>? = null,
     ): Int? {
         val parsed = decodePreference(preferredLanguage)
-        if (textDisabled || parsed.disabled || tracks.isEmpty()) return null
-        val eligible = tracks.withIndex().filter { (index, _) ->
-            allowedMask == null || allowedMask.getOrElse(index) { true }
-        }
-        if (eligible.isEmpty()) return null
-        val normalizedPref = parsed.language
-        if (normalizedPref != null) {
-            return eligible
-                .filter { languagesMatch(it.value.first, normalizedPref) || languagesMatch(it.value.second, normalizedPref) }
-                .minByOrNull { (_, track) ->
-                    val role = classifyRole(track.second, track.first)
-                    val exactRolePenalty = if (parsed.role != null && role != parsed.role) 100 else 0
-                    val roleRank = when (role) {
-                        SubtitleTrackRole.Standard -> 0
-                        SubtitleTrackRole.Sdh -> 1
-                        SubtitleTrackRole.Forced -> 2
-                        SubtitleTrackRole.SignsAndSongs -> 3
-                    }
-                    val defaultRank = if (track.third) 0 else 1
-                    exactRolePenalty + roleRank * 10 + defaultRank
-                }?.index
-        }
-        val explicitDefault = eligible.firstOrNull { it.value.third }?.index
-        if (explicitDefault != null) return explicitDefault
-        return eligible
-            .filter { languagesMatch(it.value.first, "en") || languagesMatch(it.value.second, "en") }
-            .minByOrNull { (_, track) ->
-                when (classifyRole(track.second, track.first)) {
-                    SubtitleTrackRole.Standard -> 0
-                    SubtitleTrackRole.Sdh -> 1
-                    SubtitleTrackRole.Forced -> 2
-                    SubtitleTrackRole.SignsAndSongs -> 3
-                }
-            }?.index
+        return choosePlaybackSubtitle(
+            tracks.mapIndexed { index, (language, label, isDefault) ->
+                PlaybackSubtitleTrack(
+                    normalizeLanguage(language), normalizeLanguage(label), classifyRole(label, language).toNative(),
+                    isDefault, allowedMask?.getOrElse(index) { true } ?: true,
+                )
+            },
+            parsed.language,
+            parsed.role?.toNative(),
+            textDisabled || parsed.disabled,
+            PlaybackSubtitleSelection.PREFERRED,
+        )?.toInt()
+    }
+
+    private fun PlayerTrackOption.toNative(eligible: Boolean) = PlaybackSubtitleTrack(
+        normalizeLanguage(language), normalizeLanguage(label), subtitleRole.toNative(), isDefault, eligible,
+    )
+
+    private fun SubtitleTrackRole.toNative() = when (this) {
+        SubtitleTrackRole.Standard -> PlaybackSubtitleRole.DIALOGUE
+        SubtitleTrackRole.Sdh -> PlaybackSubtitleRole.SDH
+        SubtitleTrackRole.Forced -> PlaybackSubtitleRole.FORCED
+        SubtitleTrackRole.SignsAndSongs -> PlaybackSubtitleRole.SIGNS
     }
 }

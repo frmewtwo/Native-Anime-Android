@@ -95,6 +95,7 @@ internal data class ExtensionSourceOption(
     val expiresAtMs: ULong? = null,
     val canRefresh: Boolean = false,
     val refreshToken: String? = null,
+    val serverId: String? = null,
 )
 
 @Immutable
@@ -244,6 +245,7 @@ internal object ExtensionSourcePolicy {
             expiresAtMs = source.expiresAtMs,
             canRefresh = source.canRefresh,
             refreshToken = source.refreshToken,
+            serverId = source.serverId,
         )
     }
 
@@ -796,7 +798,7 @@ internal object StillExtensionController {
                 url = option.url,
                 transport = transport,
                 audio = audio,
-                serverId = option.serverLabel,
+                serverId = option.serverId,
                 serverName = option.serverLabel,
                 quality = option.qualityLabel,
                 headers = option.headers.entries.map { uniffi.native_anime_core.ExtensionHeader(it.key, it.value) },

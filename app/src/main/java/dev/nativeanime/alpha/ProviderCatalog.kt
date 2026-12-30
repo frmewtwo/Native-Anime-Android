@@ -265,7 +265,7 @@ internal object ProviderCatalog {
         return "startup/$traceId/$lane:$episodeKey"
     }
 
-    suspend fun resolveExtensionEpisode(
+    suspend fun discoverEpisodeSources(
         context: Context,
         request: PlaybackSessionRequest,
         episode: PlayableEpisode,
@@ -276,42 +276,60 @@ internal object ProviderCatalog {
         forceRefresh: Boolean = false,
         priority: TaskPriority = TaskPriority.CRITICAL,
         traceId: ULong = 0uL,
-    ): PlayableEpisode {
-        val result = StillExtensionController.discoverSourcesForEpisode(
-            context = context,
-            requestKey = resolutionRequestKey(episode.key, priority, traceId),
-            anilistId = episode.animeId?.takeIf { it > 0L }?.toUInt(),
-            title = request.animeTitle,
-            titleHints = request.titleHints,
-            season = request.season ?: inferCanonicalSeason(request.animeTitle, request.titleHints, request.format),
-            format = request.format,
-            releaseYear = request.releaseYear,
-            episodeNumber = episode.number.coerceAtLeast(1).toUInt(),
-            audioPreference = audioPreference,
-            preferredQuality = preferredQuality?.takeIf { it != "auto" },
-            preferredProviderId = if (episode.requiredExtensionEpisodeId != null) {
-                episode.extensionProviderId
-            } else {
-                preferredProviderId ?: episode.extensionProviderId
-            },
-            requiredEpisodeId = episode.requiredExtensionEpisodeId,
-            episodeHint = episode.episodeLookupHint,
-            forceRefresh = forceRefresh,
-            priority = priority,
-            onUpdate = onSources?.let { deliver ->
-                { update ->
-                    val sources = update.sources.mapNotNull(ExtensionSourcePolicy::mapPlaybackSource)
-                    deliver(update.outcome, sources)
-                }
-            },
-        ) ?: throw ExtensionPlaybackException(
-            message = NO_EXTENSIONS_ENABLED_MESSAGE,
-            errorKind = PlayerErrorKind.NoSource,
-        )
+    ): List<ExtensionSourceOption> {
+        val result = try {
+            StillExtensionController.discoverSourcesForEpisode(
+                context = context,
+                requestKey = resolutionRequestKey(episode.key, priority, traceId),
+                anilistId = episode.animeId?.takeIf { it > 0L }?.toUInt(),
+                title = request.animeTitle,
+                titleHints = request.titleHints,
+                season = request.season ?: inferCanonicalSeason(request.animeTitle, request.titleHints, request.format),
+                format = request.format,
+                releaseYear = request.releaseYear,
+                episodeNumber = episode.number.coerceAtLeast(1).toUInt(),
+                audioPreference = audioPreference,
+                preferredQuality = preferredQuality?.takeIf { it != "auto" },
+                preferredProviderId = if (episode.requiredExtensionEpisodeId != null) {
+                    episode.extensionProviderId
+                } else {
+                    preferredProviderId ?: episode.extensionProviderId
+                },
+                requiredEpisodeId = episode.requiredExtensionEpisodeId,
+                episodeHint = episode.episodeLookupHint,
+                forceRefresh = forceRefresh,
+                priority = priority,
+                onUpdate = onSources?.let { deliver ->
+                    { update ->
+                        val sources = update.sources.mapNotNull(ExtensionSourcePolicy::mapPlaybackSource)
+                        deliver(update.outcome, sources)
+                    }
+                },
+            )
+        } catch (error: ExtensionException) {
+            val (kind, message) = when (error) {
+                is ExtensionException.NetworkTimeout, is ExtensionException.RateLimited ->
+                    PlayerErrorKind.Network to "Could not reach the playback provider. Try again shortly."
+                is ExtensionException.PermissionViolation, is ExtensionException.Untrusted ->
+                    PlayerErrorKind.Unauthorized to "The playback provider rejected access."
+                else ->
+                    PlayerErrorKind.ProviderUnavailable to "The playback extension is unavailable. Try again shortly."
+            }
+            throw ExtensionPlaybackException(message, kind)
+        }
+        if (result == null) {
+            throw ExtensionPlaybackException(
+                message = "The playback extension runtime could not initialize. Try again shortly.",
+                errorKind = PlayerErrorKind.ProviderUnavailable,
+            )
+        }
 
         val validSources = result.sources.mapNotNull(ExtensionSourcePolicy::mapPlaybackSource)
         if (validSources.isEmpty()) {
-            val firstErr = result.outcomes.firstOrNull { !it.succeeded && !it.errorMessage.isNullOrBlank() }
+            val errors = result.outcomes.filter { !it.succeeded && !it.errorMessage.isNullOrBlank() }
+            val firstErr = errors.firstOrNull {
+                it.errorKind !in setOf("AnimeNotFound", "EpisodeUnavailable", "AudioUnavailable", null)
+            } ?: errors.firstOrNull()
             val kind = when (firstErr?.errorKind) {
                 "RateLimited", "NetworkTimeout" -> PlayerErrorKind.Network
                 "PermissionViolation", "Untrusted" -> PlayerErrorKind.Unauthorized
@@ -330,12 +348,7 @@ internal object ProviderCatalog {
             throw ExtensionPlaybackException(message = msg, errorKind = kind)
         }
 
-        val chosen = if (!preferredProviderId.isNullOrBlank()) {
-            validSources.firstOrNull { it.providerId == preferredProviderId } ?: validSources.first()
-        } else {
-            validSources.first()
-        }
-        return applySourceOption(episode, chosen, validSources)
+        return validSources
     }
 
     internal fun applySourceOption(

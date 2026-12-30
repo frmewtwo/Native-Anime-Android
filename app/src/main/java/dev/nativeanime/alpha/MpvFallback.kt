@@ -33,6 +33,8 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
 import org.json.JSONArray
@@ -239,39 +241,6 @@ internal object MpvEngineBridge {
  * Never triggers an automatic loop and excludes DRM, access-denied, TLS, and network errors.
  */
 internal object MpvFallbackPolicy {
-    fun shouldOfferFallback(
-        currentEngine: PlayerEngineKind,
-        alreadyAttempted: Boolean,
-        errorCode: Int,
-        uri: Uri,
-    ): Boolean = shouldOfferFallbackForTarget(
-        currentEngine = currentEngine,
-        alreadyAttempted = alreadyAttempted,
-        errorCode = errorCode,
-        scheme = uri.scheme,
-        host = uri.host,
-        path = uri.path,
-        userInfo = uri.userInfo,
-        bridgeAvailable = MpvEngineBridge.isAvailable,
-    )
-
-    internal fun shouldOfferFallbackForState(
-        currentEngine: PlayerEngineKind,
-        alreadyAttempted: Boolean,
-        errorCode: Int,
-        uri: Uri,
-        availabilityState: MpvAvailabilityState,
-    ): Boolean = shouldOfferFallbackForTarget(
-        currentEngine = currentEngine,
-        alreadyAttempted = alreadyAttempted,
-        errorCode = errorCode,
-        scheme = uri.scheme,
-        host = uri.host,
-        path = uri.path,
-        userInfo = uri.userInfo,
-        bridgeAvailable = availabilityState != MpvAvailabilityState.Unavailable,
-    )
-
     internal fun isDecoderOrFormatError(errorCode: Int): Boolean = when (errorCode) {
         PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
         PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
@@ -291,13 +260,12 @@ internal object MpvFallbackPolicy {
         path: String?,
         userInfo: String? = null,
         bridgeAvailable: Boolean,
-    ): Boolean {
-        if (!bridgeAvailable) return false
-        if (currentEngine != PlayerEngineKind.Media3) return false
-        if (alreadyAttempted) return false
-        if (!MpvEngineBridge.isEligibleTarget(scheme, host, path, userInfo)) return false
-        return isDecoderOrFormatError(errorCode)
-    }
+    ): Boolean = bridgeAvailable && uniffi.native_anime_core.playbackMpvFallbackEligible(
+        currentEngine == PlayerEngineKind.Media3,
+        alreadyAttempted,
+        isDecoderOrFormatError(errorCode),
+        MpvEngineBridge.isEligibleTarget(scheme, host, path, userInfo),
+    )
 }
 
 /**
@@ -359,6 +327,7 @@ internal class MpvPlayerTransport(
     var onSpeedChanged: (Float) -> Unit = {}
     var onTrackPreferencesChanged: (preferAudio: String?, preferText: String?, textDisabled: Boolean) -> Unit =
         { _, _, _ -> }
+    var onFileLoaded: () -> Unit = {}
     var onEpisodeCompleted: (durationMs: Long) -> Unit = {}
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -367,6 +336,7 @@ internal class MpvPlayerTransport(
     }
     private val destroyed = AtomicBoolean(false)
 
+    private val engineLock = Any()
     @Volatile private var mpv: MPV? = null
     @Volatile private var surfaceAttached = false
     @Volatile private var currentVo = DEFAULT_VO
@@ -439,56 +409,71 @@ internal class MpvPlayerTransport(
         if (status < 0) Log.w(TAG, "mpv option rejected: $name=$value (status=$status)")
     }
 
-    private fun ensureCreated(context: Context?, configDir: String?): Boolean {
+    suspend fun prepareEngine(context: Context, configDir: String?, style: SubtitleStyleConfig): Boolean {
         if (destroyed.get()) return false
         if (mpv != null) return true
-        if (!MpvEngineBridge.isAvailable || context == null) return false
+        if (!MpvEngineBridge.isAvailable) return false
+        val initialOverride = if (style.overrideAssStyles) "strip" else "no"
 
-        val created = runCatching {
-            worker.submit<MPV?> {
-                if (destroyed.get()) return@submit null
-                val resolvedConfigDir = configDir ?: context.filesDir.resolve("spyou_mpv").apply { mkdirs() }.absolutePath
-                val resolvedCacheDir = context.cacheDir.resolve("spyou_mpv").apply { mkdirs() }.absolutePath
-                val instance = MPV(context.applicationContext, resolvedConfigDir, resolvedCacheDir)
-                instance.command("apply-profile", "fast")
+        val created = withContext(Dispatchers.IO) {
+            runCatching {
+                worker.submit<Boolean> {
+                    if (destroyed.get()) return@submit false
+                    val resolvedConfigDir = configDir ?: context.filesDir.resolve("spyou_mpv").apply { mkdirs() }.absolutePath
+                    val resolvedCacheDir = context.cacheDir.resolve("spyou_mpv").apply { mkdirs() }.absolutePath
+                    val instance = MPV(context.applicationContext, resolvedConfigDir, resolvedCacheDir)
+                    var published = false
+                    try {
+                        instance.command("apply-profile", "fast")
 
-                val cacheBytes = 64 * 1024 * 1024
-                opt(instance, "vo", currentVo)
-                opt(instance, "hwdec", activeHwdecMode)
-                opt(instance, "tls-verify", "yes")
-                opt(instance, "ytdl", "no")
-                opt(instance, "msg-level", "all=warn")
-                opt(instance, "demuxer-max-bytes", "$cacheBytes")
-                opt(instance, "demuxer-max-back-bytes", "$cacheBytes")
-                opt(instance, "demuxer-lavf-o", "protocol_whitelist=[file,crypto,data,http,https,tcp,tls]")
-                opt(instance, "volume-max", "200")
-                opt(instance, "vd-lavc-film-grain", "cpu")
-                // Independent subtitle geometry: keep dialogue subtitles anchored to viewport, never stretched/cropped.
-                val fontsDir = File(resolvedConfigDir, "fonts").apply { mkdirs() }
-                opt(instance, "fonts-dir", fontsDir.absolutePath)
-                opt(instance, "sub-scale-by-window", "yes")
-                opt(instance, "sub-scale-with-window", "yes")
-                opt(instance, "sub-ass-scale-with-window", "yes")
-                opt(instance, "sub-use-margins", "yes")
-                opt(instance, "sub-ass-force-margins", "no")
-                opt(instance, "sub-margin-y", "0")
-                opt(instance, "sub-margin-x", "24")
-                opt(instance, "sub-ass-style-overrides", "")
-                val initialOverride = if (currentStyle.overrideAssStyles) "force" else "no"
-                opt(instance, "sub-ass-override", initialOverride)
-                opt(instance, "secondary-sub-ass-override", initialOverride)
-                opt(instance, "idle", "yes")
-                opt(instance, "force-window", "no")
-                instance.addLogObserver(logObserver)
-                instance.addObserver(eventObserver)
-                OBSERVED_PROPERTIES.forEach { (prop, fmt) -> instance.observeProperty(prop, fmt) }
-                instance
-            }.get(5_000L, TimeUnit.MILLISECONDS)
-        }.onFailure { error ->
-            Log.e(TAG, "Spyou-MPV initialization failed", error)
-        }.getOrNull()
+                        val cacheBytes = 64 * 1024 * 1024
+                        opt(instance, "vo", currentVo)
+                        opt(instance, "hwdec", activeHwdecMode)
+                        opt(instance, "tls-verify", "yes")
+                        opt(instance, "ytdl", "no")
+                        opt(instance, "msg-level", "all=warn")
+                        opt(instance, "demuxer-max-bytes", "$cacheBytes")
+                        opt(instance, "demuxer-max-back-bytes", "$cacheBytes")
+                        opt(instance, "demuxer-lavf-o", "protocol_whitelist=[file,crypto,data,http,https,tcp,tls]")
+                        opt(instance, "volume-max", "200")
+                        opt(instance, "vd-lavc-film-grain", "cpu")
+                        // Independent subtitle geometry: keep dialogue subtitles anchored to viewport, never stretched/cropped.
+                        val fontsDir = File(resolvedConfigDir, "fonts").apply { mkdirs() }
+                        opt(instance, "fonts-dir", fontsDir.absolutePath)
+                        opt(instance, "sub-scale-by-window", "yes")
+                        opt(instance, "sub-scale-with-window", "yes")
+                        opt(instance, "sub-ass-scale-with-window", "yes")
+                        opt(instance, "sub-use-margins", "yes")
+                        opt(instance, "sub-ass-force-margins", "no")
+                        opt(instance, "sub-margin-y", "0")
+                        opt(instance, "sub-margin-x", "24")
+                        opt(instance, "sub-ass-style-overrides", "")
+                        opt(instance, "sub-ass-override", initialOverride)
+                        opt(instance, "secondary-sub-ass-override", initialOverride)
+                        opt(instance, "idle", "yes")
+                        opt(instance, "force-window", "no")
+                        instance.addLogObserver(logObserver)
+                        instance.addObserver(eventObserver)
+                        OBSERVED_PROPERTIES.forEach { (prop, fmt) -> instance.observeProperty(prop, fmt) }
+                        synchronized(engineLock) {
+                            if (!destroyed.get()) {
+                                mpv = instance
+                                published = true
+                            }
+                        }
+                        published
+                    } finally {
+                        if (!published) runCatching { instance.close() }
+                    }
+                }.get(5_000L, TimeUnit.MILLISECONDS)
+            }.onFailure { error ->
+                Log.e(TAG, "Spyou-MPV initialization failed", error)
+            }.getOrDefault(false)
+        }
 
-        if (created == null) {
+        if (destroyed.get()) return false
+        if (!created) {
+            destroy()
             snapshot = snapshot.copy(
                 state = PlayerPlaybackState.Idle,
                 errorMessage = "Spyou-MPV failed to initialize.",
@@ -497,7 +482,6 @@ internal class MpvPlayerTransport(
             )
             return false
         }
-        mpv = created
         val surface = activeSurface
         if (surface != null && surface.isValid) {
             attachSurfaceOnWorker(surface, activeSurfaceWidth, activeSurfaceHeight)
@@ -578,7 +562,6 @@ internal class MpvPlayerTransport(
     }
 
     fun loadMedia(
-        context: Context? = null,
         uri: Uri,
         headers: Map<String, String> = emptyMap(),
         subtitles: List<ExternalPlaybackSubtitle> = emptyList(),
@@ -606,7 +589,7 @@ internal class MpvPlayerTransport(
         this.currentStyle = subtitleStyle
         this.currentFit = fitMode
         this.lastAppliedSubPos = -1
-        if (!ensureCreated(context, configDir)) return
+        if (mpv == null) return
 
         this.currentUri = uri
         this.currentCaBundle = caBundlePath
@@ -978,8 +961,9 @@ internal class MpvPlayerTransport(
 
     fun destroy() {
         if (!destroyed.compareAndSet(false, true)) return
-        val instance = mpv
-        mpv = null
+        val instance = synchronized(engineLock) {
+            mpv.also { mpv = null }
+        }
         if (instance == null) {
             worker.shutdownNow()
             return
@@ -1052,10 +1036,7 @@ internal class MpvPlayerTransport(
                     "eof-reached" -> {
                         eofReached = value
                         recomputePlaybackState()
-                        if (value && fileLoaded && currentUri != null && !completedNotified) {
-                            completedNotified = true
-                            onEpisodeCompleted(snapshot.durationMs)
-                        }
+                        if (value) notifyCompletion()
                     }
                     "seeking" -> {
                         if (value) {
@@ -1166,6 +1147,7 @@ internal class MpvPlayerTransport(
                     }
                     MPV.mpvEvent.MPV_EVENT_FILE_LOADED -> {
                         fileLoaded = true
+                        onFileLoaded()
                         if (!externalSubtitleAdded) {
                             externalSubtitleAdded = true
                             val preferredIdx = SubtitlePolicy.selectPreferredIndex(
@@ -1217,6 +1199,7 @@ internal class MpvPlayerTransport(
                         } else if (endReason == "eof") {
                             eofReached = true
                             recomputePlaybackState()
+                            notifyCompletion()
                         }
                     }
                 }
@@ -1224,10 +1207,16 @@ internal class MpvPlayerTransport(
         }
     }
 
+    private fun notifyCompletion() {
+        if (!fileLoaded || currentUri == null || completedNotified) return
+        completedNotified = true
+        onEpisodeCompleted(snapshot.durationMs)
+    }
+
     private fun handleMpvFailure(detail: String) {
         val kind = lastLoadError ?: MpvErrorPolicy.classify(detail)
         val logsSnapshot = recentLogsSnapshot()
-        Log.w(TAG, "Spyou-MPV end-file kind=$kind detail=$detail logs=${logsSnapshot.size}")
+        Log.w(TAG, "Spyou-MPV end-file kind=$kind logs=${logsSnapshot.size}")
         if (!fileLoaded && !voFallbackAttempted && currentVo != FALLBACK_VO &&
             (detail.contains("vo", ignoreCase = true) || kind == PlayerErrorKind.DecoderInit)
         ) {
@@ -1515,7 +1504,7 @@ internal object MpvSubtitleStylePolicy {
         val backColorHex = if (hasBox) "#%08X".format(Locale.US, safe.backgroundArgb) else "#AA000000"
         // Use "force" when overriding ASS so all sub-* options (font, scale, color, outline, shadow, back-color)
         // override authored dialogue styles while preserving inline \pos signs and typesetting (unlike "strip").
-        val overrideMode = if (safe.overrideAssStyles) "force" else "no"
+        val overrideMode = if (safe.overrideAssStyles) "strip" else "no"
         val clampedPos = subPos.coerceIn(30, 100)
         val secondaryPos = (100 - clampedPos).coerceIn(5, 40)
         val delaySec = safe.delayMs / 1000.0

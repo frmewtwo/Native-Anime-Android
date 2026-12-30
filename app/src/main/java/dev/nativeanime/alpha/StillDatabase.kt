@@ -9,6 +9,11 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import java.util.concurrent.Executors
+import uniffi.native_anime_core.PlaybackProgressIndex
+import uniffi.native_anime_core.PlaybackWatchlistIndex
+import uniffi.native_anime_core.rankPlaybackProgress
+import uniffi.native_anime_core.rankPlaybackWatchlist
+import uniffi.native_anime_core.shouldSavePlaybackProgress
 
 /**
  * Persisted playback checkpoint for one episode.
@@ -48,39 +53,25 @@ internal object StillProgressPolicy {
     fun isPlayableEpisodeKey(episodeKey: String): Boolean =
         episodeKey.isNotBlank() && !episodeKey.startsWith("fixture-")
 
-    fun isEligibleForContinueWatching(row: EpisodeProgress): Boolean {
-        val animeId = row.animeId ?: return false
-        return animeId > 0L &&
-            !row.completed &&
-            row.positionMs > 0L &&
-            isPlayableEpisodeKey(row.episodeKey)
+    fun isEligibleForContinueWatching(row: EpisodeProgress): Boolean =
+        selectContinueWatching(listOf(row), limit = 1).isNotEmpty()
+
+    private fun rankProgress(
+        rows: Iterable<EpisodeProgress>,
+        limit: Int,
+        continueWatching: Boolean,
+    ): List<EpisodeProgress> {
+        val candidates = rows.toList()
+        val ordering = rankPlaybackProgress(
+            candidates.map { PlaybackProgressIndex(it.episodeKey, it.animeId, it.positionMs, it.completed, it.updatedAtMs) },
+            limit,
+            continueWatching,
+        )
+        return ordering.map { candidates[it.toInt()] }
     }
 
-    private fun hasViewingActivity(row: EpisodeProgress): Boolean =
-        isPlayableEpisodeKey(row.episodeKey) && (row.positionMs > 0L || row.completed)
-
-    fun selectContinueWatching(rows: Iterable<EpisodeProgress>, limit: Int = 12): List<EpisodeProgress> {
-        val capped = limit.coerceIn(1, 50)
-        // Pick the latest activity per anime across ALL rows (including completed),
-        // so completing a newer episode never resurrects an older unfinished one.
-        val sorted = rows
-            .asSequence()
-            .filter { (it.animeId ?: 0L) > 0L && hasViewingActivity(it) }
-            .sortedWith(
-                compareByDescending<EpisodeProgress> { it.updatedAtMs }
-                    .thenByDescending { it.episodeKey },
-            )
-        val seenAnimeIds = HashSet<Long>()
-        val result = ArrayList<EpisodeProgress>(capped)
-        for (row in sorted) {
-            val animeId = row.animeId ?: continue
-            if (seenAnimeIds.add(animeId) && isEligibleForContinueWatching(row)) {
-                result += row
-                if (result.size >= capped) break
-            }
-        }
-        return result
-    }
+    fun selectContinueWatching(rows: Iterable<EpisodeProgress>, limit: Int = 12): List<EpisodeProgress> =
+        rankProgress(rows, limit, continueWatching = true)
 
     fun filterProgressForAnime(rows: Iterable<EpisodeProgress>, animeId: Long): Map<String, EpisodeProgress> {
         if (animeId <= 0L) return emptyMap()
@@ -95,14 +86,7 @@ internal object StillProgressPolicy {
 
     fun selectLatestEpisodeForAnime(rows: Iterable<EpisodeProgress>, animeId: Long): EpisodeProgress? {
         if (animeId <= 0L) return null
-        val latest = rows
-            .asSequence()
-            .filter { it.animeId == animeId && hasViewingActivity(it) }
-            .maxWithOrNull(
-                compareBy<EpisodeProgress> { it.updatedAtMs }
-                    .thenBy { it.episodeKey },
-            )
-        return latest?.takeIf(::isEligibleForContinueWatching)
+        return selectContinueWatching(rows.filter { it.animeId == animeId }, limit = 1).firstOrNull()
     }
 
     fun parseLegacyProgress(
@@ -128,35 +112,15 @@ internal object StillProgressPolicy {
         return migrated
     }
 
-    fun selectViewingHistory(rows: Iterable<EpisodeProgress>, limit: Int = 100): List<EpisodeProgress> {
-        val capped = limit.coerceIn(1, 500)
-        return rows
-            .asSequence()
-            .filter { isPlayableEpisodeKey(it.episodeKey) && (it.positionMs > 0L || it.completed) }
-            .sortedWith(
-                compareByDescending<EpisodeProgress> { it.updatedAtMs }
-                    .thenByDescending { it.episodeKey },
-            )
-            .take(capped)
-            .toList()
-    }
+    fun selectViewingHistory(rows: Iterable<EpisodeProgress>, limit: Int = 100): List<EpisodeProgress> =
+        rankProgress(rows, limit, continueWatching = false)
 
     fun selectWatchlist(entries: Iterable<WatchlistEntry>, limit: Int = 100): List<WatchlistEntry> {
-        val capped = limit.coerceIn(1, 500)
-        val deduplicated = LinkedHashMap<Long, WatchlistEntry>()
-        for (entry in entries) {
-            if (entry.animeId <= 0L || entry.title.isBlank()) continue
-            val prev = deduplicated[entry.animeId]
-            if (prev == null || entry.addedAtMs >= prev.addedAtMs) {
-                deduplicated[entry.animeId] = entry
-            }
-        }
-        return deduplicated.values
-            .sortedWith(
-                compareByDescending<WatchlistEntry> { it.addedAtMs }
-                    .thenByDescending { it.animeId },
-            )
-            .take(capped)
+        val candidates = entries.toList()
+        return rankPlaybackWatchlist(
+            candidates.map { PlaybackWatchlistIndex(it.animeId, it.title.isNotBlank(), it.addedAtMs) },
+            limit,
+        ).map { candidates[it.toInt()] }
     }
 
     fun retainBoundedArtworkMappings(
@@ -481,10 +445,10 @@ internal class StillDatabase private constructor(context: Context) :
                         if (cursor.moveToFirst()) {
                             val existingPos = cursor.getLong(0)
                             val existingCompleted = cursor.getInt(2) != 0
-                            // Never let a delayed/transient incomplete write clobber a completed episode.
-                            if (existingCompleted) return@synchronized
-                            // Never let a transient zero position from an unprepared engine erase valid progress.
-                            if (safePosition == 0L && existingPos > 0L) return@synchronized
+                            if (!shouldSavePlaybackProgress(
+                                    safePosition, completed, allowReset, existingPos, existingCompleted,
+                                )
+                            ) return@synchronized
                         }
                     }
                 }
@@ -550,24 +514,25 @@ internal class StillDatabase private constructor(context: Context) :
     fun continueWatching(limit: Int = 12): List<EpisodeProgress> = runCatching {
         ensureLegacyMigrated()
         val capped = limit.coerceIn(1, 50)
-        val fetchLimit = (capped * 2).coerceAtMost(100)
         readableDatabase.rawQuery(
             """
             SELECT p.episode_key, p.anime_id, p.title, p.position_ms, p.duration_ms, p.completed, p.updated_at_ms
             FROM episode_progress p
-            INNER JOIN (
-                SELECT anime_id, MAX(updated_at_ms) AS max_updated
-                FROM episode_progress
-                WHERE (position_ms > 0 OR completed = 1) AND anime_id IS NOT NULL AND anime_id > 0
-                  AND length(trim(episode_key)) > 0 AND episode_key NOT LIKE 'fixture-%'
-                GROUP BY anime_id
-            ) latest ON p.anime_id = latest.anime_id AND p.updated_at_ms = latest.max_updated
-            WHERE (p.position_ms > 0 OR p.completed = 1) AND p.anime_id IS NOT NULL AND p.anime_id > 0
+            WHERE p.completed = 0 AND p.position_ms > 0 AND p.anime_id > 0
               AND length(trim(p.episode_key)) > 0 AND p.episode_key NOT LIKE 'fixture-%'
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM episode_progress newer
+                  WHERE newer.anime_id = p.anime_id
+                    AND (newer.position_ms > 0 OR newer.completed = 1)
+                    AND length(trim(newer.episode_key)) > 0 AND newer.episode_key NOT LIKE 'fixture-%'
+                    AND (newer.updated_at_ms > p.updated_at_ms OR
+                        (newer.updated_at_ms = p.updated_at_ms AND newer.episode_key > p.episode_key))
+              )
             ORDER BY p.updated_at_ms DESC, p.episode_key DESC
             LIMIT ?
             """.trimIndent(),
-            arrayOf(fetchLimit.toString()),
+            arrayOf(capped.toString()),
         ).use { cursor ->
             val rows = ArrayList<EpisodeProgress>(cursor.count)
             while (cursor.moveToNext()) {

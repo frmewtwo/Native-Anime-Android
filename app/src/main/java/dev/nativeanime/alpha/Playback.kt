@@ -763,25 +763,26 @@ internal object PlaybackEngineSelector {
     fun resolveInitialEngine(
         preference: PlayerEnginePreference,
         mpvAvailable: Boolean,
-    ): PlayerEngineKind = when (preference) {
-        PlayerEnginePreference.Auto, PlayerEnginePreference.Media3 -> PlayerEngineKind.Media3
-        PlayerEnginePreference.LibMpv -> if (mpvAvailable) PlayerEngineKind.LibMpv else PlayerEngineKind.Media3
-    }
+    ): PlayerEngineKind = resolveEngine(
+        requested = preference == PlayerEnginePreference.LibMpv,
+        available = mpvAvailable,
+        originScoped = false,
+    )
 
-    /**
-     * Ensures the selected engine is compatible with the resolved source's header
-     * security contract before initializing playback.
-     */
     fun resolveCompatibleEngine(
         requestedEngine: PlayerEngineKind,
         mpvAvailable: Boolean,
         headers: Map<String, String>,
-    ): PlayerEngineKind {
-        if (requestedEngine != PlayerEngineKind.LibMpv) return PlayerEngineKind.Media3
-        if (!mpvAvailable) return PlayerEngineKind.Media3
-        if (PlaybackHeaderPolicy.requiresOriginScopedClient(headers)) return PlayerEngineKind.Media3
-        return PlayerEngineKind.LibMpv
-    }
+    ): PlayerEngineKind = resolveEngine(
+        requested = requestedEngine == PlayerEngineKind.LibMpv,
+        available = mpvAvailable,
+        originScoped = PlaybackHeaderPolicy.requiresOriginScopedClient(headers),
+    )
+
+    private fun resolveEngine(requested: Boolean, available: Boolean, originScoped: Boolean): PlayerEngineKind =
+        if (uniffi.native_anime_core.playbackUsesMpv(requested, available, originScoped)) {
+            PlayerEngineKind.LibMpv
+        } else PlayerEngineKind.Media3
 }
 
 @OptIn(UnstableApi::class)
@@ -1062,15 +1063,6 @@ internal fun PlaybackScreen(
         }
         delay(autoHideMs)
         controlsVisible = false
-    }
-
-    val nextEpisode = episodes.getOrNull(safeIndex + 1)
-    LaunchedEffect(playbackState, safeIndex, playbackPrefs.autoNext) {
-        if (playbackPrefs.autoNext && playbackState == PlayerPlaybackState.Ended &&
-            nextEpisode?.number == episode.number + 1
-        ) {
-            selectEpisode(safeIndex + 1)
-        }
     }
 
     val style = playbackPrefs.subtitleStyle

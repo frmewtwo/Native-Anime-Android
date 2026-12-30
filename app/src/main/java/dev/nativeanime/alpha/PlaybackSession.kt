@@ -54,6 +54,27 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import uniffi.native_anime_core.PlaybackCandidate
+import uniffi.native_anime_core.PlaybackFailure
+import uniffi.native_anime_core.PlaybackMpvCapability
+import uniffi.native_anime_core.PlaybackRecovery
+import uniffi.native_anime_core.claimPlaybackFailure
+import uniffi.native_anime_core.claimPlaybackRediscovery
+import uniffi.native_anime_core.claimPlaybackSourceRefresh
+import uniffi.native_anime_core.planPlaybackRecovery
+import uniffi.native_anime_core.recordPlaybackMpvSwitch
+import uniffi.native_anime_core.resetPlaybackRecovery
+import uniffi.native_anime_core.selectPlaybackCandidate
+import uniffi.native_anime_core.PlaybackEpisodeIdentity
+import uniffi.native_anime_core.PlaybackLoad
+import uniffi.native_anime_core.PlaybackLoadEvent
+import uniffi.native_anime_core.beginPlaybackLoad
+import uniffi.native_anime_core.completePlaybackLoad
+import uniffi.native_anime_core.createPlaybackSession
+import uniffi.native_anime_core.nextConsecutivePlaybackEpisode
+import uniffi.native_anime_core.releasePlaybackSession
+import uniffi.native_anime_core.reportPlaybackLoadEvent
+import uniffi.native_anime_core.retirePlaybackLoad
 import uniffi.native_anime_core.ProviderDiscoveryOutcome
 import uniffi.native_anime_core.TaskPriority
 
@@ -79,7 +100,7 @@ internal class PlaybackSession(
     )
     private class Prefetch(val key: PrefetchKey, val started: Long, val traceId: ULong) {
         val updates = MutableStateFlow<Map<String, Pair<ProviderDiscoveryOutcome, List<ExtensionSourceOption>>>>(emptyMap())
-        lateinit var result: Deferred<PlayableEpisode>
+        lateinit var result: Deferred<List<ExtensionSourceOption>>
     }
     private var prefetch: Prefetch? = null
     private var recentResolutionMs = 4_000L
@@ -87,15 +108,19 @@ internal class PlaybackSession(
     var prefetchedEpisodeKey by mutableStateOf<String?>(null)
         private set
     @Volatile private var subtitleDelayUs = 0L
-    private var loadGeneration = 0
+    private val nativeStart = checkNotNull(createPlaybackSession(
+        request.episodes.map { PlaybackEpisodeIdentity(it.key, it.number) },
+        request.initialIndex.coerceAtLeast(0).toUInt(),
+        restored?.getString("episode"),
+    ))
+    private var loadGeneration = nativeStart.load
+    private var closed = false
     private var playbackPrefs = StillPlaybackPreferences()
     private var configured = false
     private var isInForeground by mutableStateOf(false)
     private var cachedEpisode: PlayableEpisode? = null
-    private var failedSourceIds = emptySet<String>()
-    private var refreshAttemptedForSourceIds = emptySet<String>()
     private var forceSourceRefresh = false
-    private var fallbackAttemptedForEpisode = false
+    private var manualEngine = restored?.getBoolean("manualEngine") ?: false
     private var providerPreference = restored?.getString("provider")
     private var explicitProviderId: String? = null
     private var requestedPosition = restored?.takeIf { it.containsKey("position") }?.getLong("position")
@@ -107,10 +132,7 @@ internal class PlaybackSession(
     private val currentEpisode get() = request.episodes[index]
 
     var orientationOverride: Int? = restored?.takeIf { it.containsKey("orientation") }?.getInt("orientation")
-    var index by mutableIntStateOf(
-        request.episodes.indexOfFirst { it.key == restored?.getString("episode") }
-            .takeIf { it >= 0 } ?: request.initialIndex.coerceIn(0, request.episodes.lastIndex),
-    )
+    var index by mutableIntStateOf(nativeStart.episodeIndex.toInt())
         private set
     var activeEngineKind by mutableStateOf(PlayerEngineKind.Media3)
         private set
@@ -204,7 +226,8 @@ internal class PlaybackSession(
             if (prefetch?.result?.isActive == true) clearPrefetch()
             return
         }
-        val next = request.episodes.getOrNull(index + 1) ?: return
+        val nextIndex = nextConsecutivePlaybackEpisode(loadGeneration)?.toInt() ?: return
+        val next = request.episodes[nextIndex]
         if (!next.requiresExtensionResolution) return
         val preferred = next.requiredExtensionEpisodeId?.let { next.extensionProviderId }
             ?: providerPreference ?: next.extensionProviderId
@@ -228,8 +251,8 @@ internal class PlaybackSession(
         val pending = Prefetch(key, now, StartupLatency.begin().id.toULong())
         val prefs = playbackPrefs
         pending.result = scope.async(start = CoroutineStart.LAZY) {
-            if (!withContext(Dispatchers.IO) { allowsSpeculativeProviderNetwork(context) }) return@async next
-            val result = ProviderCatalog.resolveExtensionEpisode(
+            if (!withContext(Dispatchers.IO) { allowsSpeculativeProviderNetwork(context) }) return@async emptyList()
+            val result = ProviderCatalog.discoverEpisodeSources(
                 context = context,
                 request = request,
                 episode = next,
@@ -242,7 +265,7 @@ internal class PlaybackSession(
                     pending.updates.update { it + (outcome.providerId to (outcome to sources)) }
                 },
             )
-            if (prefetch === pending && result.availableSources.any {
+            if (prefetch === pending && result.any {
                     isPrefetchedSourceFresh(it.expiresAtMs, SystemClock.elapsedRealtime() - pending.started, remaining + 2_000)
                 }
             ) prefetchedEpisodeKey = next.key
@@ -276,6 +299,7 @@ internal class PlaybackSession(
             preferText = prefs.preferredSubtitle.takeIf { it.isNotBlank() && it != "off" }
             textDisabled = prefs.preferredSubtitle == "off"
         }
+        val initialLoad = loadGeneration
         scope.launch {
             val preferred = restored?.getString("engine")
                 ?.let { name -> PlayerEngineKind.entries.find { it.name == name } }
@@ -286,7 +310,9 @@ internal class PlaybackSession(
                 open()
                 return@launch
             }
-            mpvAvailable = MpvEngineBridge.awaitAvailability()
+            val ready = MpvEngineBridge.awaitAvailability()
+            if (loadGeneration != initialLoad || closed) return@launch
+            mpvAvailable = ready
             activeEngineKind = if (mpvAvailable) PlayerEngineKind.LibMpv else PlayerEngineKind.Media3
             open()
         }
@@ -325,13 +351,13 @@ internal class PlaybackSession(
     }
 
     fun selectEpisode(nextIndex: Int) {
-        if (nextIndex !in request.episodes.indices || nextIndex == index) return
+        if (closed || nextIndex !in request.episodes.indices || nextIndex == index) return
         saveProgress()
         val next = request.episodes[nextIndex]
         val preferred = next.requiredExtensionEpisodeId?.let { next.extensionProviderId }
             ?: providerPreference ?: next.extensionProviderId
         val adoptPrefetch = prefetch?.key == prefetchKey(next, preferred)
-        retire(keepPrefetch = adoptPrefetch)
+        if (!retire(nextIndex = nextIndex, keepPrefetch = adoptPrefetch)) return
         index = nextIndex
         requestedPosition = null
         cachedEpisode = null
@@ -339,10 +365,7 @@ internal class PlaybackSession(
         selectedSourceId = null
         sourceOutcomes = emptyMap()
         explicitProviderId = null
-        failedSourceIds = emptySet()
-        refreshAttemptedForSourceIds = emptySet()
         forceSourceRefresh = false
-        fallbackAttemptedForEpisode = false
         userPlayIntent = true
         open()
         persist()
@@ -351,14 +374,18 @@ internal class PlaybackSession(
     fun selectSource(chosen: ExtensionSourceOption, automatic: Boolean = false) {
         if (PlaybackHeaderPolicy.isSourceExpired(chosen.expiresAtMs)) {
             providerPreference = chosen.providerId
-            retryResolution()
+            if (automatic) {
+                if (claimPlaybackRediscovery(loadGeneration)) rediscoverSources()
+                else showFeedback("Source expired. Retry playback.")
+            } else {
+                retryResolution()
+            }
             return
         }
         if (chosen.id == selectedSourceId) return
         prepareTransition()
         if (!automatic) {
-            failedSourceIds = emptySet()
-            refreshAttemptedForSourceIds = emptySet()
+            resetPlaybackRecovery(loadGeneration, resetEngine = false)
             explicitProviderId = null
         }
         selectedSourceId = chosen.id
@@ -376,14 +403,16 @@ internal class PlaybackSession(
     }
 
     fun retryResolution() {
+        resetPlaybackRecovery(loadGeneration, resetEngine = true)
+        rediscoverSources()
+    }
+
+    private fun rediscoverSources() {
         prepareTransition()
         cachedEpisode = null
         availableSources = emptyList()
-        failedSourceIds = emptySet()
-        refreshAttemptedForSourceIds = emptySet()
         selectedSourceId = null
         sourceOutcomes = emptyMap()
-        fallbackAttemptedForEpisode = false
         forceSourceRefresh = true
         open()
     }
@@ -400,16 +429,18 @@ internal class PlaybackSession(
                 showFeedback("Native libmpv is unavailable")
                 return
             }
+            val load = loadGeneration
             scope.launch {
                 val ready = MpvEngineBridge.awaitAvailability()
+                if (loadGeneration != load || closed) return@launch
                 mpvAvailable = ready
                 if (ready) switchEngine(PlayerEngineKind.LibMpv, isAutoFallback)
                 else showFeedback("Native libmpv is unavailable")
             }
             return
         }
+        if (isAutoFallback) recordPlaybackMpvSwitch(loadGeneration) else manualEngine = true
         prepareTransition()
-        fallbackAttemptedForEpisode = isAutoFallback || fallbackAttemptedForEpisode
         activeEngineKind = target
         showFeedback("Switched to ${target.label}")
         open()
@@ -453,6 +484,7 @@ internal class PlaybackSession(
             putString("episode", currentEpisode.key)
             putString("provider", providerPreference)
             putString("engine", activeEngineKind.name)
+            putBoolean("manualEngine", manualEngine)
             putFloat("speed", speed)
             putString("fit", fitMode.name)
             putString("audio", preferAudio)
@@ -465,14 +497,18 @@ internal class PlaybackSession(
     }
 
     fun close() {
+        if (closed) return
         saveProgress()
+        closed = true
         retire()
+        releasePlaybackSession(loadGeneration)
+        mpvTransport.destroy()
         scope.cancel()
         StillExtensionController.setActivePlaybackIfInitialized(false)
     }
 
-    private fun retire(keepPrefetch: Boolean = false) {
-        loadGeneration++
+    private fun retire(nextIndex: Int? = null, keepPrefetch: Boolean = false): Boolean {
+        loadGeneration = retirePlaybackLoad(loadGeneration, nextIndex?.toUInt()) ?: return false
         openJob?.cancel()
         openJob = null
         discoveryJob?.cancel()
@@ -490,8 +526,9 @@ internal class PlaybackSession(
         if (activeEngineKind == PlayerEngineKind.LibMpv) {
             // Retire the native callback with the file. Old events can arrive after "stop".
             mpvTransport.destroy()
-            mpvTransport = newMpvTransport()
+            if (!closed) mpvTransport = newMpvTransport()
         }
+        return true
     }
 
     private fun setTrackPreferences(audio: String?, text: String?, disabled: Boolean) {
@@ -508,17 +545,25 @@ internal class PlaybackSession(
         }
         onTrackPreferencesChanged = ::setTrackPreferences
         onResolveRetry = ::retryResolution
-        onEpisodeCompleted = { duration ->
-            database.markCompletedAsync(
-                currentEpisode.key,
-                durationMs = duration,
-                animeId = currentEpisode.animeId,
-                title = currentEpisode.title,
-            )
+    }
+
+    private fun onEpisodeCompleted(load: PlaybackLoad, episode: PlayableEpisode, duration: Long) {
+        val completion = completePlaybackLoad(load, playbackPrefs.autoNext) ?: return
+        database.markCompletedAsync(
+            episode.key,
+            durationMs = duration,
+            animeId = episode.animeId,
+            title = episode.title,
+        )
+        completion.nextEpisodeIndex?.let { next ->
+            // Allow the engine's callback to return before releasing its player.
+            scope.launch(Dispatchers.Main) {
+                if (loadGeneration == load) selectEpisode(next.toInt())
+            }
         }
     }
 
-    private suspend fun resolveProgressively(episode: PlayableEpisode, generation: Int): PlayableEpisode {
+    private suspend fun resolveProgressively(episode: PlayableEpisode, generation: PlaybackLoad): PlayableEpisode {
         val first = CompletableDeferred<PlayableEpisode>()
         val resolutionStarted = SystemClock.elapsedRealtime()
         val preferred = providerPreference ?: episode.extensionProviderId
@@ -548,11 +593,8 @@ internal class PlaybackSession(
                 availableSources = merged.values.toList()
             }
             if (first.isCompleted) return
-            val chosen = if (requiredProvider != null) {
-                usable.firstOrNull { it.providerId == requiredProvider } ?: return
-            } else {
-                usable.firstOrNull { it.providerId == preferred } ?: usable.first()
-            }
+            val chosen = selectCandidate(generation, usable, requiredProvider, preferred, skewMs = 2_000uL)
+                ?: return
             selectedSourceId = chosen.id
             providerPreference = chosen.providerId
             first.complete(ProviderCatalog.applySourceOption(episode, chosen, availableSources))
@@ -589,7 +631,7 @@ internal class PlaybackSession(
                         }
                     }
                     try {
-                        accept(fresh(pending.result.await().availableSources))
+                        accept(fresh(pending.result.await()))
                     } catch (error: CancellationException) {
                         if (!isActive) throw error
                     } catch (_: Exception) {
@@ -601,7 +643,7 @@ internal class PlaybackSession(
                     pending.updates.value.values.forEach { (outcome, sources) -> deliver(outcome, fresh(sources)) }
                     if (first.isCompleted) return@launch
                 }
-                val resolved = ProviderCatalog.resolveExtensionEpisode(
+                val resolved = ProviderCatalog.discoverEpisodeSources(
                     context = context,
                     request = request,
                     episode = episode,
@@ -616,7 +658,7 @@ internal class PlaybackSession(
                         }
                     },
                 )
-                accept(resolved.availableSources)
+                accept(resolved)
                 if (!first.isCompleted) {
                     first.completeExceptionally(ExtensionPlaybackException(
                         "The selected provider has no compatible source for this episode.",
@@ -639,6 +681,24 @@ internal class PlaybackSession(
         }
     }
 
+    private fun selectCandidate(
+        load: PlaybackLoad,
+        sources: List<ExtensionSourceOption>,
+        requiredProvider: String?,
+        preferredProvider: String?,
+        skewMs: ULong = 0uL,
+    ): ExtensionSourceOption? {
+        val index = selectPlaybackCandidate(
+            load,
+            sources.map(ExtensionSourceOption::toPlaybackCandidate),
+            requiredProvider,
+            preferredProvider,
+            System.currentTimeMillis().coerceAtLeast(0L).toULong(),
+            skewMs,
+        )
+        return index?.let { sources[it.toInt()] }
+    }
+
     private fun tracePlayback(stage: String) {
         if (context.packageName.endsWith(".smoke")) {
             Log.i("StillPlayback", "$stage elapsedMs=${android.os.SystemClock.elapsedRealtime()}")
@@ -647,7 +707,9 @@ internal class PlaybackSession(
 
     private fun open() {
         val episode = currentEpisode
-        val generation = ++loadGeneration
+        if (closed) return
+        val generation = beginPlaybackLoad(loadGeneration) ?: return
+        loadGeneration = generation
         val trace = StartupLatency.begin()
         startupTrace = trace
         var activeEngineKind = this.activeEngineKind
@@ -685,20 +747,15 @@ internal class PlaybackSession(
                     availableSources = availableSources.filterNot { PlaybackHeaderPolicy.isSourceExpired(it.expiresAtMs) }
                     selectedSourceId = null
                     val required = episode.requiredExtensionEpisodeId?.let { episode.extensionProviderId } ?: explicitProviderId
-                    val alternatives = availableSources.filter {
-                        it.id !in failedSourceIds && (required == null || it.providerId == required)
-                    }
-                    val alternative = alternatives.firstOrNull { it.providerId == providerPreference }
-                        ?: alternatives.firstOrNull()
+                    val alternative = selectCandidate(generation, availableSources, required, providerPreference)
                     if (alternative != null) {
                         selectedSourceId = alternative.id
                         providerPreference = alternative.providerId
                         usableCached = ProviderCatalog.applySourceOption(episode, alternative, availableSources)
                     } else if (usableCached.canRefresh &&
                         expiredOption != null &&
-                        expiredOption.id !in refreshAttemptedForSourceIds
+                        claimPlaybackSourceRefresh(generation, expiredOption.id)
                     ) {
-                        refreshAttemptedForSourceIds = refreshAttemptedForSourceIds + expiredOption.id
                         val refreshed = StillExtensionController.refreshSource(context, expiredOption)
                         if (generation != loadGeneration) return@launch
                         usableCached = refreshed.getOrNull()?.let { freshOption ->
@@ -727,6 +784,7 @@ internal class PlaybackSession(
                             try {
                                 resolveProgressively(episode, generation)
                             } catch (error: ExtensionPlaybackException) {
+                                reportPlaybackLoadEvent(generation, PlaybackLoadEvent.FAILED)
                                 val report = diagnosticBuffer.formatReport(
                                     engine = activeEngineKind,
                                     errorKind = error.errorKind,
@@ -770,6 +828,7 @@ internal class PlaybackSession(
                     if (resolvedEpisode.extensionProviderId != null &&
                         !isValidStreamUri(resolvedEpisode.uri.toString())
                     ) {
+                        reportPlaybackLoadEvent(generation, PlaybackLoadEvent.FAILED)
                         val report = diagnosticBuffer.formatReport(
                             engine = activeEngineKind,
                             errorKind = PlayerErrorKind.UnsupportedFormat,
@@ -812,9 +871,33 @@ internal class PlaybackSession(
                     val mpvCaPath = caBundlePath as String?
                     val mpvDir = mpvConfigDir as String?
                     if (generation != loadGeneration) return@launch
+                    if (!reportPlaybackLoadEvent(generation, PlaybackLoadEvent.PREPARING)) return@launch
+                    mpvTransport.onFileLoaded = {
+                        reportPlaybackLoadEvent(generation, PlaybackLoadEvent.READY)
+                    }
+                    mpvTransport.onEpisodeCompleted = { duration ->
+                        onEpisodeCompleted(generation, episode, duration)
+                    }
+                    launch {
+                        snapshotFlow {
+                            with(mpvTransport.snapshot) { Triple(state, isPlaying, errorKind) }
+                        }.collect { (state, playing, error) ->
+                            when {
+                                error != PlayerErrorKind.None -> PlaybackLoadEvent.FAILED
+                                state == PlayerPlaybackState.Buffering -> PlaybackLoadEvent.BUFFERING
+                                state == PlayerPlaybackState.Ready && playing -> PlaybackLoadEvent.PLAYING
+                                state == PlayerPlaybackState.Ready -> PlaybackLoadEvent.PAUSED
+                                else -> null
+                            }?.let { reportPlaybackLoadEvent(generation, it) }
+                        }
+                    }
                     trace.mark("mpv-engine-prepare")
+                    if (!mpvTransport.prepareEngine(context, mpvDir, playbackPrefs.subtitleStyle)) {
+                        reportPlaybackLoadEvent(generation, PlaybackLoadEvent.FAILED)
+                        return@launch
+                    }
+                    if (generation != loadGeneration) return@launch
                     mpvTransport.loadMedia(
-                        context = context,
                         uri = mpvUri,
                         headers = resolvedEpisode.headers,
                         subtitles = mpvSubtitles,
@@ -830,8 +913,11 @@ internal class PlaybackSession(
                         configDir = mpvDir,
                     )
                     launch {
-                        snapshotFlow { mpvTransport.snapshot.videoOutputReady }.first { it }
-                        if (generation == loadGeneration) trace.mark("mpv-video-output-ready")
+                        val result = snapshotFlow { mpvTransport.snapshot }
+                            .first { it.videoOutputReady || it.errorKind != PlayerErrorKind.None }
+                        if (generation == loadGeneration && result.videoOutputReady) {
+                            trace.mark("mpv-video-output-ready")
+                        }
                     }
                     return@launch
                 }
@@ -1023,13 +1109,10 @@ internal class PlaybackSession(
                                 if (media3Transport.snapshot.firstFrameRendered) "Buffering" else "Preparing video",
                             )
                         }
-                        if (playbackState == Player.STATE_ENDED) {
-                            database.markCompletedAsync(
-                                episode.key,
-                                durationMs = engine.duration.coerceAtLeast(0L),
-                                animeId = episode.animeId,
-                                title = episode.title,
-                            )
+                        when (playbackState) {
+                            Player.STATE_BUFFERING -> reportPlaybackLoadEvent(generation, PlaybackLoadEvent.BUFFERING)
+                            Player.STATE_READY -> reportPlaybackLoadEvent(generation, PlaybackLoadEvent.READY)
+                            Player.STATE_ENDED -> onEpisodeCompleted(generation, episode, engine.duration.coerceAtLeast(0L))
                         }
                     }
 
@@ -1038,7 +1121,12 @@ internal class PlaybackSession(
                     }
 
                     override fun onIsPlayingChanged(isPlaying: Boolean) {
-                        if (media3Player === engine) media3Transport.updatePlaying(isPlaying)
+                        if (media3Player !== engine) return
+                        media3Transport.updatePlaying(isPlaying)
+                        if (engine.playbackState == Player.STATE_READY) {
+                            val event = if (isPlaying) PlaybackLoadEvent.PLAYING else PlaybackLoadEvent.PAUSED
+                            reportPlaybackLoadEvent(generation, event)
+                        }
                     }
 
                     override fun onRenderedFirstFrame() {
@@ -1059,7 +1147,7 @@ internal class PlaybackSession(
                     }
 
                     override fun onPlayerError(failure: PlaybackException) {
-                        if (media3Player !== engine) return
+                        if (media3Player !== engine || !claimPlaybackFailure(generation)) return
                         val httpStatus = PlaybackErrorPolicy.httpStatus(failure)
                         val causeTypes = generateSequence(failure as Throwable) { it.cause }
                             .take(8).joinToString("/") { it.javaClass.simpleName }
@@ -1067,132 +1155,100 @@ internal class PlaybackSession(
                         val kind = PlaybackErrorPolicy.classifyErrorKind(failure.errorCode, httpStatus)
                         val currentId = selectedSourceId
                             ?: availableSources.firstOrNull { it.url == resolvedEpisode.uri.toString() }?.id
-                        val isRefreshableFailure = httpStatus == 401 || httpStatus == 403 || httpStatus == 404 || httpStatus == 410
-                        if (isRefreshableFailure &&
-                            resolvedEpisode.extensionProviderId != null &&
-                            currentId != null &&
-                            currentId !in refreshAttemptedForSourceIds
-                        ) {
-                            val currentOption = availableSources.firstOrNull { it.id == currentId }
-                            if (resolvedEpisode.canRefresh && currentOption != null) {
-                                refreshAttemptedForSourceIds = refreshAttemptedForSourceIds + currentId
-                                scope.launch(Dispatchers.Main) {
-                                    if (media3Player !== engine) return@launch
-                                    val refreshed = StillExtensionController.refreshSource(context, currentOption)
-                                    val freshOption = refreshed.getOrNull()
-                                    if (media3Player !== engine) return@launch
-                                    if (freshOption != null) {
+                        val currentOption = availableSources.firstOrNull { it.id == currentId }
+                        val candidates = availableSources
+                        val input = PlaybackFailure(
+                            sourceId = currentId,
+                            httpStatus = httpStatus?.toUShort(),
+                            extensionSource = resolvedEpisode.extensionProviderId != null,
+                            canRefresh = resolvedEpisode.canRefresh && currentOption != null,
+                            sourceExpired = PlaybackHeaderPolicy.isSourceExpired(resolvedEpisode.expiresAtMs),
+                            protectedMedia = kind == PlayerErrorKind.ProtectedMedia || kind == PlayerErrorKind.Unauthorized,
+                            mpvCompatibleError = MpvFallbackPolicy.isDecoderOrFormatError(failure.errorCode),
+                            mpvEligibleTarget = MpvEngineBridge.isUriEligible(resolvedEpisode.uri) &&
+                                !PlaybackHeaderPolicy.requiresOriginScopedClient(resolvedEpisode.headers),
+                            mpvCapability = MpvEngineBridge.availabilityState.value.toRustCapability(),
+                            automaticEngine = !manualEngine && request.enginePreference == PlayerEnginePreference.Auto,
+                            requiredProvider = episode.requiredExtensionEpisodeId?.let { episode.extensionProviderId }
+                                ?: explicitProviderId,
+                        )
+                        val domainCandidates = candidates.map(ExtensionSourceOption::toPlaybackCandidate)
+                        scope.launch(Dispatchers.Main) {
+                            if (media3Player !== engine || loadGeneration != generation) return@launch
+                            val now = System.currentTimeMillis().coerceAtLeast(0L).toULong()
+                            var action = planPlaybackRecovery(generation, input, domainCandidates, now)
+                            if (action == PlaybackRecovery.ProbeMpv) {
+                                mpvAvailable = MpvEngineBridge.awaitAvailability()
+                                if (media3Player !== engine || loadGeneration != generation) return@launch
+                                action = planPlaybackRecovery(
+                                    generation,
+                                    input.copy(mpvCapability = MpvEngineBridge.availabilityState.value.toRustCapability()),
+                                    domainCandidates,
+                                    System.currentTimeMillis().coerceAtLeast(0L).toULong(),
+                                )
+                            }
+                            when (action) {
+                                PlaybackRecovery.RefreshSource -> {
+                                    val fresh = currentOption?.let {
+                                        StillExtensionController.refreshSource(context, it).getOrNull()
+                                    }
+                                    if (media3Player !== engine || loadGeneration != generation) return@launch
+                                    if (fresh != null) {
                                         prepareTransition()
-                                        selectedSourceId = freshOption.id
-                                        availableSources = (availableSources.filterNot { it.id == currentId } + freshOption)
+                                        selectedSourceId = fresh.id
+                                        availableSources = (availableSources.filterNot { it.id == currentId } + fresh)
                                             .distinctBy(ExtensionSourceOption::id)
-                                        cachedEpisode = ProviderCatalog.applySourceOption(episode, freshOption, availableSources)
+                                        cachedEpisode = ProviderCatalog.applySourceOption(episode, fresh, availableSources)
                                         open()
-                                    } else {
-                                        retryResolution()
+                                        return@launch
+                                    }
+                                    if (claimPlaybackRediscovery(generation)) {
+                                        rediscoverSources()
+                                        return@launch
                                     }
                                 }
-                                return
-                            } else if (PlaybackHeaderPolicy.isSourceExpired(resolvedEpisode.expiresAtMs)) {
-                                refreshAttemptedForSourceIds = refreshAttemptedForSourceIds + currentId
-                                scope.launch(Dispatchers.Main) {
-                                    if (media3Player === engine) retryResolution()
+                                PlaybackRecovery.RediscoverSources -> {
+                                    rediscoverSources()
+                                    return@launch
                                 }
-                                return
-                            }
-                        }
-                        if (kind !in setOf(PlayerErrorKind.Unauthorized, PlayerErrorKind.ProtectedMedia) &&
-                            resolvedEpisode.extensionProviderId != null && availableSources.size > 1
-                        ) {
-                            val updatedFailed = if (currentId != null) failedSourceIds + currentId else failedSourceIds
-                            val nextSource = availableSources.firstOrNull {
-                                it.id !in updatedFailed && !PlaybackHeaderPolicy.isSourceExpired(it.expiresAtMs)
-                            }
-                            if (nextSource != null) {
-                                failedSourceIds = updatedFailed
-                                // Queue the transition so the player listener can return before release.
-                                scope.launch(Dispatchers.Main) {
-                                    if (media3Player === engine) selectSource(nextSource, automatic = true)
+                                is PlaybackRecovery.SwitchSource -> {
+                                    selectSource(candidates[action.index.toInt()], automatic = true)
+                                    return@launch
                                 }
-                                return
-                            }
-                        }
-                        val mpvState = MpvEngineBridge.availabilityState.value
-                        val headerSafe = !PlaybackHeaderPolicy.requiresOriginScopedClient(resolvedEpisode.headers)
-                        val candidateFallback = httpStatus == null &&
-                            headerSafe &&
-                            MpvFallbackPolicy.shouldOfferFallbackForState(
-                                currentEngine = PlayerEngineKind.Media3,
-                                alreadyAttempted = fallbackAttemptedForEpisode,
-                                errorCode = failure.errorCode,
-                                uri = resolvedEpisode.uri,
-                                availabilityState = mpvState,
-                            )
-                        if (candidateFallback &&
-                            (mpvState == MpvAvailabilityState.Unknown || mpvState == MpvAvailabilityState.Probing)
-                        ) {
-                            scope.launch(Dispatchers.Main) {
-                                val available = MpvEngineBridge.awaitAvailability()
-                                mpvAvailable = available
-                                if (media3Player !== engine) return@launch
-                                if (available && request.enginePreference == PlayerEnginePreference.Auto) {
+                                PlaybackRecovery.SwitchToMpv -> {
+                                    mpvAvailable = true
                                     switchEngine(PlayerEngineKind.LibMpv, true)
-                                } else {
-                                    val errorMessage = PlaybackErrorPolicy.classifyErrorMessage(
-                                        errorCode = failure.errorCode,
-                                        httpStatus = httpStatus,
-                                        fallbackAvailable = available,
-                                    )
-                                    val report = diagnosticBuffer.formatReport(
-                                        engine = PlayerEngineKind.Media3,
-                                        errorKind = kind,
-                                        errorCodeName = failure.errorCodeName,
-                                        httpStatus = httpStatus,
-                                        message = errorMessage,
-                                        providerId = resolvedEpisode.extensionProviderId,
-                                        sourceExpiresAtMs = resolvedEpisode.expiresAtMs,
-                                        canRefresh = resolvedEpisode.canRefresh,
-                                    )
-                                    media3Transport.updateError(
-                                        message = errorMessage,
-                                        errorKind = kind,
-                                        fallbackAvailable = available,
-                                        fallbackEligible = available,
-                                        diagnosticReport = report,
-                                    )
+                                    return@launch
                                 }
+                                PlaybackRecovery.Ignore -> return@launch
+                                else -> Unit
                             }
-                            return
+                            val fallbackEligible = action == PlaybackRecovery.OfferMpv
+                            if (fallbackEligible) mpvAvailable = true
+                            val errorMessage = PlaybackErrorPolicy.classifyErrorMessage(
+                                errorCode = failure.errorCode,
+                                httpStatus = httpStatus,
+                                fallbackAvailable = fallbackEligible,
+                            )
+                            val report = diagnosticBuffer.formatReport(
+                                engine = activeEngineKind,
+                                errorKind = kind,
+                                errorCodeName = failure.errorCodeName,
+                                httpStatus = httpStatus,
+                                message = errorMessage,
+                                providerId = resolvedEpisode.extensionProviderId,
+                                sourceExpiresAtMs = resolvedEpisode.expiresAtMs,
+                                canRefresh = resolvedEpisode.canRefresh,
+                            )
+                            reportPlaybackLoadEvent(generation, PlaybackLoadEvent.FAILED)
+                            media3Transport.updateError(
+                                message = errorMessage,
+                                errorKind = kind,
+                                fallbackAvailable = fallbackEligible,
+                                fallbackEligible = fallbackEligible,
+                                diagnosticReport = report,
+                            )
                         }
-                        val fallbackEligible = mpvAvailable && candidateFallback
-                        if (fallbackEligible && request.enginePreference == PlayerEnginePreference.Auto) {
-                            scope.launch(Dispatchers.Main) {
-                                if (media3Player === engine) switchEngine(PlayerEngineKind.LibMpv, true)
-                            }
-                            return
-                        }
-                        val errorMessage = PlaybackErrorPolicy.classifyErrorMessage(
-                            errorCode = failure.errorCode,
-                            httpStatus = httpStatus,
-                            fallbackAvailable = fallbackEligible,
-                        )
-                        val report = diagnosticBuffer.formatReport(
-                            engine = PlayerEngineKind.Media3,
-                            errorKind = kind,
-                            errorCodeName = failure.errorCodeName,
-                            httpStatus = httpStatus,
-                            message = errorMessage,
-                            providerId = resolvedEpisode.extensionProviderId,
-                            sourceExpiresAtMs = resolvedEpisode.expiresAtMs,
-                            canRefresh = resolvedEpisode.canRefresh,
-                        )
-                        media3Transport.updateError(
-                            message = errorMessage,
-                            errorKind = kind,
-                            fallbackAvailable = fallbackEligible,
-                            fallbackEligible = fallbackEligible,
-                            diagnosticReport = report,
-                        )
                     }
                 })
                 val subtitles = resolvedEpisode.externalSubtitles + listOfNotNull(resolvedEpisode.subtitle?.let {
@@ -1257,6 +1313,7 @@ internal class PlaybackSession(
                     .setUri(resolvedEpisode.uri)
                     .setMimeType(resolvedEpisode.mimeType)
                     .setSubtitleConfigurations(subtitleConfigs)
+                if (!reportPlaybackLoadEvent(generation, PlaybackLoadEvent.PREPARING)) return@launch
                 engine.setMediaItem(item.build(), resumePositionMs)
                 engine.playWhenReady = isInForeground && userPlayIntent
                 tracePlayback("PrepareMedia3")
@@ -1266,6 +1323,7 @@ internal class PlaybackSession(
                 throw error
             } catch (error: Exception) {
                 if (generation != loadGeneration) return@launch
+                reportPlaybackLoadEvent(generation, PlaybackLoadEvent.FAILED)
                 Log.w("StillPlayback", "Preparation failed (${error.javaClass.simpleName})")
                 val message = "Could not prepare this video."
                 if (activeEngineKind == PlayerEngineKind.LibMpv) mpvTransport.showSourceError(message, PlayerErrorKind.Unknown)
@@ -1313,4 +1371,14 @@ internal class PlaybackSession(
             }
         }.trimEnd()
     }
+}
+
+
+private fun ExtensionSourceOption.toPlaybackCandidate() = PlaybackCandidate(id, providerId, expiresAtMs)
+
+private fun MpvAvailabilityState.toRustCapability() = when (this) {
+    MpvAvailabilityState.Unknown -> PlaybackMpvCapability.UNKNOWN
+    MpvAvailabilityState.Probing -> PlaybackMpvCapability.PROBING
+    MpvAvailabilityState.Available -> PlaybackMpvCapability.AVAILABLE
+    MpvAvailabilityState.Unavailable -> PlaybackMpvCapability.UNAVAILABLE
 }
