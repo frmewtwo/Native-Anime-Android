@@ -57,8 +57,14 @@ internal object SubtitleProbes {
         episode: PlayableEpisode,
         preferredLanguage: String?,
         textDisabled: Boolean,
+        autoSelectAss: Boolean = false,
     ): Batch {
-        val preferred = SubtitlePolicy.selectPreferredIndex(tracks, preferredLanguage, textDisabled)
+        val preferred = SubtitlePolicy.selectPreferredIndex(
+            tracks,
+            preferredLanguage,
+            textDisabled,
+            autoSelectAss = autoSelectAss,
+        )
         val language = preferred?.let { SubtitlePolicy.normalizeLanguage(tracks[it].language) }
         val ordered = tracks.indices.sortedBy { index ->
             val track = tracks[index]

@@ -127,10 +127,10 @@ internal fun resolvedMediaDataSource(
     }
     val media = episode.uri.toString().toHttpUrlOrNull()
         ?: return DefaultDataSource.Factory(context)
-    val subtitleUrls = buildSet {
-        episode.subtitle?.toString()?.toHttpUrlOrNull()?.let { add(it.scheme to it.host.lowercase()) }
+    val subtitleOrigins = buildSet {
+        episode.subtitle?.toString()?.toHttpUrlOrNull()?.let { add(Triple(it.scheme, it.host.lowercase(), it.port)) }
         episode.externalSubtitles.forEach { track ->
-            track.uri.toString().toHttpUrlOrNull()?.let { add(it.scheme to it.host.lowercase()) }
+            track.uri.toString().toHttpUrlOrNull()?.let { add(Triple(it.scheme, it.host.lowercase(), it.port)) }
         }
     }
     val sanitizedHeaders = PlaybackHeaderPolicy.sanitizeHeaders(episode.headers)
@@ -180,7 +180,7 @@ internal fun resolvedMediaDataSource(
             url.scheme, url.host, url.port,
             media.scheme, media.host, media.port,
         )
-        val isExternalSubtitle = !sameOrigin && (url.scheme to url.host.lowercase()) in subtitleUrls
+        val isExternalSubtitle = !sameOrigin && Triple(url.scheme, url.host.lowercase(), url.port) in subtitleOrigins
         sanitizedHeaders.forEach { (name, value) ->
             if (PlaybackHeaderPolicy.shouldAttachHeader(
                     headerName = name,

@@ -1038,7 +1038,14 @@ private fun WatchingSheetContent(
     highlightedKey: String?,
 ) {
     val palette = LocalStillPalette.current
-    val mpvAvailable = remember { MpvEngineBridge.isAvailable }
+    val mpvState by MpvEngineBridge.availabilityState.collectAsState()
+    val mpvAvailable = mpvState == MpvAvailabilityState.Available
+    val mpvSelectable = mpvAvailable || prefs.enginePreference == PlayerEnginePreference.LibMpv
+    LaunchedEffect(Unit) {
+        if (mpvState == MpvAvailabilityState.Unknown) {
+            MpvEngineBridge.awaitAvailability()
+        }
+    }
 
     SettingRowBlock("watching.engine", highlightedKey, index = 0, count = 4) {
         SettingsText("Playback engine", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
@@ -1053,13 +1060,16 @@ private fun WatchingSheetContent(
                 }
             },
             onSelect = { store.setEnginePreference(it) },
-            isEnabled = { it != PlayerEnginePreference.LibMpv || mpvAvailable },
+            isEnabled = { it != PlayerEnginePreference.LibMpv || mpvSelectable },
         )
         SettingsText(
-            text = if (mpvAvailable) {
-                "Auto uses Media3 ExoPlayer first and switches to Spyou-MPV on incompatible codecs."
-            } else {
-                "Media3 ExoPlayer is active. Spyou-MPV is not packaged for this device build."
+            text = when (mpvState) {
+                MpvAvailabilityState.Unknown, MpvAvailabilityState.Probing ->
+                    "Checking Spyou-MPV availability…"
+                MpvAvailabilityState.Available ->
+                    "Auto uses Media3 ExoPlayer first and switches to Spyou-MPV on incompatible codecs."
+                MpvAvailabilityState.Unavailable ->
+                    "Media3 ExoPlayer is active. Spyou-MPV is not packaged for this device build."
             },
             size = 12,
             color = palette.muted,

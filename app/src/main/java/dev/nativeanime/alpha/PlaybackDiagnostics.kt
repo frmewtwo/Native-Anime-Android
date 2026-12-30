@@ -131,6 +131,7 @@ internal object PlaybackHeaderPolicy {
         mediaHost: String,
         mediaPort: Int,
         isExternalSubtitle: Boolean = false,
+        isAuthorizedSubtitleHeader: Boolean = false,
     ): Boolean {
         if (!isValidHeaderPair(headerName, headerValue)) return false
         if (mediaScheme.equals("https", ignoreCase = true) &&
@@ -143,6 +144,11 @@ internal object PlaybackHeaderPolicy {
             mediaScheme, mediaHost, mediaPort,
         )
         if (sameOrigin) return true
+        if (isExternalSubtitle) {
+            return isAuthorizedSubtitleHeader &&
+                !isSensitiveHeader(headerName) &&
+                requestScheme.equals("https", ignoreCase = true)
+        }
         if (isSensitiveHeader(headerName)) return false
         return requestScheme.equals("https", ignoreCase = true) &&
             isSafeCrossOriginPlaybackHeader(headerName)

@@ -46,6 +46,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
@@ -280,12 +281,14 @@ internal class PlaybackSession(
                 ?.let { name -> PlayerEngineKind.entries.find { it.name == name } }
             val wantsMpv = preferred == PlayerEngineKind.LibMpv ||
                 (preferred == null && PlaybackEngineSelector.resolveInitialEngine(request.enginePreference, true) == PlayerEngineKind.LibMpv)
-            if (!wantsMpv) open()
-            mpvAvailable = withContext(Dispatchers.IO) { MpvEngineBridge.isAvailable }
-            if (wantsMpv) {
-                activeEngineKind = if (mpvAvailable) PlayerEngineKind.LibMpv else PlayerEngineKind.Media3
+            if (!wantsMpv) {
+                mpvAvailable = MpvEngineBridge.isAvailable
                 open()
+                return@launch
             }
+            mpvAvailable = MpvEngineBridge.awaitAvailability()
+            activeEngineKind = if (mpvAvailable) PlayerEngineKind.LibMpv else PlayerEngineKind.Media3
+            open()
         }
     }
 
@@ -388,8 +391,21 @@ internal class PlaybackSession(
     fun switchEngine(target: PlayerEngineKind, isAutoFallback: Boolean) {
         if (target == activeEngineKind) return
         val requiresMedia3 = PlaybackHeaderPolicy.requiresOriginScopedClient(cachedEpisode?.headers.orEmpty())
-        if (target == PlayerEngineKind.LibMpv && (!mpvAvailable || requiresMedia3)) {
-            showFeedback(if (mpvAvailable) "This source requires Media3 for secure header scoping" else "Native libmpv is unavailable")
+        if (target == PlayerEngineKind.LibMpv && requiresMedia3) {
+            showFeedback("This source requires Media3 for secure header scoping")
+            return
+        }
+        if (target == PlayerEngineKind.LibMpv && !mpvAvailable) {
+            if (MpvEngineBridge.availabilityState.value == MpvAvailabilityState.Unavailable) {
+                showFeedback("Native libmpv is unavailable")
+                return
+            }
+            scope.launch {
+                val ready = MpvEngineBridge.awaitAvailability()
+                mpvAvailable = ready
+                if (ready) switchEngine(PlayerEngineKind.LibMpv, isAutoFallback)
+                else showFeedback("Native libmpv is unavailable")
+            }
             return
         }
         prepareTransition()
@@ -515,8 +531,22 @@ internal class PlaybackSession(
             if (loadGeneration != generation) return
             val usable = sources.filterNot { PlaybackHeaderPolicy.isSourceExpired(it.expiresAtMs, skewMs = 2_000) }
             if (usable.isEmpty()) return
-            availableSources = (availableSources.filterNot { PlaybackHeaderPolicy.isSourceExpired(it.expiresAtMs) } +
-                usable).associateBy(ExtensionSourceOption::id).values.toList()
+            val merged = LinkedHashMap<String, ExtensionSourceOption>(availableSources.size + usable.size)
+            var changed = false
+            for (existing in availableSources) {
+                if (PlaybackHeaderPolicy.isSourceExpired(existing.expiresAtMs)) {
+                    changed = true
+                } else {
+                    merged[existing.id] = existing
+                }
+            }
+            for (candidate in usable) {
+                val previous = merged.put(candidate.id, candidate)
+                if (previous != candidate) changed = true
+            }
+            if (changed) {
+                availableSources = merged.values.toList()
+            }
             if (first.isCompleted) return
             val chosen = if (requiredProvider != null) {
                 usable.firstOrNull { it.providerId == requiredProvider } ?: return
@@ -753,27 +783,41 @@ internal class PlaybackSession(
                         )
                         return@launch
                     }
-                    val resolvedUri = withContext(Dispatchers.IO) { resolveMpvReadableUri(context, resolvedEpisode.uri) }
                     val subtitleStarted = SystemClock.elapsedRealtime()
-                    val subtitles = withContext(Dispatchers.IO) {
-                        resolvedEpisode.externalSubtitles.map {
-                            it.copy(uri = resolveMpvReadableUri(context, it.uri))
-                        } + listOfNotNull(resolvedEpisode.subtitle?.let {
-                            ExternalPlaybackSubtitle(resolveMpvReadableUri(context, it), "en", "English", true)
-                        })
-                    }
-                    trace.span("mpv-subtitle-prepare", subtitleStarted)
-                    val (caBundlePath, mpvConfigDir) = withContext(Dispatchers.IO) {
-                        MpvCaBundleExporter.export(context.cacheDir)?.absolutePath to
+                    val (resolvedUri, subtitles, caBundlePath, mpvConfigDir) = coroutineScope {
+                        val streamUriTask = async(Dispatchers.IO) {
+                            resolveMpvReadableUri(context, resolvedEpisode.uri)
+                        }
+                        val subtitlesTask = async(Dispatchers.IO) {
+                            resolvedEpisode.externalSubtitles.map {
+                                it.copy(uri = resolveMpvReadableUri(context, it.uri))
+                            } + listOfNotNull(resolvedEpisode.subtitle?.let {
+                                ExternalPlaybackSubtitle(resolveMpvReadableUri(context, it), "en", "English", true)
+                            })
+                        }
+                        val caTask = async(Dispatchers.IO) {
+                            MpvCaBundleExporter.export(context.cacheDir)?.absolutePath
+                        }
+                        val fontTask = async(Dispatchers.IO) {
                             MpvSubtitleFontExporter.export(context)
+                        }
+                        val resolvedSubs = subtitlesTask.await()
+                        trace.span("mpv-subtitle-prepare", subtitleStarted)
+                        arrayOf<Any?>(streamUriTask.await(), resolvedSubs, caTask.await(), fontTask.await())
                     }
+                    @Suppress("UNCHECKED_CAST")
+                    val mpvUri = resolvedUri as android.net.Uri
+                    @Suppress("UNCHECKED_CAST")
+                    val mpvSubtitles = subtitles as List<ExternalPlaybackSubtitle>
+                    val mpvCaPath = caBundlePath as String?
+                    val mpvDir = mpvConfigDir as String?
                     if (generation != loadGeneration) return@launch
                     trace.mark("mpv-engine-prepare")
                     mpvTransport.loadMedia(
                         context = context,
-                        uri = resolvedUri,
+                        uri = mpvUri,
                         headers = resolvedEpisode.headers,
-                        subtitles = subtitles,
+                        subtitles = mpvSubtitles,
                         startPositionMs = resumePositionMs,
                         playWhenReady = isInForeground && userPlayIntent,
                         speed = sanitizePlaybackSpeed(speed),
@@ -782,8 +826,8 @@ internal class PlaybackSession(
                         textDisabled = textDisabled,
                         subtitleStyle = playbackPrefs.subtitleStyle,
                         fitMode = fitMode,
-                        caBundlePath = caBundlePath,
-                        configDir = mpvConfigDir,
+                        caBundlePath = mpvCaPath,
+                        configDir = mpvDir,
                     )
                     launch {
                         snapshotFlow { mpvTransport.snapshot.videoOutputReady }.first { it }
@@ -1073,15 +1117,54 @@ internal class PlaybackSession(
                                 return
                             }
                         }
-                        val fallbackEligible = mpvAvailable &&
-                            !PlaybackHeaderPolicy.requiresOriginScopedClient(resolvedEpisode.headers) &&
-                            httpStatus == null &&
-                            MpvFallbackPolicy.shouldOfferFallback(
+                        val mpvState = MpvEngineBridge.availabilityState.value
+                        val headerSafe = !PlaybackHeaderPolicy.requiresOriginScopedClient(resolvedEpisode.headers)
+                        val candidateFallback = httpStatus == null &&
+                            headerSafe &&
+                            MpvFallbackPolicy.shouldOfferFallbackForState(
                                 currentEngine = PlayerEngineKind.Media3,
                                 alreadyAttempted = fallbackAttemptedForEpisode,
                                 errorCode = failure.errorCode,
                                 uri = resolvedEpisode.uri,
+                                availabilityState = mpvState,
                             )
+                        if (candidateFallback &&
+                            (mpvState == MpvAvailabilityState.Unknown || mpvState == MpvAvailabilityState.Probing)
+                        ) {
+                            scope.launch(Dispatchers.Main) {
+                                val available = MpvEngineBridge.awaitAvailability()
+                                mpvAvailable = available
+                                if (media3Player !== engine) return@launch
+                                if (available && request.enginePreference == PlayerEnginePreference.Auto) {
+                                    switchEngine(PlayerEngineKind.LibMpv, true)
+                                } else {
+                                    val errorMessage = PlaybackErrorPolicy.classifyErrorMessage(
+                                        errorCode = failure.errorCode,
+                                        httpStatus = httpStatus,
+                                        fallbackAvailable = available,
+                                    )
+                                    val report = diagnosticBuffer.formatReport(
+                                        engine = PlayerEngineKind.Media3,
+                                        errorKind = kind,
+                                        errorCodeName = failure.errorCodeName,
+                                        httpStatus = httpStatus,
+                                        message = errorMessage,
+                                        providerId = resolvedEpisode.extensionProviderId,
+                                        sourceExpiresAtMs = resolvedEpisode.expiresAtMs,
+                                        canRefresh = resolvedEpisode.canRefresh,
+                                    )
+                                    media3Transport.updateError(
+                                        message = errorMessage,
+                                        errorKind = kind,
+                                        fallbackAvailable = available,
+                                        fallbackEligible = available,
+                                        diagnosticReport = report,
+                                    )
+                                }
+                            }
+                            return
+                        }
+                        val fallbackEligible = mpvAvailable && candidateFallback
                         if (fallbackEligible && request.enginePreference == PlayerEnginePreference.Auto) {
                             scope.launch(Dispatchers.Main) {
                                 if (media3Player === engine) switchEngine(PlayerEngineKind.LibMpv, true)
@@ -1115,9 +1198,10 @@ internal class PlaybackSession(
                 val subtitles = resolvedEpisode.externalSubtitles + listOfNotNull(resolvedEpisode.subtitle?.let {
                     ExternalPlaybackSubtitle(it, "en", "English", true)
                 })
+                val autoSelectAss = playbackPrefs.subtitleStyle.autoSelectAssSubtitles
                 val subtitleStarted = android.os.SystemClock.elapsedRealtime()
                 val batch = SubtitleProbes.resolve(
-                    subtitles, resolvedEpisode, preferText, textDisabled,
+                    subtitles, resolvedEpisode, preferText, textDisabled, autoSelectAss = autoSelectAss,
                 )
                 trace.span("media3-subtitle-prepare", subtitleStarted)
                 trace.increment("subtitle-probe-requests", batch.requests)
@@ -1142,6 +1226,7 @@ internal class PlaybackSession(
                     tracks = supportedTracks,
                     preferredLanguage = preferText,
                     textDisabled = textDisabled,
+                    autoSelectAss = autoSelectAss,
                 )
                 val subtitleConfigs = ArrayList<MediaItem.SubtitleConfiguration>(resolvedSubs.size)
                 resolvedSubs.forEachIndexed { idx, (track, resolution) ->

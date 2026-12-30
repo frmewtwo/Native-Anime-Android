@@ -41,31 +41,148 @@ internal enum class PlayerEngineKind(val label: String) {
     LibMpv("Spyou-MPV"),
 }
 
+internal enum class MpvAvailabilityState {
+    Unknown,
+    Probing,
+    Available,
+    Unavailable,
+}
+
+internal class SingleFlightAvailabilityProbe(
+    private val loader: () -> Boolean,
+) {
+    private val lock = Any()
+    private val stateFlow = kotlinx.coroutines.flow.MutableStateFlow(MpvAvailabilityState.Unknown)
+    val state: kotlinx.coroutines.flow.StateFlow<MpvAvailabilityState> = stateFlow
+
+    @Volatile
+    private var inFlight: kotlinx.coroutines.CompletableDeferred<Boolean>? = null
+
+    val isAvailable: Boolean
+        get() = stateFlow.value == MpvAvailabilityState.Available
+
+    suspend fun await(): Boolean {
+        when (stateFlow.value) {
+            MpvAvailabilityState.Available -> return true
+            MpvAvailabilityState.Unavailable -> return false
+            MpvAvailabilityState.Unknown, MpvAvailabilityState.Probing -> Unit
+        }
+        val (deferred, isLeader) = synchronized(lock) {
+            when (stateFlow.value) {
+                MpvAvailabilityState.Available -> return true
+                MpvAvailabilityState.Unavailable -> return false
+                else -> Unit
+            }
+            val current = inFlight
+            if (current != null) {
+                current to false
+            } else {
+                val created = kotlinx.coroutines.CompletableDeferred<Boolean>()
+                inFlight = created
+                stateFlow.value = MpvAvailabilityState.Probing
+                created to true
+            }
+        }
+        if (isLeader) {
+            return kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                executeAndComplete(deferred)
+            }
+        }
+        return deferred.await()
+    }
+
+    fun awaitBlocking(): Boolean {
+        when (stateFlow.value) {
+            MpvAvailabilityState.Available -> return true
+            MpvAvailabilityState.Unavailable -> return false
+            MpvAvailabilityState.Unknown, MpvAvailabilityState.Probing -> Unit
+        }
+        val (deferred, isLeader) = synchronized(lock) {
+            when (stateFlow.value) {
+                MpvAvailabilityState.Available -> return true
+                MpvAvailabilityState.Unavailable -> return false
+                else -> Unit
+            }
+            val current = inFlight
+            if (current != null) {
+                current to false
+            } else {
+                val created = kotlinx.coroutines.CompletableDeferred<Boolean>()
+                inFlight = created
+                stateFlow.value = MpvAvailabilityState.Probing
+                created to true
+            }
+        }
+        if (isLeader) {
+            return executeAndComplete(deferred)
+        }
+        return kotlinx.coroutines.runBlocking { deferred.await() }
+    }
+
+    private fun executeAndComplete(deferred: kotlinx.coroutines.CompletableDeferred<Boolean>): Boolean {
+        var result = false
+        try {
+            result = loader()
+        } finally {
+            synchronized(lock) {
+                stateFlow.value = if (result) {
+                    MpvAvailabilityState.Available
+                } else {
+                    MpvAvailabilityState.Unavailable
+                }
+                if (inFlight === deferred) inFlight = null
+            }
+            deferred.complete(result)
+        }
+        return result
+    }
+}
+
 /**
  * Lazy native probe for the upstream Spyou-MPV / mpv-android-lib backend (`is.xyz.mpv.MPV` + `libplayer.so`).
  *
  * Guarantees:
  * - Neither `libmpv.so` nor `libplayer.so` is loaded during app startup or ordinary Media3 playback.
- * - Calling [isAvailable] or [isUserSelectable] never throws [UnsatisfiedLinkError] into Compose or Media3.
+ * - [isAvailable] never blocks or triggers native loading on the main thread.
+ * - Concurrent calls to [probe] or [awaitAvailability] share the same single-flight probe and never
+ *   observe a premature Unavailable result before native loading and API verification finish.
  */
 internal object MpvEngineBridge {
     private const val TAG = "SpyouMpvBridge"
 
-    private val probed = AtomicBoolean(false)
+    private val singleFlight = SingleFlightAvailabilityProbe {
+        val libraryLoaded = try {
+            System.loadLibrary("mpv")
+            System.loadLibrary("player")
+            true
+        } catch (_: UnsatisfiedLinkError) {
+            logInfo("Spyou-MPV native libraries not packaged; staying on Media3.")
+            false
+        } catch (error: SecurityException) {
+            logWarn("Blocked loading Spyou-MPV native libraries", error)
+            false
+        }
+        if (libraryLoaded) {
+            try {
+                Class.forName("is.xyz.mpv.MPV")
+                true
+            } catch (_: ClassNotFoundException) {
+                logWarn("Spyou-MPV Kotlin binding class is.xyz.mpv.MPV missing.", null)
+                false
+            } catch (_: LinkageError) {
+                logWarn("Spyou-MPV linkage verification failed.", null)
+                false
+            }
+        } else {
+            false
+        }
+    }
 
-    @Volatile
-    private var loaded: Boolean = false
-
-    @Volatile
-    private var apiVerified: Boolean = false
+    val availabilityState: kotlinx.coroutines.flow.StateFlow<MpvAvailabilityState>
+        get() = singleFlight.state
 
     val isAvailable: Boolean
-        get() {
-            if (!probed.get()) {
-                probe()
-            }
-            return loaded && apiVerified
-        }
+        get() = singleFlight.isAvailable
 
     val isPlayable: Boolean
         get() = isAvailable
@@ -73,38 +190,9 @@ internal object MpvEngineBridge {
     val isUserSelectable: Boolean
         get() = isAvailable
 
-    fun probe(): Boolean {
-        if (probed.compareAndSet(false, true)) {
-            val libraryLoaded = try {
-                System.loadLibrary("mpv")
-                System.loadLibrary("player")
-                true
-            } catch (_: UnsatisfiedLinkError) {
-                logInfo("Spyou-MPV native libraries not packaged; staying on Media3.")
-                false
-            } catch (error: SecurityException) {
-                logWarn("Blocked loading Spyou-MPV native libraries", error)
-                false
-            }
-            val verified = if (libraryLoaded) {
-                try {
-                    Class.forName("is.xyz.mpv.MPV")
-                    true
-                } catch (_: ClassNotFoundException) {
-                    logWarn("Spyou-MPV Kotlin binding class is.xyz.mpv.MPV missing.", null)
-                    false
-                } catch (_: LinkageError) {
-                    logWarn("Spyou-MPV linkage verification failed.", null)
-                    false
-                }
-            } else {
-                false
-            }
-            loaded = libraryLoaded
-            apiVerified = verified
-        }
-        return loaded && apiVerified
-    }
+    suspend fun awaitAvailability(): Boolean = singleFlight.await()
+
+    fun probe(): Boolean = singleFlight.awaitBlocking()
 
     /**
      * Checks whether [uri] is eligible for the Spyou-MPV transport policy:
@@ -164,6 +252,23 @@ internal object MpvFallbackPolicy {
         path = uri.path,
         userInfo = uri.userInfo,
         bridgeAvailable = MpvEngineBridge.isAvailable,
+    )
+
+    internal fun shouldOfferFallbackForState(
+        currentEngine: PlayerEngineKind,
+        alreadyAttempted: Boolean,
+        errorCode: Int,
+        uri: Uri,
+        availabilityState: MpvAvailabilityState,
+    ): Boolean = shouldOfferFallbackForTarget(
+        currentEngine = currentEngine,
+        alreadyAttempted = alreadyAttempted,
+        errorCode = errorCode,
+        scheme = uri.scheme,
+        host = uri.host,
+        path = uri.path,
+        userInfo = uri.userInfo,
+        bridgeAvailable = availabilityState != MpvAvailabilityState.Unavailable,
     )
 
     internal fun isDecoderOrFormatError(errorCode: Int): Boolean = when (errorCode) {
@@ -365,7 +470,7 @@ internal class MpvPlayerTransport(
                 opt(instance, "sub-ass-force-margins", "no")
                 opt(instance, "sub-margin-y", "0")
                 opt(instance, "sub-margin-x", "24")
-                opt(instance, "sub-ass-override", "no")
+                opt(instance, "sub-ass-override", "force")
                 opt(instance, "idle", "yes")
                 opt(instance, "force-window", "no")
                 instance.addLogObserver(logObserver)
@@ -650,7 +755,7 @@ internal class MpvPlayerTransport(
         val subPos = resolveMpvSubPos(effectiveMargin)
         lastAppliedSubPos = subPos
         instance.setPropertyString("sub-pos", subPos.toString())
-        // Default overrideAssStyles=false keeps authored ASS styling intact when manually chosen.
+        // Default overrideAssStyles=true applies custom Subtitle Studio styling over authored ASS styles without disabling libass decoding.
         val assOverride = if (style.overrideAssStyles) "force" else "no"
         instance.setPropertyString("sub-ass-override", assOverride)
         instance.setPropertyString("secondary-sub-ass-override", assOverride)

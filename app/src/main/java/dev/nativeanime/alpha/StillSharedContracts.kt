@@ -205,7 +205,7 @@ internal data class SubtitleStyleConfig(
     val boxOpacity: Float = if (edge == SubtitleEdgePreset.BackgroundBox) 0.6f else 0f,
     val bottomMargin: Float = 0.06f,
     val autoPairForcedSigns: Boolean = false,
-    val overrideAssStyles: Boolean = false,
+    val overrideAssStyles: Boolean = true,
     val autoSelectAssSubtitles: Boolean = false,
     val delayMs: Int = 0,
 ) {
