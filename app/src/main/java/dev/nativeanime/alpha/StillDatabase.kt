@@ -382,6 +382,27 @@ internal class StillDatabase private constructor(context: Context) :
         }
     }
 
+    private val legacyMigrationLock = Any()
+    @Volatile private var legacyMigrationDone = false
+    private var appContextForMigration: Context? = null
+
+    fun scheduleLegacyMigration(context: Context) {
+        if (legacyMigrationDone) return
+        appContextForMigration = context.applicationContext
+        writeExecutor.execute { ensureLegacyMigrated() }
+    }
+
+    private fun ensureLegacyMigrated() {
+        if (legacyMigrationDone) return
+        val ctx = appContextForMigration ?: return
+        synchronized(legacyMigrationLock) {
+            if (legacyMigrationDone) return
+            migrateLegacyPreferences(ctx)
+            legacyMigrationDone = true
+            appContextForMigration = null
+        }
+    }
+
     fun migrateLegacyPreferences(context: Context) {
         val prefs = context.applicationContext.getSharedPreferences(LEGACY_PREFS, Context.MODE_PRIVATE)
         if (prefs.getBoolean(LEGACY_MIGRATED_KEY, false)) return
@@ -419,6 +440,7 @@ internal class StillDatabase private constructor(context: Context) :
 
     fun getPositionMs(episodeKey: String): Long {
         if (episodeKey.isBlank()) return 0L
+        ensureLegacyMigrated()
         return runCatching {
             readableDatabase.rawQuery(
                 "SELECT position_ms, duration_ms, completed FROM episode_progress WHERE episode_key = ? LIMIT 1",
@@ -526,6 +548,7 @@ internal class StillDatabase private constructor(context: Context) :
      * Synthetic QA fixtures and entries lacking a playable anime identity are excluded.
      */
     fun continueWatching(limit: Int = 12): List<EpisodeProgress> = runCatching {
+        ensureLegacyMigrated()
         val capped = limit.coerceIn(1, 50)
         val fetchLimit = (capped * 2).coerceAtMost(100)
         readableDatabase.rawQuery(
@@ -564,6 +587,7 @@ internal class StillDatabase private constructor(context: Context) :
 
     fun progressForAnime(animeId: Long): Map<String, EpisodeProgress> {
         if (animeId <= 0L) return emptyMap()
+        ensureLegacyMigrated()
         return runCatching {
             readableDatabase.rawQuery(
                 """
@@ -593,6 +617,7 @@ internal class StillDatabase private constructor(context: Context) :
 
     fun latestEpisodeForAnime(animeId: Long): EpisodeProgress? {
         if (animeId <= 0L) return null
+        ensureLegacyMigrated()
         return runCatching {
             readableDatabase.rawQuery(
                 """
@@ -639,6 +664,7 @@ internal class StillDatabase private constructor(context: Context) :
     }
 
     fun getViewingHistory(limit: Int = 100): List<EpisodeProgress> = runCatching {
+        ensureLegacyMigrated()
         val capped = limit.coerceIn(1, 500)
         readableDatabase.rawQuery(
             """
@@ -868,7 +894,7 @@ internal class StillDatabase private constructor(context: Context) :
         fun get(context: Context): StillDatabase =
             instance ?: synchronized(this) {
                 instance ?: StillDatabase(context.applicationContext).also { db ->
-                    db.migrateLegacyPreferences(context.applicationContext)
+                    db.scheduleLegacyMigration(context.applicationContext)
                     instance = db
                 }
             }

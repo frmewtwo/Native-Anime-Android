@@ -17,12 +17,21 @@ internal class StillPreferencesStore internal constructor(
     private val appearancePrefs: SharedPreferences,
     private val playbackPrefs: SharedPreferences,
     private val legacyAppearancePrefs: SharedPreferences? = null,
+    loadSynchronously: Boolean = true,
 ) {
-    private val themeConfigFlow: MutableStateFlow<StillThemeConfig>
-    val themeConfig: StateFlow<StillThemeConfig>
+    private val initLock = Any()
+    @Volatile private var loaded = false
+    @Volatile private var themeModifiedBeforeLoad = false
+    @Volatile private var playbackModifiedBeforeLoad = false
 
-    private val playbackPreferencesFlow: MutableStateFlow<StillPlaybackPreferences>
-    val playbackPreferences: StateFlow<StillPlaybackPreferences>
+    private val initializedFlow = MutableStateFlow(false)
+    val initialized: StateFlow<Boolean> = initializedFlow.asStateFlow()
+
+    private val themeConfigFlow = MutableStateFlow(StillThemeConfig())
+    val themeConfig: StateFlow<StillThemeConfig> = themeConfigFlow.asStateFlow()
+
+    private val playbackPreferencesFlow = MutableStateFlow(StillPlaybackPreferences())
+    val playbackPreferences: StateFlow<StillPlaybackPreferences> = playbackPreferencesFlow.asStateFlow()
 
     private val cacheClearEpochFlow = MutableStateFlow(0L)
     val cacheClearEpoch: StateFlow<Long> = cacheClearEpochFlow.asStateFlow()
@@ -44,16 +53,41 @@ internal class StillPreferencesStore internal constructor(
     }
 
     init {
-        migrateLegacyAppearanceIfNeeded()
-        migrateLegacyPlaybackIfNeeded()
-        themeConfigFlow = MutableStateFlow(readThemeConfig())
-        themeConfig = themeConfigFlow.asStateFlow()
-        playbackPreferencesFlow = MutableStateFlow(readPlaybackPreferences())
-        playbackPreferences = playbackPreferencesFlow.asStateFlow()
+        if (loadSynchronously) {
+            initializeNow()
+        } else {
+            startAsyncInitialization()
+        }
+    }
 
-        appearancePrefs.registerOnSharedPreferenceChangeListener(prefChangeListener)
-        playbackPrefs.registerOnSharedPreferenceChangeListener(prefChangeListener)
-        legacyAppearancePrefs?.registerOnSharedPreferenceChangeListener(prefChangeListener)
+    private fun startAsyncInitialization() {
+        initExecutor.execute {
+            initializeNow()
+        }
+    }
+
+    private fun initializeNow() {
+        synchronized(initLock) {
+            if (loaded) return
+            try {
+                migrateLegacyAppearanceIfNeeded()
+                migrateLegacyPlaybackIfNeeded()
+                val readTheme = readThemeConfig()
+                val readPlayback = readPlaybackPreferences()
+                if (!themeModifiedBeforeLoad) {
+                    themeConfigFlow.value = readTheme
+                }
+                if (!playbackModifiedBeforeLoad) {
+                    playbackPreferencesFlow.value = readPlayback
+                }
+                appearancePrefs.registerOnSharedPreferenceChangeListener(prefChangeListener)
+                playbackPrefs.registerOnSharedPreferenceChangeListener(prefChangeListener)
+                legacyAppearancePrefs?.registerOnSharedPreferenceChangeListener(prefChangeListener)
+            } finally {
+                loaded = true
+                initializedFlow.value = true
+            }
+        }
     }
 
     fun setThemeMode(mode: StillThemeMode) = updateThemeConfig { it.copy(mode = mode) }
@@ -95,12 +129,14 @@ internal class StillPreferencesStore internal constructor(
         updatePlaybackPreferences { it.copy(playerInfoBadges = prefs) }
 
     fun updateThemeConfig(transform: (StillThemeConfig) -> StillThemeConfig) {
+        themeModifiedBeforeLoad = true
         val current = themeConfigFlow.value
         val next = normalizeThemeConfig(transform(current))
         saveThemeConfig(next, syncLegacy = true)
     }
 
     fun resetAppearanceToDefaults() {
+        themeModifiedBeforeLoad = true
         val defaults = StillThemeConfig()
         saveThemeConfig(defaults, syncLegacy = true)
     }
@@ -165,11 +201,13 @@ internal class StillPreferencesStore internal constructor(
         updatePlaybackPreferences { it.copy(subtitleStyle = style.sanitized()) }
 
     fun updatePlaybackPreferences(transform: (StillPlaybackPreferences) -> StillPlaybackPreferences) {
+        playbackModifiedBeforeLoad = true
         val next = normalizePlaybackPreferences(transform(playbackPreferencesFlow.value))
         savePlaybackPreferences(next)
     }
 
     fun resetPlaybackToDefaults() {
+        playbackModifiedBeforeLoad = true
         savePlaybackPreferences(StillPlaybackPreferences())
     }
 
@@ -473,8 +511,19 @@ internal class StillPreferencesStore internal constructor(
         private val VALID_SEEK_INTERVALS = setOf(5, 10, 15, 30)
         private val VALID_AUTO_HIDE = setOf(2, 3, 5, 0)
 
+        private val initExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { task ->
+            Thread(task, "still-prefs-init").apply { isDaemon = true }
+        }
+
         @Volatile
         private var instance: StillPreferencesStore? = null
+
+        val isReady: Boolean
+            get() = instance?.initialized?.value == true
+
+        fun warmAsync(context: Context) {
+            get(context)
+        }
 
         fun get(context: Context): StillPreferencesStore =
             instance ?: synchronized(this) {
@@ -484,6 +533,7 @@ internal class StillPreferencesStore internal constructor(
                         appearancePrefs = app.getSharedPreferences(APPEARANCE_PREFS, Context.MODE_PRIVATE),
                         playbackPrefs = app.getSharedPreferences(PLAYBACK_PREFS, Context.MODE_PRIVATE),
                         legacyAppearancePrefs = app.getSharedPreferences(LEGACY_APPEARANCE_PREFS, Context.MODE_PRIVATE),
+                        loadSynchronously = false,
                     ).also { instance = it }
                 }
             }
@@ -492,10 +542,12 @@ internal class StillPreferencesStore internal constructor(
             appearancePrefs: SharedPreferences,
             playbackPrefs: SharedPreferences,
             legacyAppearancePrefs: SharedPreferences? = null,
+            loadSynchronously: Boolean = true,
         ): StillPreferencesStore = StillPreferencesStore(
             appearancePrefs = appearancePrefs,
             playbackPrefs = playbackPrefs,
             legacyAppearancePrefs = legacyAppearancePrefs,
+            loadSynchronously = loadSynchronously,
         )
 
         fun normalizeThemeConfig(config: StillThemeConfig): StillThemeConfig = config.copy(

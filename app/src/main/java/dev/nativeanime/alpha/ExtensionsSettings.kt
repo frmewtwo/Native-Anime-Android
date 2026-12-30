@@ -49,12 +49,13 @@ internal fun ExtensionsSheetContent(highlightedKey: String?) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    val repositories by StillExtensionController.repositories.collectAsState()
-    val installed by StillExtensionController.installed.collectAsState()
-    val availableEntries by StillExtensionController.availableEntries.collectAsState()
-    val poolStats by StillExtensionController.poolStats.collectAsState()
-    val statusMsg by StillExtensionController.statusMessage.collectAsState()
-    val errorMsg by StillExtensionController.errorMessage.collectAsState()
+    val uiState by StillExtensionController.uiState.collectAsState()
+    val repositories = uiState.repositories
+    val installed = uiState.installed
+    val availableEntries = uiState.availableEntries
+    val poolStats = uiState.poolStats
+    val statusMsg = uiState.statusMessage
+    val errorMsg = uiState.errorMessage
 
     var selectedTab by remember { mutableStateOf(0) } // 0=Installed, 1=Available, 2=Repositories
     var showDiagnostics by remember { mutableStateOf(false) }
@@ -67,7 +68,7 @@ internal fun ExtensionsSheetContent(highlightedKey: String?) {
     var pendingRemoveExt by remember { mutableStateOf<Pair<String, String>?>(null) }
 
     val notInstalled = remember(availableEntries, installed) {
-        val ids = installed.map { it.id }.toSet()
+        val ids = installed.mapTo(HashSet(installed.size)) { it.id }
         availableEntries.filter { it.id !in ids }
     }
 
@@ -78,15 +79,15 @@ internal fun ExtensionsSheetContent(highlightedKey: String?) {
     if (errorMsg != null) {
         StillStatusCard(
             title = "Extension error",
-            subtitle = errorMsg.orEmpty(),
+            subtitle = errorMsg,
             actionLabel = "Dismiss",
             onAction = { StillExtensionController.clearNotices() },
             isError = true,
         )
     } else if (statusMsg != null) {
         StillStatusCard(
-            title = statusMsg.orEmpty(),
-            subtitle = "SDK v${StillExtensionController.sdkVersion()}",
+            title = statusMsg,
+            subtitle = "SDK v${uiState.sdkVersion}",
             actionLabel = "OK",
             onAction = { StillExtensionController.clearNotices() },
         )
@@ -174,17 +175,21 @@ internal fun ExtensionsSheetContent(highlightedKey: String?) {
                                 scope.launch { StillExtensionController.resetProviderHealth(context, item.id) }
                             },
                             onMoveUp = {
-                                val prev = installed[index - 1]
+                                val reordered = installed.map { it.id }.toMutableList().apply {
+                                    val moved = removeAt(index)
+                                    add(index - 1, moved)
+                                }
                                 scope.launch {
-                                    StillExtensionController.updatePriority(context, item.id, prev.priority)
-                                    StillExtensionController.updatePriority(context, prev.id, item.priority)
+                                    StillExtensionController.reorderPriorities(context, reordered)
                                 }
                             },
                             onMoveDown = {
-                                val next = installed[index + 1]
+                                val reordered = installed.map { it.id }.toMutableList().apply {
+                                    val moved = removeAt(index)
+                                    add(index + 1, moved)
+                                }
                                 scope.launch {
-                                    StillExtensionController.updatePriority(context, item.id, next.priority)
-                                    StillExtensionController.updatePriority(context, next.id, item.priority)
+                                    StillExtensionController.reorderPriorities(context, reordered)
                                 }
                             },
                             onRollback = {
@@ -409,7 +414,7 @@ internal fun ExtensionsSheetContent(highlightedKey: String?) {
             ) {
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     BasicText(
-                        "QuickJS-NG · SDK v${StillExtensionController.sdkVersion()}",
+                        "QuickJS-NG · SDK v${uiState.sdkVersion}",
                         style = TextStyle(color = palette.ink, fontSize = 12.5.sp, fontWeight = FontWeight.Medium),
                     )
                     BasicText(

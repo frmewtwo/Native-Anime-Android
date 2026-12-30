@@ -64,6 +64,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         val splashScreen = installSplashScreen()
+        StillPreferencesStore.warmAsync(this)
+        splashScreen.setKeepOnScreenCondition { !StillPreferencesStore.isReady }
         super.onCreate(savedInstanceState)
 
         val animationsEnabled = systemAnimationsEnabled(this)

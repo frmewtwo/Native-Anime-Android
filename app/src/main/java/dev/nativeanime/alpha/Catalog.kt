@@ -336,8 +336,8 @@ internal fun CatalogApp(playback: PlaybackSessionModel) {
         homeLoading = false
     }
 
-    LaunchedEffect(catalogReady, home != null, homeRetry) {
-        if (!catalogReady || home == null) return@LaunchedEffect
+    LaunchedEffect(catalogReady, homeRetry) {
+        if (!catalogReady) return@LaunchedEffect
         homeExtraLoading = true
         val fetched = catalogCall { loadDiscoveryExtra() }
         if (fetched != null) homeExtra = fetched
@@ -857,6 +857,30 @@ private fun HomeScreen(
         val pool = home?.trending?.media.orEmpty().ifEmpty { home?.seasonal?.media.orEmpty() }
         pool.distinctBy { it.id }.take(5)
     }
+    val trendingList = remember(home) {
+        home?.trending?.media.orEmpty().distinctBy { it.id }
+    }
+    val trendingIds = remember(trendingList) {
+        trendingList.mapTo(HashSet()) { it.id }
+    }
+    val seasonalList = remember(home) {
+        home?.seasonal?.media.orEmpty().distinctBy { it.id }
+    }
+    val recentList = remember(homeExtra) {
+        homeExtra?.recentlyReleased?.media.orEmpty().distinctBy { it.id }
+    }
+    val popularList = remember(homeExtra, trendingIds) {
+        homeExtra?.popular?.media.orEmpty().distinctBy { it.id }.filterNot { it.id in trendingIds }
+    }
+    val upcomingList = remember(homeExtra) {
+        homeExtra?.upcoming?.media.orEmpty().distinctBy { it.id }
+    }
+    val topRatedList = remember(homeExtra) {
+        homeExtra?.topRated?.media.orEmpty().distinctBy { it.id }
+    }
+    val moviesList = remember(homeExtra) {
+        homeExtra?.movies?.media.orEmpty().distinctBy { it.id }
+    }
 
     HintDuringScroll(state)
     Box(Modifier.fillMaxSize().background(palette.background)) {
@@ -904,45 +928,39 @@ private fun HomeScreen(
                     item("skeleton-seasonal", contentType = "skeleton") { ShelfSkeleton("This Season") }
                 }
             } else {
-                val trendingIds = home.trending.media.mapTo(HashSet()) { it.id }
                 item("trending", contentType = "shelf") {
-                    Shelf("Trending Now", home.trending.media.distinctBy { it.id }, posters, open)
+                    Shelf("Trending Now", trendingList, posters, open)
                 }
                 item("seasonal", contentType = "shelf") {
-                    Shelf("This Season", home.seasonal.media.distinctBy { it.id }, posters, open)
+                    Shelf("This Season", seasonalList, posters, open)
                 }
                 if (homeExtra == null && extraLoading) {
                     item("skeleton-recent", contentType = "skeleton") { ShelfSkeleton("Recently Released") }
                     item("skeleton-popular", contentType = "skeleton") { ShelfSkeleton("Popular Anime") }
                 } else if (homeExtra != null) {
-                    val recent = homeExtra.recentlyReleased.media.distinctBy { it.id }
-                    if (recent.isNotEmpty()) {
+                    if (recentList.isNotEmpty()) {
                         item("recently-released", contentType = "shelf") {
-                            Shelf("Recently Released", recent, posters, open)
+                            Shelf("Recently Released", recentList, posters, open)
                         }
                     }
-                    val popular = homeExtra.popular.media.distinctBy { it.id }.filterNot { it.id in trendingIds }
-                    if (popular.isNotEmpty()) {
+                    if (popularList.isNotEmpty()) {
                         item("popular", contentType = "shelf") {
-                            Shelf("Popular Anime", popular, posters, open)
+                            Shelf("Popular Anime", popularList, posters, open)
                         }
                     }
-                    val upcoming = homeExtra.upcoming.media.distinctBy { it.id }
-                    if (upcoming.isNotEmpty()) {
+                    if (upcomingList.isNotEmpty()) {
                         item("upcoming", contentType = "shelf") {
-                            Shelf("Upcoming Anime", upcoming, posters, open)
+                            Shelf("Upcoming Anime", upcomingList, posters, open)
                         }
                     }
-                    val topRated = homeExtra.topRated.media.distinctBy { it.id }
-                    if (topRated.isNotEmpty()) {
+                    if (topRatedList.isNotEmpty()) {
                         item("top-rated", contentType = "shelf") {
-                            Shelf("Top Rated", topRated, posters, open)
+                            Shelf("Top Rated", topRatedList, posters, open)
                         }
                     }
-                    val movies = homeExtra.movies.media.distinctBy { it.id }
-                    if (movies.isNotEmpty()) {
+                    if (moviesList.isNotEmpty()) {
                         item("movies", contentType = "shelf") {
-                            Shelf("Anime Movies", movies, posters, open)
+                            Shelf("Anime Movies", moviesList, posters, open)
                         }
                     }
                 }
@@ -1428,19 +1446,25 @@ private fun ContinueWatchingShelf(
             contentPadding = PaddingValues(horizontal = 16.dp),
         ) {
             items(items, key = { it.animeId?.let { id -> "cw-$id" } ?: it.episodeKey }, contentType = { "continue" }) { entry ->
-                val progress = if (entry.durationMs > 0L) {
-                    (entry.positionMs.toFloat() / entry.durationMs.toFloat()).coerceIn(0f, 1f)
-                } else {
-                    0f
+                val progress = remember(entry.positionMs, entry.durationMs) {
+                    if (entry.durationMs > 0L) {
+                        (entry.positionMs.toFloat() / entry.durationMs.toFloat()).coerceIn(0f, 1f)
+                    } else {
+                        0f
+                    }
                 }
-                val episodeNum = entry.animeId?.let { parseEpisodeNumber(entry.episodeKey, it) }
-                val timeLabel = if (entry.durationMs > 0L) {
-                    val left = formatPlayerTime((entry.durationMs - entry.positionMs).coerceAtLeast(0L))
-                    "$left left"
-                } else {
-                    "Resume from ${formatPlayerTime(entry.positionMs)}"
+                val episodeNum = remember(entry.animeId, entry.episodeKey) {
+                    entry.animeId?.let { parseEpisodeNumber(entry.episodeKey, it) }
                 }
-                val sub = if (episodeNum != null) "E$episodeNum · $timeLabel" else timeLabel
+                val sub = remember(episodeNum, entry.positionMs, entry.durationMs) {
+                    val timeLabel = if (entry.durationMs > 0L) {
+                        val left = formatPlayerTime((entry.durationMs - entry.positionMs).coerceAtLeast(0L))
+                        "$left left"
+                    } else {
+                        "Resume from ${formatPlayerTime(entry.positionMs)}"
+                    }
+                    if (episodeNum != null) "E$episodeNum · $timeLabel" else timeLabel
+                }
                 val cachedEntry = remember(entry.animeId) { entry.animeId?.let(SeriesArtCache::get) }
                 var artEntry by remember(entry.animeId) { mutableStateOf(cachedEntry) }
                 LaunchedEffect(entry.animeId) {
@@ -1715,10 +1739,12 @@ private fun WatchlistShelf(
                             ),
                         )
                     }
-                    val meta = listOfNotNull(
-                        item.year?.toString(),
-                        item.format?.replace('_', ' '),
-                    ).joinToString(" · ")
+                    val meta = remember(item.year, item.format) {
+                        listOfNotNull(
+                            item.year?.toString(),
+                            item.format?.replace('_', ' '),
+                        ).joinToString(" · ")
+                    }
                     if (meta.isNotEmpty()) Label(meta, size = 12, muted = true, maxLines = 1)
                 }
             }
@@ -1840,13 +1866,16 @@ private fun Shelf(
                         if (portraitMode) {
                             val portraitArt = coverUrl ?: bannerUrl
                             if (portraitArt != null) {
-                                AsyncImage(
-                                    model = ImageRequest.Builder(context)
+                                val req = remember(context, portraitArt, cardWidthPx, cardHeightPx) {
+                                    ImageRequest.Builder(context)
                                         .data(portraitArt)
                                         .size(cardWidthPx, cardHeightPx)
                                         .memoryCacheKey(portraitArt)
                                         .diskCacheKey(portraitArt)
-                                        .build(),
+                                        .build()
+                                }
+                                AsyncImage(
+                                    model = req,
                                     contentDescription = null,
                                     contentScale = ContentScale.Crop,
                                     alignment = Alignment.TopCenter,
@@ -1856,19 +1885,30 @@ private fun Shelf(
                                 TonalPlateMonogram(anime.title.display(), Modifier.matchParentSize())
                             }
                         } else if (bannerUrl != null) {
-                            AsyncImage(
-                                model = ImageRequest.Builder(context)
+                            val req = remember(context, bannerUrl, cardWidthPx, cardHeightPx) {
+                                ImageRequest.Builder(context)
                                     .data(bannerUrl)
                                     .size(cardWidthPx, cardHeightPx)
                                     .memoryCacheKey(bannerUrl)
                                     .diskCacheKey(bannerUrl)
-                                    .build(),
+                                    .build()
+                            }
+                            AsyncImage(
+                                model = req,
                                 contentDescription = null,
                                 contentScale = ContentScale.Crop,
                                 alignment = Alignment.Center,
                                 modifier = Modifier.matchParentSize(),
                             )
                         } else if (coverUrl != null) {
+                            val req = remember(context, coverUrl, cardWidthPx, cardHeightPx) {
+                                ImageRequest.Builder(context)
+                                    .data(coverUrl)
+                                    .size(cardWidthPx, cardHeightPx)
+                                    .memoryCacheKey(coverUrl)
+                                    .diskCacheKey(coverUrl)
+                                    .build()
+                            }
                             // Flat tonal plate with subtle gradient + uncropped official cover (no darkened duplicate poster).
                             Box(
                                 Modifier
@@ -1881,12 +1921,7 @@ private fun Shelf(
                                     ),
                             )
                             AsyncImage(
-                                model = ImageRequest.Builder(context)
-                                    .data(coverUrl)
-                                    .size(cardWidthPx, cardHeightPx)
-                                    .memoryCacheKey(coverUrl)
-                                    .diskCacheKey(coverUrl)
-                                    .build(),
+                                model = req,
                                 contentDescription = null,
                                 contentScale = ContentScale.Fit,
                                 alignment = Alignment.Center,
@@ -1941,10 +1976,12 @@ private fun Shelf(
                             letterSpacing = (-0.675).sp,
                         ),
                     )
-                    val meta = listOfNotNull(
-                        anime.seasonYear?.toString(),
-                        anime.genres.firstOrNull()?.takeIf(String::isNotBlank),
-                    ).joinToString(" · ")
+                    val meta = remember(anime.seasonYear, anime.genres) {
+                        listOfNotNull(
+                            anime.seasonYear?.toString(),
+                            anime.genres.firstOrNull()?.takeIf(String::isNotBlank),
+                        ).joinToString(" · ")
+                    }
                     if (meta.isNotEmpty()) Label(meta, size = 12, muted = true, maxLines = 1)
                 }
             }
@@ -2800,8 +2837,18 @@ private fun DetailsScreen(
         latestResume?.let { parseEpisodeNumber(it.episodeKey, id.toLong()) }
     }
     val episodeImages = remember(artwork) { artwork?.episodes.orEmpty().associate { it.number to it.url } }
-    val synopsis = remember(anime.description) {
-        anime.description?.let { Html.fromHtml(it, Html.FROM_HTML_MODE_LEGACY).toString().trim() }
+    var synopsis by remember(anime.description) {
+        val raw = anime.description
+        mutableStateOf(
+            if (raw != null && '<' !in raw && '&' !in raw) raw.trim() else null,
+        )
+    }
+    LaunchedEffect(anime.description) {
+        val raw = anime.description ?: return@LaunchedEffect
+        if ('<' !in raw && '&' !in raw) return@LaunchedEffect
+        synopsis = withContext(Dispatchers.Default) {
+            Html.fromHtml(raw, Html.FROM_HTML_MODE_LEGACY).toString().trim()
+        }
     }
 
     val playableEpisodes = remember(anime, availability) {
@@ -3031,7 +3078,8 @@ private fun DetailsScreen(
                         }
                     }
 
-                    if (!synopsis.isNullOrBlank()) {
+                    val synopsisText = synopsis
+                    if (!synopsisText.isNullOrBlank()) {
                         item("synopsis", contentType = "synopsis") {
                             Column(
                                 Modifier
@@ -3042,7 +3090,7 @@ private fun DetailsScreen(
                                 horizontalAlignment = Alignment.Start,
                             ) {
                                 BasicText(
-                                    text = synopsis,
+                                    text = synopsisText,
                                     style = TextStyle(
                                         color = palette.ink.copy(alpha = 0.90f),
                                         fontSize = 14.5.sp,
@@ -3051,7 +3099,7 @@ private fun DetailsScreen(
                                     maxLines = if (expanded) Int.MAX_VALUE else 5,
                                     overflow = TextOverflow.Ellipsis,
                                 )
-                                if (synopsis.length > 200 || expanded) {
+                                if (synopsisText.length > 200 || expanded) {
                                     StillChip(
                                         label = if (expanded) "Show less" else "Read more",
                                         selected = false,

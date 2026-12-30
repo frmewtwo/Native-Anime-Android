@@ -294,15 +294,18 @@ internal fun EpisodeBrowserRow(
     val context = LocalContext.current
     val interaction = remember { MutableInteractionSource() }
 
-    val progressFraction = if (item.durationMs > 0L && item.positionMs > 0L && !item.completed) {
-        (item.positionMs.toFloat() / item.durationMs.toFloat()).coerceIn(0f, 1f)
-    } else {
-        0f
+    val progressFraction = remember(item.durationMs, item.positionMs, item.completed) {
+        if (item.durationMs > 0L && item.positionMs > 0L && !item.completed) {
+            (item.positionMs.toFloat() / item.durationMs.toFloat()).coerceIn(0f, 1f)
+        } else {
+            0f
+        }
     }
 
     var thumbFailed by remember(item.thumbnailUrl) { mutableStateOf(false) }
-    val validThumbUrl = item.thumbnailUrl
-        ?.takeIf { !thumbFailed && it.startsWith("https://") }
+    val validThumbUrl = remember(item.thumbnailUrl, thumbFailed) {
+        item.thumbnailUrl?.takeIf { !thumbFailed && it.startsWith("https://") }
+    }
 
     val containerColor = when {
         item.isCurrent -> lerp(palette.surfaceHigh, palette.accent, 0.14f)
@@ -310,28 +313,29 @@ internal fun EpisodeBrowserRow(
         else -> palette.surfaceHigh
     }
 
-    val statusText = when {
-        item.isCurrent -> "Now playing"
-        item.completed -> "Watched"
-        item.durationMs > 0L && item.positionMs > 0L -> {
-            val left = formatPlayerTime((item.durationMs - item.positionMs).coerceAtLeast(0L))
-            "Resume ${formatPlayerTime(item.positionMs)} · $left left"
+    val secondaryLine = remember(item.isCurrent, item.completed, item.durationMs, item.positionMs, item.releaseLabel) {
+        val statusText = when {
+            item.isCurrent -> "Now playing"
+            item.completed -> "Watched"
+            item.durationMs > 0L && item.positionMs > 0L -> {
+                val left = formatPlayerTime((item.durationMs - item.positionMs).coerceAtLeast(0L))
+                "Resume ${formatPlayerTime(item.positionMs)} · $left left"
+            }
+            item.positionMs > 0L -> "Resume ${formatPlayerTime(item.positionMs)}"
+            else -> null
         }
-        item.positionMs > 0L -> "Resume ${formatPlayerTime(item.positionMs)}"
-        else -> null
+        val durationLabel = item.durationMs.takeIf { it > 0L }?.let(::formatPlayerTime)
+        val releaseLabel = item.releaseLabel?.takeIf { it.isNotBlank() }
+        listOfNotNull(
+            statusText,
+            if (statusText == null || item.isCurrent || item.completed) durationLabel else null,
+            releaseLabel,
+        ).joinToString(" · ")
     }
-    val durationLabel = item.durationMs.takeIf { it > 0L }?.let(::formatPlayerTime)
-    val releaseLabel = item.releaseLabel?.takeIf { it.isNotBlank() }
-
-    val secondaryLine = listOfNotNull(
-        statusText,
-        if (statusText == null || item.isCurrent || item.completed) durationLabel else null,
-        releaseLabel,
-    ).joinToString(" · ")
 
     val pressed by interaction.collectIsPressedAsState()
     val rowShape = stillGroupedItemShape(groupIndex, groupSize, pressed)
-    val episodeBadge = "EP ${item.number.toString().padStart(2, '0')}"
+    val episodeBadge = remember(item.number) { "EP ${item.number.toString().padStart(2, '0')}" }
     val clickModifier = if (onLongPress != null) {
         Modifier.combinedClickable(
             interactionSource = interaction,
@@ -372,6 +376,14 @@ internal fun EpisodeBrowserRow(
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             if (validThumbUrl != null) {
+                val thumbRequest = remember(context, validThumbUrl) {
+                    ImageRequest.Builder(context)
+                        .data(validThumbUrl)
+                        .memoryCacheKey(validThumbUrl)
+                        .diskCacheKey(validThumbUrl)
+                        .crossfade(160)
+                        .build()
+                }
                 Box(
                     Modifier
                         .width(116.dp)
@@ -380,12 +392,7 @@ internal fun EpisodeBrowserRow(
                         .background(palette.surfaceHighest),
                 ) {
                     AsyncImage(
-                        model = ImageRequest.Builder(context)
-                            .data(validThumbUrl)
-                            .memoryCacheKey(validThumbUrl)
-                            .diskCacheKey(validThumbUrl)
-                            .crossfade(160)
-                            .build(),
+                        model = thumbRequest,
                         contentDescription = null,
                         modifier = Modifier.matchParentSize(),
                         contentScale = ContentScale.Crop,

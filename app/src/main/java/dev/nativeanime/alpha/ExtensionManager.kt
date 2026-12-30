@@ -30,6 +30,7 @@ import uniffi.native_anime_core.ExtensionDeviceConfig
 import uniffi.native_anime_core.ExtensionException
 import uniffi.native_anime_core.ExtensionLifecycleState
 import uniffi.native_anime_core.ExtensionManifest
+import uniffi.native_anime_core.ExtensionStateSnapshot
 import uniffi.native_anime_core.ExtensionTrustState
 import uniffi.native_anime_core.InstalledExtensionRecord
 import uniffi.native_anime_core.PlaybackSource
@@ -48,18 +49,16 @@ import uniffi.native_anime_core.configureExtensions
 import uniffi.native_anime_core.discoverExtensionSources
 import uniffi.native_anime_core.discoverExtensionSourcesProgressively
 import uniffi.native_anime_core.extensionSdkVersion
-import uniffi.native_anime_core.getExtensionPoolStats
 import uniffi.native_anime_core.getExtensionRegistryGeneration
+import uniffi.native_anime_core.getExtensionStateSnapshot
 import uniffi.native_anime_core.installExtensionFromRepository
-import uniffi.native_anime_core.listAvailableExtensionEntries
-import uniffi.native_anime_core.listAvailableExtensions
-import uniffi.native_anime_core.listExtensionRepositories
 import uniffi.native_anime_core.listInstalledExtensions
 import uniffi.native_anime_core.notifyExtensionMemoryPressure
 import uniffi.native_anime_core.pinExtensionMatch
 import uniffi.native_anime_core.refreshExtensionRepository
 import uniffi.native_anime_core.removeExtensionRepository
 import uniffi.native_anime_core.removeInstalledExtension
+import uniffi.native_anime_core.reorderExtensionPriorities
 import uniffi.native_anime_core.resetExtensionProviderHealth
 import uniffi.native_anime_core.rollbackInstalledExtension
 import uniffi.native_anime_core.searchExtensionCandidates
@@ -146,6 +145,18 @@ internal data class ExtensionPoolUiStats(
     val warmRuntimes: Int = 0,
     val queuedTasks: Int = 0,
     val throttledForPlayback: Boolean = false,
+)
+
+@Immutable
+internal data class ExtensionUiSnapshot(
+    val sdkVersion: String = "1.0.0",
+    val registryGeneration: Long = -1L,
+    val repositories: List<ExtensionRepoUiItem> = emptyList(),
+    val installed: List<ExtensionInstalledUiItem> = emptyList(),
+    val availableEntries: List<ExtensionAvailableUiItem> = emptyList(),
+    val poolStats: ExtensionPoolUiStats = ExtensionPoolUiStats(),
+    val statusMessage: String? = null,
+    val errorMessage: String? = null,
 )
 
 /**
@@ -320,31 +331,26 @@ internal object StillExtensionController {
     @Volatile
     private var initialized = false
 
-    private val _repositories = MutableStateFlow<List<ExtensionRepoUiItem>>(emptyList())
-    val repositories: StateFlow<List<ExtensionRepoUiItem>> = _repositories.asStateFlow()
+    private val _uiState = MutableStateFlow(ExtensionUiSnapshot())
+    val uiState: StateFlow<ExtensionUiSnapshot> = _uiState.asStateFlow()
 
-    private val _installed = MutableStateFlow<List<ExtensionInstalledUiItem>>(emptyList())
-    val installed: StateFlow<List<ExtensionInstalledUiItem>> = _installed.asStateFlow()
+    @Volatile
+    private var cachedSdkVersion: String? = null
 
-    private val _available = MutableStateFlow<List<ExtensionManifest>>(emptyList())
-    val available: StateFlow<List<ExtensionManifest>> = _available.asStateFlow()
-
-    private val _availableEntries = MutableStateFlow<List<ExtensionAvailableUiItem>>(emptyList())
-    val availableEntries: StateFlow<List<ExtensionAvailableUiItem>> = _availableEntries.asStateFlow()
-
-    private val _poolStats = MutableStateFlow(ExtensionPoolUiStats())
-    val poolStats: StateFlow<ExtensionPoolUiStats> = _poolStats.asStateFlow()
-
-    private val _statusMessage = MutableStateFlow<String?>(null)
-    val statusMessage: StateFlow<String?> = _statusMessage.asStateFlow()
-
-    private val _errorMessage = MutableStateFlow<String?>(null)
-    val errorMessage: StateFlow<String?> = _errorMessage.asStateFlow()
+    @Volatile
+    private var lastInitError: String? = null
 
     @Volatile
     private var lastRegistryGeneration: Long = -1L
 
-    fun sdkVersion(): String = runCatching { extensionSdkVersion() }.getOrDefault("1.0.0")
+    fun sdkVersion(): String = cachedSdkVersion ?: "1.0.0"
+
+    private fun updateNotices(statusMessage: String? = _uiState.value.statusMessage, errorMessage: String? = _uiState.value.errorMessage) {
+        _uiState.value = _uiState.value.copy(
+            statusMessage = statusMessage,
+            errorMessage = errorMessage,
+        )
+    }
 
     private val lifecycleScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
     private val initialization = StartupSingleFlight(lifecycleScope)
@@ -359,7 +365,7 @@ internal object StillExtensionController {
         initialization.await {
             val trace = StartupLatency.begin()
             val started = android.os.SystemClock.elapsedRealtime()
-            runCatching {
+            try {
                 configureExtensions(File(app.filesDir, "extensions-v1").absolutePath,
                     File(app.cacheDir, "extensions-cache-v1").absolutePath)
                 val am = app.getSystemService(ActivityManager::class.java)
@@ -370,12 +376,20 @@ internal object StillExtensionController {
                     cpuCores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1).toUInt(),
                     isLowRamDevice = am?.isLowRamDevice == true,
                 ))
+                cachedSdkVersion = runCatching { extensionSdkVersion() }.getOrDefault("1.0.0")
+                lastInitError = null
                 initialized = true
                 if (startupMemoryPressure > 0) notifyExtensionMemoryPressure(startupMemoryPressure.toUInt())
                 if (startupThermalSevere) uniffi.native_anime_core.setExtensionThermalSevere(true)
                 trace.span("extension-native-initialize", started)
                 true
-            }.getOrDefault(false)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                lastInitError = ExtensionSourcePolicy.formatExtensionError(error)
+                android.util.Log.w("StillExtensions", "Extension runtime initialization failed", error)
+                false
+            }
         }
     }
 
@@ -437,23 +451,30 @@ internal object StillExtensionController {
     suspend fun refreshState(context: Context) = withContext(Dispatchers.IO) {
         ensureInitialized(context)
         if (!initialized) {
-            _errorMessage.value = "Extension runtime failed to initialize"
+            updateNotices(errorMessage = lastInitError ?: "Extension runtime failed to initialize")
             return@withContext
         }
         try {
-            val registryGen = getExtensionRegistryGeneration().toLong()
-            val repos = listExtensionRepositories().map(ExtensionSourcePolicy::mapRepository)
-            val previous = _installed.value
-            val current = listInstalledExtensions().map(ExtensionSourcePolicy::mapInstalled)
-            val entries = listAvailableExtensionEntries().map(ExtensionSourcePolicy::mapAvailableEntry)
-            val manifests = listAvailableExtensions()
-            val stats = ExtensionSourcePolicy.mapPoolStats(getExtensionPoolStats())
+            val snapshot = getExtensionStateSnapshot()
+            val registryGen = snapshot.registryGeneration.toLong()
+            val repos = snapshot.repositories.map(ExtensionSourcePolicy::mapRepository)
+            val previous = _uiState.value.installed
+            val current = snapshot.installed.map(ExtensionSourcePolicy::mapInstalled)
+            val entries = snapshot.availableEntries.map(ExtensionSourcePolicy::mapAvailableEntry)
+            val stats = ExtensionSourcePolicy.mapPoolStats(snapshot.poolStats)
+            cachedSdkVersion = snapshot.sdkVersion
 
-            _repositories.value = repos
-            _installed.value = current
-            _availableEntries.value = entries
-            _available.value = manifests
-            _poolStats.value = stats
+            val currentNotices = _uiState.value
+            _uiState.value = ExtensionUiSnapshot(
+                sdkVersion = snapshot.sdkVersion,
+                registryGeneration = registryGen,
+                repositories = repos,
+                installed = current,
+                availableEntries = entries,
+                poolStats = stats,
+                statusMessage = currentNotices.statusMessage,
+                errorMessage = currentNotices.errorMessage,
+            )
 
             fun version(item: ExtensionInstalledUiItem) =
                 listOf(item.id, item.version, item.settingsJson, item.priority, item.enabled, item.trustState)
@@ -466,138 +487,166 @@ internal object StillExtensionController {
             throw cancelled
         } catch (error: Exception) {
             android.util.Log.w("StillExtensions", "Failed refreshing extension state", error)
-            _errorMessage.value = ExtensionSourcePolicy.formatExtensionError(error)
+            updateNotices(errorMessage = ExtensionSourcePolicy.formatExtensionError(error))
         }
     }
 
     suspend fun addRepository(context: Context, url: String, trusted: Boolean) = withContext(Dispatchers.IO) {
         ensureInitialized(context)
-        _errorMessage.value = null
-        _statusMessage.value = "Adding repository…"
+        updateNotices(statusMessage = "Adding repository…", errorMessage = null)
         try {
             val repo = addExtensionRepository(url.trim(), trusted)
-            _statusMessage.value = "Added ${repo.name} (${repo.extensionCount} extensions)"
-        } catch (error: Throwable) {
-            _errorMessage.value = ExtensionSourcePolicy.formatExtensionError(error)
-            _statusMessage.value = null
+            updateNotices(statusMessage = "Added ${repo.name} (${repo.extensionCount} extensions)", errorMessage = null)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            updateNotices(statusMessage = null, errorMessage = ExtensionSourcePolicy.formatExtensionError(error))
         }
         refreshState(context)
     }
 
     suspend fun refreshRepository(context: Context, repoId: String) = withContext(Dispatchers.IO) {
         ensureInitialized(context)
-        _errorMessage.value = null
-        _statusMessage.value = "Refreshing repository…"
+        updateNotices(statusMessage = "Refreshing repository…", errorMessage = null)
         try {
             val repo = refreshExtensionRepository(repoId)
-            _statusMessage.value = "Refreshed ${repo.name}"
-        } catch (error: Throwable) {
-            _errorMessage.value = ExtensionSourcePolicy.formatExtensionError(error)
-            _statusMessage.value = null
+            updateNotices(statusMessage = "Refreshed ${repo.name}", errorMessage = null)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            updateNotices(statusMessage = null, errorMessage = ExtensionSourcePolicy.formatExtensionError(error))
         }
         refreshState(context)
     }
 
     suspend fun setRepositoryTrust(context: Context, repoId: String, trusted: Boolean) = withContext(Dispatchers.IO) {
         ensureInitialized(context)
-        _errorMessage.value = null
+        updateNotices(errorMessage = null)
         try {
             setExtensionRepositoryTrust(
                 repoId,
                 if (trusted) ExtensionTrustState.TRUSTED else ExtensionTrustState.UNVERIFIED,
             )
-        } catch (error: Throwable) {
-            _errorMessage.value = ExtensionSourcePolicy.formatExtensionError(error)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            updateNotices(errorMessage = ExtensionSourcePolicy.formatExtensionError(error))
         }
         refreshState(context)
     }
 
     suspend fun removeRepository(context: Context, repoId: String) = withContext(Dispatchers.IO) {
         ensureInitialized(context)
-        _errorMessage.value = null
+        updateNotices(errorMessage = null)
         try {
             removeExtensionRepository(repoId)
-        } catch (error: Throwable) {
-            _errorMessage.value = ExtensionSourcePolicy.formatExtensionError(error)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            updateNotices(errorMessage = ExtensionSourcePolicy.formatExtensionError(error))
         }
         refreshState(context)
     }
 
     suspend fun installExtension(context: Context, repoId: String, extensionId: String) = withContext(Dispatchers.IO) {
         ensureInitialized(context)
-        _errorMessage.value = null
-        _statusMessage.value = "Installing $extensionId…"
+        updateNotices(statusMessage = "Installing $extensionId…", errorMessage = null)
         try {
             val installed = installExtensionFromRepository(repoId, extensionId)
-            _statusMessage.value = if (installed.trustState != ExtensionTrustState.TRUSTED) {
+            val status = if (installed.trustState != ExtensionTrustState.TRUSTED) {
                 "Installed ${installed.manifest.name} v${installed.manifest.version} (Untrusted — disabled). Trust its repository to enable."
             } else if (!installed.enabled) {
                 "Installed ${installed.manifest.name} v${installed.manifest.version} (disabled)"
             } else {
                 "Installed ${installed.manifest.name} v${installed.manifest.version}"
             }
+            updateNotices(statusMessage = status, errorMessage = null)
             ProviderCatalog.invalidateAvailability()
-        } catch (error: Throwable) {
-            _errorMessage.value = ExtensionSourcePolicy.formatExtensionError(error)
-            _statusMessage.value = null
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            updateNotices(statusMessage = null, errorMessage = ExtensionSourcePolicy.formatExtensionError(error))
         }
         refreshState(context)
     }
 
     suspend fun setEnabled(context: Context, extensionId: String, enabled: Boolean) = withContext(Dispatchers.IO) {
         ensureInitialized(context)
-        _errorMessage.value = null
+        updateNotices(errorMessage = null)
         try {
             setInstalledExtensionEnabled(extensionId, enabled)
-        } catch (error: Throwable) {
-            _errorMessage.value = ExtensionSourcePolicy.formatExtensionError(error)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            updateNotices(errorMessage = ExtensionSourcePolicy.formatExtensionError(error))
         }
         refreshState(context)
     }
 
     suspend fun updatePriority(context: Context, extensionId: String, priority: Int) = withContext(Dispatchers.IO) {
         ensureInitialized(context)
-        _errorMessage.value = null
+        updateNotices(errorMessage = null)
         try {
             setInstalledExtensionPriority(extensionId, priority)
-        } catch (error: Throwable) {
-            _errorMessage.value = ExtensionSourcePolicy.formatExtensionError(error)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            updateNotices(errorMessage = ExtensionSourcePolicy.formatExtensionError(error))
+        }
+        refreshState(context)
+    }
+
+    suspend fun reorderPriorities(context: Context, orderedIds: List<String>) = withContext(Dispatchers.IO) {
+        ensureInitialized(context)
+        updateNotices(errorMessage = null)
+        try {
+            reorderExtensionPriorities(orderedIds)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            updateNotices(errorMessage = ExtensionSourcePolicy.formatExtensionError(error))
         }
         refreshState(context)
     }
 
     suspend fun rollback(context: Context, extensionId: String) = withContext(Dispatchers.IO) {
         ensureInitialized(context)
-        _errorMessage.value = null
+        updateNotices(errorMessage = null)
         try {
             val rec = rollbackInstalledExtension(extensionId)
-            _statusMessage.value = "Rolled back ${rec.manifest.name} to v${rec.manifest.version}"
-        } catch (error: Throwable) {
-            _errorMessage.value = ExtensionSourcePolicy.formatExtensionError(error)
+            updateNotices(statusMessage = "Rolled back ${rec.manifest.name} to v${rec.manifest.version}", errorMessage = null)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            updateNotices(errorMessage = ExtensionSourcePolicy.formatExtensionError(error))
         }
         refreshState(context)
     }
 
     suspend fun removeExtension(context: Context, extensionId: String) = withContext(Dispatchers.IO) {
         ensureInitialized(context)
-        _errorMessage.value = null
+        updateNotices(errorMessage = null)
         try {
             removeInstalledExtension(extensionId)
-            _statusMessage.value = "Removed extension"
-        } catch (error: Throwable) {
-            _errorMessage.value = ExtensionSourcePolicy.formatExtensionError(error)
+            updateNotices(statusMessage = "Removed extension", errorMessage = null)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            updateNotices(errorMessage = ExtensionSourcePolicy.formatExtensionError(error))
         }
         refreshState(context)
     }
 
     suspend fun saveSettings(context: Context, extensionId: String, settingsJson: String) = withContext(Dispatchers.IO) {
         ensureInitialized(context)
-        _errorMessage.value = null
+        updateNotices(errorMessage = null)
         try {
             setInstalledExtensionSettings(extensionId, settingsJson)
-            _statusMessage.value = "Saved extension settings"
-        } catch (error: Throwable) {
-            _errorMessage.value = ExtensionSourcePolicy.formatExtensionError(error)
+            updateNotices(statusMessage = "Saved extension settings", errorMessage = null)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            updateNotices(errorMessage = ExtensionSourcePolicy.formatExtensionError(error))
         }
         refreshState(context)
     }
@@ -607,13 +656,12 @@ internal object StillExtensionController {
         ProviderCatalog.invalidateAvailability()
         runCatching { clearExtensionCache() }
         runCatching { StillDatabase.get(context).clearEpisodeCatalog() }
-        _statusMessage.value = "Extension cache cleared"
+        updateNotices(statusMessage = "Extension cache cleared", errorMessage = null)
         refreshState(context)
     }
 
     fun clearNotices() {
-        _statusMessage.value = null
-        _errorMessage.value = null
+        updateNotices(statusMessage = null, errorMessage = null)
     }
 
     suspend fun discoverSourcesForEpisode(
@@ -741,7 +789,11 @@ internal object StillExtensionController {
     suspend fun getEnabledExtensionSummaries(context: Context): List<Pair<String, String>> =
         getEpisodeProviderSnapshot(context).providers
 
-    private data class VersionedEpisodeSnapshot(val generation: Long, val snapshot: EpisodeProviderSnapshot)
+    private data class VersionedEpisodeSnapshot(
+        val availabilityGeneration: Long,
+        val registryGeneration: Long,
+        val snapshot: EpisodeProviderSnapshot,
+    )
     @Volatile private var episodeSnapshot: VersionedEpisodeSnapshot? = null
     private val episodeSnapshotMutex = kotlinx.coroutines.sync.Mutex()
 
@@ -752,7 +804,10 @@ internal object StillExtensionController {
             if (foreground) promoteStartupWarmup()
             episodeSnapshotMutex.withLock {
                 val generation = ProviderCatalog.currentAvailabilityGeneration()
-                episodeSnapshot?.takeIf { it.generation == generation }?.snapshot?.let { return@withLock it }
+                val registryGen = if (initialized) runCatching { getExtensionRegistryGeneration().toLong() }.getOrDefault(-1L) else -1L
+                episodeSnapshot?.takeIf {
+                    it.availabilityGeneration == generation && it.registryGeneration == registryGen
+                }?.snapshot?.let { return@withLock it }
                 val installed = if (initialized) runCatching { listInstalledExtensions() }.getOrNull() else null
                 val providers = installed.orEmpty().filter { it.enabled && it.trustState == ExtensionTrustState.TRUSTED }
                     .sortedWith(compareBy({ it.priority }, { it.manifest.id }))
@@ -764,7 +819,9 @@ internal object StillExtensionController {
                     providers.map { it.manifest.id to it.manifest.name },
                     digest.digest(fingerprint.toByteArray()).joinToString("") { "%02x".format(it) },
                 )
-                if (installed != null) episodeSnapshot = VersionedEpisodeSnapshot(generation, snapshot)
+                if (installed != null) {
+                    episodeSnapshot = VersionedEpisodeSnapshot(generation, registryGen, snapshot)
+                }
                 snapshot
             }
         }
@@ -819,7 +876,7 @@ internal object StillExtensionController {
         ensureInitialized(context)
         if (!initialized) return@withContext
         resetExtensionProviderHealth(providerId)
-        _statusMessage.value = "Cleared cooldown for $providerId"
+        updateNotices(statusMessage = "Cleared cooldown for $providerId", errorMessage = null)
         refreshState(context)
     }
 
