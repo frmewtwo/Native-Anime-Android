@@ -135,18 +135,18 @@ impl RecoveryBudget {
         use PlaybackMpvCapability as Capability;
         use PlaybackRecovery as Action;
 
-        if failure.extension_source && matches!(failure.http_status, Some(401 | 403 | 404 | 410)) {
-            if let Some(id) = &failure.source_id
-                && !self.refreshed.contains(id)
-            {
-                if failure.can_refresh && self.claim_refresh(id.clone()) {
-                    return Action::RefreshSource;
-                }
-                if failure.source_expired && !self.rediscovered {
-                    self.rediscovered = true;
-                    self.refreshed.insert(id.clone());
-                    return Action::RediscoverSources;
-                }
+        if failure.extension_source
+            && matches!(failure.http_status, Some(401 | 403 | 404 | 410))
+            && let Some(id) = &failure.source_id
+            && !self.refreshed.contains(id)
+        {
+            if failure.can_refresh && self.claim_refresh(id.clone()) {
+                return Action::RefreshSource;
+            }
+            if failure.source_expired && !self.rediscovered {
+                self.rediscovered = true;
+                self.refreshed.insert(id.clone());
+                return Action::RediscoverSources;
             }
         }
         const MAX_AUTOMATIC_SOURCE_SWITCHES: u8 = 8;

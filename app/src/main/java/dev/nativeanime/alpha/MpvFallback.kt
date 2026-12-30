@@ -1502,8 +1502,7 @@ internal object MpvSubtitleStylePolicy {
         val shadowOffset = if (hasBox || shadow) 2.0 else 0.0
         val borderStyle = if (hasBox) "background-box" else "outline-and-shadow"
         val backColorHex = if (hasBox) "#%08X".format(Locale.US, safe.backgroundArgb) else "#AA000000"
-        // Use "force" when overriding ASS so all sub-* options (font, scale, color, outline, shadow, back-color)
-        // override authored dialogue styles while preserving inline \pos signs and typesetting (unlike "strip").
+        // Strip authored tags and styles while keeping the subtitle track enabled.
         val overrideMode = if (safe.overrideAssStyles) "strip" else "no"
         val clampedPos = subPos.coerceIn(30, 100)
         val secondaryPos = (100 - clampedPos).coerceIn(5, 40)
@@ -1516,8 +1515,7 @@ internal object MpvSubtitleStylePolicy {
             "sub-ass-scale-with-window" to "yes",
             "sub-use-margins" to "yes",
             "sub-ass-force-margins" to "no",
-            // Clear sub-ass-style-overrides so it never conflicts with sub-font under sub-ass-override=force (mpv#14800)
-            // and never lingers when restoring authored ASS styling (sub-ass-override=no).
+            // Clear previous per-style overrides when toggling authored styling.
             "sub-ass-style-overrides" to "",
             "sub-ass-override" to overrideMode,
             "secondary-sub-ass-override" to overrideMode,
