@@ -449,3 +449,114 @@ function getVideoSources(epUrl) {{ return []; }}
     let _ = fs::remove_dir_all(storage.parent().unwrap());
 }
 
+#[test]
+fn zangetsu_zenkaii_audio_scope_url_unwrap_and_ass_format_normalization() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (storage, cache) = temp_dirs("zenkaii_compat");
+
+    let provider_js = r#"
+function getInfo() {
+  return { name: 'ZenkaiCompat', lang: 'en', baseUrl: 'https://zenkai.example', type: 'anime', version: '1.4.1' };
+}
+function search(q) {
+  return [{ id: 'anilist://154587', url: 'anilist://154587', title: 'Frieren (2023)', type: 'anime', anilistId: 154587 }];
+}
+function getDetail(url) {
+  return {
+    id: url, url: url, title: 'Frieren', type: 'anime', anilistId: 154587, subCount: 1, dubCount: 1,
+    episodes: [{ id: '1', number: 1, url: JSON.stringify({ anilistId: 154587, episode: 1 }), dubUrl: JSON.stringify({ anilistId: 154587, episode: 1 }) }]
+  };
+}
+function getVideoSources(epUrl) {
+  var cfg = globalThis.__settings[__SOURCE_ID] || {};
+  var cfgAudio = cfg.audio || 'sub';
+  var cfgServer = cfg.server || 'megaplay';
+  var proxy = 'https://proxy.example/m3u8?url=' + encodeURIComponent('https://cdn.example/' + cfgServer + '/' + cfgAudio + '/master.m3u8') + '&referer=' + encodeURIComponent('https://ref.example/');
+  var outer = new URL(proxy);
+  var unwrapped = outer.searchParams.get('url');
+  return [{
+    url: unwrapped,
+    container: 'hls',
+    kind: cfgAudio,
+    server: cfgServer,
+    headers: { Referer: outer.searchParams.get('referer'), 'User-Agent': 'TestUA' },
+    subtitles: [{ url: 'https://subs.example/ep1.ass?token=abc', lang: 'en', label: 'English', format: 'vtt', default: true }]
+  }];
+}
+"#;
+    let manifest = r#"{
+      "name": "Zenkai Test Repo",
+      "sources": [{ "id": "zenkaii", "name": "Zenkai Player", "version": "1.4.1", "type": "anime", "lang": "en", "file": "providers/zenkaii.js" }]
+    }"#;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let _server = thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut stream = stream;
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            if n == 0 { continue; }
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
+            let (status, ct, body) = if path == "/index.json" {
+                ("200 OK", "application/json", manifest.to_owned())
+            } else if path == "/providers/zenkaii.js" {
+                ("200 OK", "application/javascript", provider_js.to_owned())
+            } else {
+                ("404 Not Found", "text/plain", "nope".to_owned())
+            };
+            let resp = format!("HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let mgr = ExtensionManager::new(true).unwrap();
+    mgr.configure_dirs(storage.clone(), cache).unwrap();
+    let repo = rt.block_on(mgr.add_repository(format!("{base_url}/index.json"), true)).unwrap();
+    rt.block_on(mgr.install_from_repository(&repo.id, "zangetsu.zenkaii")).unwrap();
+    // Saved extension setting is intentionally opposite of STILL's requested audio ('sub').
+    mgr.set_extension_settings("zangetsu.zenkaii", r#"{"audio":"dub","server":"acdn"}"#).unwrap();
+
+    let query = AnimeQuery {
+        anilist_id: Some(154587),
+        title: "Frieren".to_owned(),
+        title_hints: vec![],
+        season: None,
+        format: Some("TV".to_owned()),
+        release_year: Some(2023),
+    };
+    let (_m, eps) = rt.block_on(mgr.get_episodes_for_provider("zangetsu.zenkaii", query.clone(), TaskPriority::High)).unwrap();
+    let sources = rt.block_on(mgr.discover_sources(
+        "zenkaii:sub:1",
+        Some("zangetsu.zenkaii".to_owned()),
+        query.clone(),
+        1,
+        StreamPreferences { audio: AudioVariant::Sub, preferred_quality: None, server_id: None },
+        TaskPriority::High,
+    )).unwrap().sources;
+
+    assert_eq!(sources.len(), 1, "scoped __settings.audio must align with requested SUB");
+    assert_eq!(sources[0].url, "https://cdn.example/acdn/sub/master.m3u8", "globalThis.URL must unwrap direct CDN and preserve server setting");
+    assert_eq!(sources[0].audio, AudioVariant::Sub);
+    assert_eq!(sources[0].subtitles.len(), 1);
+    assert_eq!(sources[0].subtitles[0].format.as_deref(), Some("text/x-ssa"), ".ass suffix must override defaulted vtt");
+    assert_eq!(eps.len(), 1);
+
+    let dub_sources = rt.block_on(mgr.discover_sources(
+        "zenkaii:dub:1",
+        Some("zangetsu.zenkaii".to_owned()),
+        query,
+        1,
+        StreamPreferences { audio: AudioVariant::Dub, preferred_quality: None, server_id: None },
+        TaskPriority::High,
+    )).unwrap().sources;
+    assert_eq!(dub_sources.len(), 1);
+    assert_eq!(dub_sources[0].url, "https://cdn.example/acdn/dub/master.m3u8");
+    assert_eq!(dub_sources[0].audio, AudioVariant::Dub);
+
+    let _ = fs::remove_dir_all(storage.parent().unwrap());
+}

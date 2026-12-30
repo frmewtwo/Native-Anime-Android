@@ -147,7 +147,8 @@ internal object PlaybackHeaderPolicy {
         if (isExternalSubtitle) {
             return isAuthorizedSubtitleHeader &&
                 !isSensitiveHeader(headerName) &&
-                requestScheme.equals("https", ignoreCase = true)
+                requestScheme.equals("https", ignoreCase = true) &&
+                isSafeCrossOriginPlaybackHeader(headerName)
         }
         if (isSensitiveHeader(headerName)) return false
         return requestScheme.equals("https", ignoreCase = true) &&

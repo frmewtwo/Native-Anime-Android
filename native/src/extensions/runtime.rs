@@ -133,6 +133,87 @@ const TRUSTED_BOOTSTRAP_JS: &str = r#"
   globalThis.clearTimeout = function(id) {
     pendingTimers.delete(Number(id));
   };
+  if (typeof globalThis.URL !== "function") {
+    const parseQuery = (search) => {
+      const entries = [];
+      const raw = String(search || "").replace(/^\?/, "");
+      if (!raw) return entries;
+      for (const pair of raw.split("&")) {
+        if (!pair) continue;
+        const eq = pair.indexOf("=");
+        const k = eq === -1 ? pair : pair.slice(0, eq);
+        const v = eq === -1 ? "" : pair.slice(eq + 1);
+        const dec = (s) => {
+          try { return decodeURIComponent(String(s).replace(/\+/g, " ")); }
+          catch (_) { return String(s); }
+        };
+        entries.push([dec(k), dec(v)]);
+      }
+      return entries;
+    };
+    globalThis.URL = function URL(input, base) {
+      let raw = String(input == null ? "" : input).trim();
+      if (base != null && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw)) {
+        const b = new URL(String(base));
+        if (raw.startsWith("//")) raw = b.protocol + raw;
+        else if (raw.startsWith("/")) raw = b.origin + raw;
+        else raw = b.origin + b.pathname.replace(/[^/]*$/, "") + raw;
+      }
+      const m = raw.match(/^([a-zA-Z][a-zA-Z0-9+.-]*):\/\/([^/?#]*)([^?#]*)(\?[^#]*)?(#.*)?$/);
+      if (!m) throw new TypeError("Invalid URL: " + raw);
+      const protocol = m[1].toLowerCase() + ":";
+      const authority = m[2];
+      const atIdx = authority.lastIndexOf("@");
+      const hostPart = atIdx >= 0 ? authority.slice(atIdx + 1) : authority;
+      let hostname = hostPart;
+      let port = "";
+      if (hostPart.startsWith("[")) {
+        const endBr = hostPart.indexOf("]");
+        if (endBr >= 0) {
+          hostname = hostPart.slice(0, endBr + 1).toLowerCase();
+          if (hostPart[endBr + 1] === ":") port = hostPart.slice(endBr + 2);
+        }
+      } else {
+        const colon = hostPart.lastIndexOf(":");
+        if (colon >= 0) {
+          hostname = hostPart.slice(0, colon).toLowerCase();
+          port = hostPart.slice(colon + 1);
+        } else {
+          hostname = hostPart.toLowerCase();
+        }
+      }
+      const defaultPort = protocol === "https:" ? "443" : (protocol === "http:" ? "80" : "");
+      const normPort = port === defaultPort ? "" : port;
+      const host = normPort ? `${hostname}:${normPort}` : hostname;
+      const origin = `${protocol}//${host}`;
+      const pathname = m[3] || "/";
+      const search = m[4] || "";
+      const hash = m[5] || "";
+      const href = `${origin}${pathname}${search}${hash}`;
+      const params = parseQuery(search);
+      this.protocol = protocol;
+      this.hostname = hostname;
+      this.port = normPort;
+      this.host = host;
+      this.origin = origin;
+      this.pathname = pathname;
+      this.search = search;
+      this.hash = hash;
+      this.href = href;
+      this.searchParams = {
+        get(name) {
+          const target = String(name);
+          for (const [k, v] of params) { if (k === target) return v; }
+          return null;
+        },
+        has(name) {
+          const target = String(name);
+          return params.some(([k]) => k === target);
+        }
+      };
+      this.toString = () => this.href;
+    };
+  }
 
   globalThis.fetch = safeFetch;
   globalThis.console = {

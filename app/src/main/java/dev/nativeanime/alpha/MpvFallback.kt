@@ -290,6 +290,9 @@ internal class MpvPlayerTransport(
         // Classic OpenGL ES renderer avoids libplacebo/gpu-next subtitle alpha/colorspace regressions on Mali GPUs.
         private const val DEFAULT_VO = "gpu"
         private const val FALLBACK_VO = "gpu-next"
+        private val BITMAP_SUB_CODECS = setOf(
+            "hdmv_pgs_subtitle", "pgssub", "dvd_subtitle", "dvdsub", "dvb_subtitle", "dvbsub", "xsub",
+        )
         private val OBSERVED_PROPERTIES = mapOf(
             "pause" to MPV.mpvFormat.MPV_FORMAT_FLAG,
             "paused-for-cache" to MPV.mpvFormat.MPV_FORMAT_FLAG,
@@ -344,6 +347,9 @@ internal class MpvPlayerTransport(
     @Volatile private var currentVo = DEFAULT_VO
     @Volatile private var voFallbackAttempted = false
 
+    var plainSubtitleCues by mutableStateOf<List<androidx.media3.common.text.Cue>>(emptyList())
+        private set
+
     private var currentUri: Uri? = null
     private var currentStyle = SubtitleStyleConfig()
     private var currentCaBundle: String? = null
@@ -352,6 +358,9 @@ internal class MpvPlayerTransport(
     private var primarySubtitleId: String? = null
     private var manualSubtitleSelected = false
     @Volatile private var secondarySubtitleId = "no"
+    @Volatile private var currentSubCodecs: Map<String, String> = emptyMap()
+    @Volatile private var bitmapSubSelected = false
+    private val initRejectedProperties = java.util.Collections.synchronizedList(ArrayList<String>())
     private var currentHeaders: Map<String, String> = emptyMap()
     private var currentSubtitles: List<ExternalPlaybackSubtitle> = emptyList()
     private var playbackRestarted = false
@@ -377,6 +386,26 @@ internal class MpvPlayerTransport(
     private var activeSurfaceHeight = 0
     private var subtitleHudLiftPercent = 0
     private var lastAppliedSubPos = -1
+
+    private fun useNativeMpvSubtitles(): Boolean =
+        !currentStyle.overrideAssStyles || bitmapSubSelected
+
+    private fun syncSubVisibility(instance: MPV) {
+        val visible = if (useNativeMpvSubtitles()) "yes" else "no"
+        val rc = instance.setPropertyString("sub-visibility", visible)
+        if (rc < 0) Log.w(TAG, "mpv property rejected: sub-visibility=$visible (status=$rc)")
+        instance.setPropertyString("secondary-sub-visibility", visible)
+    }
+
+    private fun noteSelectedSub(id: String?) {
+        val codec = id?.let { currentSubCodecs[it]?.lowercase(Locale.US) }
+        val isBitmap = codec != null && codec in BITMAP_SUB_CODECS
+        if (isBitmap != bitmapSubSelected) {
+            bitmapSubSelected = isBitmap
+            exec { syncSubVisibility(it) }
+            if (isBitmap) mainHandler.post { plainSubtitleCues = emptyList() }
+        }
+    }
 
     // ---- Audio focus (managed by PlaybackScreen for LibMpv; transport exposes wantsToPlay) ----
 
@@ -408,21 +437,37 @@ internal class MpvPlayerTransport(
 
     private fun opt(instance: MPV, name: String, value: String) {
         val status = instance.setOptionString(name, value)
-        if (status < 0) Log.w(TAG, "mpv option rejected: $name=$value (status=$status)")
+        if (status < 0) {
+            Log.w(TAG, "mpv option rejected: $name=$value (status=$status)")
+            initRejectedProperties += "$name=$status"
+        }
     }
 
     suspend fun prepareEngine(context: Context, configDir: String?, style: SubtitleStyleConfig): Boolean {
         if (destroyed.get()) return false
         if (mpv != null) return true
         if (!MpvEngineBridge.isAvailable) return false
-        val initialOverride = if (style.overrideAssStyles) "strip" else "no"
+        this.currentStyle = style.sanitized()
+        val initialOverride = if (currentStyle.overrideAssStyles) "strip" else "no"
+        val initialSubVis = if (useNativeMpvSubtitles()) "yes" else "no"
 
         val created = withContext(Dispatchers.IO) {
             runCatching {
                 worker.submit<Boolean> {
                     if (destroyed.get()) return@submit false
+                    initRejectedProperties.clear()
                     val resolvedConfigDir = configDir ?: context.filesDir.resolve("spyou_mpv").apply { mkdirs() }.absolutePath
                     val resolvedCacheDir = context.cacheDir.resolve("spyou_mpv").apply { mkdirs() }.absolutePath
+                    // Point libass/fontconfig at the exported fonts.conf BEFORE MPV() invokes nativeInit().
+                    val fontsConf = File(resolvedConfigDir, "fontconfig/fonts.conf")
+                    if (fontsConf.exists()) {
+                        runCatching {
+                            android.system.Os.setenv("FONTCONFIG_FILE", fontsConf.absolutePath, true)
+                            android.system.Os.setenv("XDG_CACHE_HOME", resolvedConfigDir, true)
+                        }.onFailure { err ->
+                            Log.w(TAG, "Could not set FONTCONFIG_FILE before MPV init", err)
+                        }
+                    }
                     val instance = MPV(context.applicationContext, resolvedConfigDir, resolvedCacheDir)
                     var published = false
                     try {
@@ -441,7 +486,11 @@ internal class MpvPlayerTransport(
                         opt(instance, "vd-lavc-film-grain", "cpu")
                         // Independent subtitle geometry: keep dialogue subtitles anchored to viewport, never stretched/cropped.
                         val fontsDir = File(resolvedConfigDir, "fonts").apply { mkdirs() }
-                        opt(instance, "fonts-dir", fontsDir.absolutePath)
+                        opt(instance, "sub-fonts-dir", fontsDir.absolutePath)
+                        opt(instance, "sub-font-provider", "auto")
+                        opt(instance, "sub-font-size", "55")
+                        opt(instance, "sub-visibility", initialSubVis)
+                        opt(instance, "secondary-sub-visibility", initialSubVis)
                         opt(instance, "blend-subtitles", "no")
                         opt(instance, "sub-bold", "no")
                         opt(instance, "sub-italic", "no")
@@ -606,6 +655,9 @@ internal class MpvPlayerTransport(
         this.primarySubtitleId = null
         this.manualSubtitleSelected = false
         this.secondarySubtitleId = "no"
+        this.currentSubCodecs = emptyMap()
+        this.bitmapSubSelected = false
+        this.plainSubtitleCues = emptyList()
         this.currentHeaders = headers
         this.lastLoadError.set(null)
         this.currentSubtitles = subtitles
@@ -760,8 +812,9 @@ internal class MpvPlayerTransport(
         val subPos = resolveMpvSubPos(effectiveMargin)
         lastAppliedSubPos = subPos
         val plan = MpvSubtitleStylePolicy.buildProperties(safe, subPos)
-        val rejected = ArrayList<String>()
+        val rejected = synchronized(initRejectedProperties) { ArrayList(initRejectedProperties) }
 
+        syncSubVisibility(instance)
         plan.stringProperties.forEach { (name, value) ->
             val rc = instance.setPropertyString(name, value)
             if (rc < 0) {
@@ -810,6 +863,14 @@ internal class MpvPlayerTransport(
         val outlineColorMatches = readOutlineColor == null ||
             MpvSubtitleStylePolicy.colorsEquivalent(readOutlineColor, "#FF000000")
         val outlineMatches = readOutline != null && kotlin.math.abs(readOutline - plan.outlineSize) < 0.05
+        val shadowMatches = readShadow != null && kotlin.math.abs(readShadow - plan.shadowOffset) < 0.05
+        val scaleMatches = readScale != null && kotlin.math.abs(readScale - safe.fontScale.toDouble()) < 0.05
+        val fontMatches = readFont != null && readFont.trim().equals(safe.font.mpvFontName, ignoreCase = true)
+        val borderStyleMatches = readBorderStyle != null && readBorderStyle.equals(plan.borderStyle, ignoreCase = true)
+        val backColorMatches = readBackColor != null &&
+            MpvSubtitleStylePolicy.colorsEquivalent(readBackColor, plan.backColorHex)
+        val delayMatches = readDelaySec != null &&
+            kotlin.math.abs(readDelaySec * 1000.0 - safe.delayMs) <= 50.0
         val posMatches = readPos != null && kotlin.math.abs(readPos - subPos.coerceIn(30, 100)) <= 1
         val applied = SubtitleEngineAppliedState(
             engine = PlayerEngineKind.LibMpv,
@@ -824,10 +885,16 @@ internal class MpvPlayerTransport(
             subPos = readPos ?: subPos,
             delayMs = readDelaySec?.let { kotlin.math.round(it * 1000.0).toInt() } ?: safe.delayMs,
             verified = readOverride == expectedOverride &&
+                fontMatches &&
+                scaleMatches &&
                 colorMatches &&
                 outlineColorMatches &&
                 outlineMatches &&
+                shadowMatches &&
+                borderStyleMatches &&
+                backColorMatches &&
                 posMatches &&
+                delayMatches &&
                 rejected.isEmpty(),
             rejectedProperties = rejected,
         )
@@ -840,6 +907,9 @@ internal class MpvPlayerTransport(
 
     fun applySubtitleStyle(style: SubtitleStyleConfig) {
         currentStyle = style.sanitized()
+        if (useNativeMpvSubtitles()) {
+            plainSubtitleCues = emptyList()
+        }
         lastAppliedSubPos = -1
         exec { applySubtitleStyleOnWorker(it, currentStyle) }
         updateSecondarySubtitle(snapshot.textTracks)
@@ -897,14 +967,13 @@ internal class MpvPlayerTransport(
                 exec { it.setPropertyString("aid", trackId) }
             }
             PlayerTrackKind.Text -> {
-                // Only persist non-ASS tracks into preferText so manual ASS selection never silently
-                // re-enables ASS on subsequent episodes when autoSelectAssSubtitles is false.
-                if (!option.isAss || currentStyle.autoSelectAssSubtitles) {
+                if (uniffi.native_anime_core.shouldPersistSubtitleSelection(option.isAss, currentStyle.autoSelectAssSubtitles)) {
                     preferText = SubtitlePolicy.encodePreference(option.language, option.label, role = option.subtitleRole)
                 }
                 textDisabled = false
                 manualSubtitleSelected = true
                 primarySubtitleId = trackId
+                noteSelectedSub(trackId)
                 setSecondarySubtitle("no")
                 val styleToApply = currentStyle
                 exec { instance ->
@@ -928,6 +997,8 @@ internal class MpvPlayerTransport(
         textDisabled = true
         manualSubtitleSelected = false
         primarySubtitleId = null
+        bitmapSubSelected = false
+        plainSubtitleCues = emptyList()
         setSecondarySubtitle("no")
         onTrackPreferencesChanged(preferAudio, preferText, true)
         exec { it.setPropertyString("sid", "no") }
@@ -981,6 +1052,9 @@ internal class MpvPlayerTransport(
         playbackRestarted = false
         manualSubtitleSelected = false
         primarySubtitleId = null
+        currentSubCodecs = emptyMap()
+        bitmapSubSelected = false
+        plainSubtitleCues = emptyList()
         videoWidth = 0L
         snapshot = PlayerPlaybackSnapshot(engine = PlayerEngineKind.LibMpv)
     }
@@ -1124,12 +1198,16 @@ internal class MpvPlayerTransport(
             }
         }
 
+        @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
         override fun eventProperty(property: String, value: String) {
             mainHandler.post {
                 if (destroyed.get()) return@post
                 when (property) {
                     "sub-text" -> {
-                        if (fileLoaded && !textDisabled && value.isNotBlank()) {
+                        if (!fileLoaded || textDisabled || value.isBlank() || useNativeMpvSubtitles()) {
+                            plainSubtitleCues = emptyList()
+                        } else {
+                            plainSubtitleCues = listOf(androidx.media3.common.text.Cue.Builder().setText(value).build())
                             snapshot = snapshot.copy(captionReceived = true)
                         }
                     }
@@ -1164,6 +1242,7 @@ internal class MpvPlayerTransport(
                 when (eventId) {
                     MPV.mpvEvent.MPV_EVENT_START_FILE -> {
                         fileLoaded = false
+                        plainSubtitleCues = emptyList()
                         lastLoadError.set(null)
                         synchronized(recentErrorLogs) { recentErrorLogs.clear() }
                         playbackRestarted = false
@@ -1178,6 +1257,7 @@ internal class MpvPlayerTransport(
                     MPV.mpvEvent.MPV_EVENT_FILE_LOADED -> {
                         fileLoaded = true
                         onFileLoaded()
+                        val styleToApply = currentStyle
                         if (!externalSubtitleAdded) {
                             externalSubtitleAdded = true
                             val preferredIdx = SubtitlePolicy.selectPreferredIndex(
@@ -1199,14 +1279,16 @@ internal class MpvPlayerTransport(
                                     }
                                 }
                                 if (disabled || preferredIdx == null) {
-                                    // Keep sid=no if disabled or if no non-ASS match existed.
                                     instance.setPropertyString("sid", "no")
                                     instance.setPropertyString("secondary-sid", "no")
                                 }
+                                applySubtitleStyleOnWorker(instance, styleToApply)
                             }
                             if (preferredIdx != null) {
                                 secondarySubtitleId = "no"
                             }
+                        } else {
+                            exec { applySubtitleStyleOnWorker(it, styleToApply) }
                         }
                         if (currentSubtitles.isEmpty()) {
                             applySubtitleTrackPolicy(snapshot.textTracks)
@@ -1366,10 +1448,10 @@ internal class MpvPlayerTransport(
             if (preferred != null) {
                 val id = preferred.id.substringAfterLast(':')
                 primarySubtitleId = id
+                noteSelectedSub(id)
                 setSecondarySubtitle("no")
                 exec { it.setPropertyString("sid", id) }
             } else {
-                // Keep unselected if only ASS/SSA tracks exist and autoSelectAss is false.
                 exec { it.setPropertyString("sid", "no") }
                 setSecondarySubtitle("no")
             }
@@ -1392,6 +1474,7 @@ internal class MpvPlayerTransport(
         return runCatching {
             val array = JSONArray(json)
             val result = ArrayList<PlayerTrackOption>(array.length())
+            val codecs = HashMap<String, String>()
             for (i in 0 until array.length()) {
                 val obj = array.optJSONObject(i) ?: continue
                 val type = obj.optString("type")
@@ -1405,6 +1488,9 @@ internal class MpvPlayerTransport(
                 val lang = obj.optString("lang").takeIf { it.isNotBlank() }
                 val title = obj.optString("title").takeIf { it.isNotBlank() }
                 val codec = obj.optString("codec").takeIf { it.isNotBlank() }
+                if (kind == PlayerTrackKind.Text && codec != null) {
+                    codecs[idNum.toString()] = codec
+                }
                 val label = title ?: lang?.uppercase(Locale.US) ?: codec ?: "Track $idNum"
                 val isAss = kind == PlayerTrackKind.Text && SubtitlePolicy.isAssOrSsaFormat(
                     codecs = codec,
@@ -1424,6 +1510,7 @@ internal class MpvPlayerTransport(
                     isAss = isAss,
                 )
             }
+            currentSubCodecs = codecs
             result
         }.getOrDefault(emptyList())
     }

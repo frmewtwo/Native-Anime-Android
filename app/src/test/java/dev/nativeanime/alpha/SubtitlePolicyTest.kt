@@ -134,10 +134,11 @@ class SubtitlePolicyTest {
         // Should fall back to English Standard when no preference is set.
         assertEquals(3, SubtitlePolicy.selectPreferredTrackIndex(tracks, preferredLanguage = null, textDisabled = false))
 
-        // Should not pick an arbitrary unrelated language when preferred language is absent.
+        // When preferred language is explicitly requested and absent, return null.
+        // When no preference is set, fall back to the only available track rather than leaving zero subtitles.
         val onlySpanish = listOf(Triple("es", "Spanish", false))
         assertNull(SubtitlePolicy.selectPreferredTrackIndex(onlySpanish, preferredLanguage = "en", textDisabled = false))
-        assertNull(SubtitlePolicy.selectPreferredTrackIndex(onlySpanish, preferredLanguage = null, textDisabled = false))
+        assertEquals(0, SubtitlePolicy.selectPreferredTrackIndex(onlySpanish, preferredLanguage = null, textDisabled = false))
     }
 
     @Test

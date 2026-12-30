@@ -638,6 +638,7 @@ globalThis.__settings = globalThis.__settings || {{}};
 globalThis.__settings[__Z_SOURCE_ID] = __stillRef.settings || {{}};
 
 const __zProvider = (function() {{
+  var __SOURCE_ID = __Z_SOURCE_ID;
   var fetch = __zFetch;
   var extractVideo = globalThis.extractVideo;
   var console = {{
@@ -766,16 +767,22 @@ function __zNormalizeSubtitles(raw) {{
   for (var i = 0; i < raw.length; i++) {{
     var s = raw[i];
     if (!s || !s.url) continue;
+    var urlStr = String(s.url);
+    var urlPath = urlStr.split(/[?#]/)[0].toLowerCase();
     var lang = String(s.lang || s.language || 'und').trim();
     var fmt = s.format ? String(s.format).trim() : null;
-    if (fmt && fmt.indexOf('/') === -1) {{
+    if (urlPath.endsWith('.ass') || urlPath.endsWith('.ssa')) {{
+      fmt = 'text/x-ssa';
+    }} else if (urlPath.endsWith('.srt') && (!fmt || fmt.toLowerCase() === 'vtt' || fmt.toLowerCase() === 'text/vtt')) {{
+      fmt = 'application/x-subrip';
+    }} else if (fmt && fmt.indexOf('/') === -1) {{
       var fl = fmt.toLowerCase();
       if (fl === 'vtt' || fl === 'webvtt') fmt = 'text/vtt';
       else if (fl === 'srt') fmt = 'application/x-subrip';
       else if (fl === 'ass' || fl === 'ssa') fmt = 'text/x-ssa';
     }}
     out.push({{
-      url: String(s.url),
+      url: urlStr,
       language: lang || 'und',
       label: String(s.label || lang || 'Subtitle'),
       is_default: Boolean(s.default || s.is_default),
@@ -982,7 +989,27 @@ export default {{
     var wanted = (prefs && prefs.audio) ? String(prefs.audio).toLowerCase() : 'sub';
     var epUrl = __zDecodeEpUrl(episode && episode.id, wanted);
     if (!epUrl) return Promise.resolve([]);
-    return Promise.resolve(__zProvider.getVideoSources(epUrl, {{ category: wanted }})).then(function(list) {{
+    // Some Zangetsu providers (e.g. zenkaii) read globalThis.__settings[id].audio instead of opts.category.
+    // Scope a temporary override for the call so STILL's requested audio variant never mismatches.
+    var prevSettings = globalThis.__settings[__Z_SOURCE_ID];
+    var scopedOverride = (wanted === 'sub' || wanted === 'dub');
+    if (scopedOverride) {{
+      var copy = Object.assign({{}}, prevSettings || {{}});
+      copy.audio = wanted;
+      globalThis.__settings[__Z_SOURCE_ID] = copy;
+    }}
+    var restoreSettings = function() {{
+      if (scopedOverride) globalThis.__settings[__Z_SOURCE_ID] = prevSettings;
+    }};
+    var callPromise;
+    try {{
+      callPromise = Promise.resolve(__zProvider.getVideoSources(epUrl, {{ category: wanted }}));
+    }} catch (syncErr) {{
+      restoreSettings();
+      return Promise.reject(syncErr);
+    }}
+    return callPromise.then(function(list) {{
+      restoreSettings();
       if (!Array.isArray(list)) return [];
       var out = [];
       for (var i = 0; i < list.length; i++) {{
@@ -1006,6 +1033,9 @@ export default {{
         }});
       }}
       return out;
+    }}, function(err) {{
+      restoreSettings();
+      throw err;
     }});
   }},
 

@@ -302,10 +302,8 @@ internal class PlaybackSession(
         val delayUs = prefs.subtitleStyle.delayMs * 1000L
         if (subtitleDelayUs != delayUs) {
             subtitleDelayUs = delayUs
-            // Reset text renderer lookahead when timing changes during active playback.
-            media3Player?.takeIf {
-                it.playbackState == Player.STATE_READY || it.playbackState == Player.STATE_BUFFERING
-            }?.let { it.seekTo(it.currentPosition.coerceAtLeast(0L)) }
+            // ForwardingRenderer applies subtitleDelayUs live without stalling playback or dropping overrides.
+            renderSubtitleCues?.invoke(latestCueGroup.cues)
         }
         if (!prefs.autoNext) clearPrefetch()
         if (configured) return
@@ -679,10 +677,33 @@ internal class PlaybackSession(
                 )
                 accept(resolved)
                 if (!first.isCompleted) {
-                    first.completeExceptionally(ExtensionPlaybackException(
-                        "The selected provider has no compatible source for this episode.",
-                        PlayerErrorKind.NoSource,
-                    ))
+                    val outcome = requiredProvider?.let { sourceOutcomes[it] }
+                    if (outcome != null) {
+                        diagnosticBuffer.record(
+                            PlaybackDiagnosticEvent(
+                                timestampMs = System.currentTimeMillis(),
+                                stage = "required-provider-no-source",
+                                resourceType = "provider",
+                                detail = "provider=${outcome.providerId} errorKind=${outcome.errorKind ?: "none"} " +
+                                    "message=${PlaybackDiagnosticBuffer.redactText(outcome.errorMessage.orEmpty()).take(180)}",
+                            ),
+                        )
+                    }
+                    val (errKind, errMsg) = when (outcome?.errorKind) {
+                        "RateLimited", "NetworkTimeout" -> PlayerErrorKind.Network to
+                            "Could not reach ${outcome.providerName}. Try again shortly."
+                        "PermissionViolation", "Untrusted" -> PlayerErrorKind.Unauthorized to
+                            "${outcome.providerName} rejected access."
+                        "ExpiredStream" -> PlayerErrorKind.Expired to
+                            "The source from ${outcome.providerName} expired. Retry to refresh."
+                        "UnsupportedMedia" -> PlayerErrorKind.UnsupportedFormat to
+                            "${outcome.providerName} returned an unsupported format."
+                        "ProviderUnavailable", "Timeout", "Internal" -> PlayerErrorKind.ProviderUnavailable to
+                            "${outcome.providerName} is temporarily unavailable."
+                        else -> PlayerErrorKind.NoSource to
+                            "The selected provider has no compatible source for this episode."
+                    }
+                    first.completeExceptionally(ExtensionPlaybackException(errMsg, errKind))
                 }
             } catch (error: CancellationException) {
                 first.cancel(error)
@@ -1097,7 +1118,7 @@ internal class PlaybackSession(
                     private var lastLoggedCueCount = 0
 
                     override fun onCues(cueGroup: CueGroup) {
-                        if (media3Player !== engine) return
+                        if (media3Player !== engine || loadGeneration != generation) return
                         latestCueGroup = cueGroup
                         renderSubtitleCues?.invoke(cueGroup.cues)
                         val count = cueGroup.cues.size

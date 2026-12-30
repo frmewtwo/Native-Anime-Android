@@ -109,7 +109,9 @@ internal object SubtitleProbes {
             .filter { (name, value) ->
                 PlaybackHeaderPolicy.shouldAttachHeader(
                     name, value, target.scheme, target.host, target.port,
-                    media.scheme, media.host, media.port, isExternalSubtitle = true,
+                    media.scheme, media.host, media.port,
+                    isExternalSubtitle = true,
+                    isAuthorizedSubtitleHeader = true,
                 )
             }
         return ProbeScope(target, headers)

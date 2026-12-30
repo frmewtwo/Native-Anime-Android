@@ -205,6 +205,7 @@ internal fun resolvedMediaDataSource(
                     mediaHost = media.host,
                     mediaPort = media.port,
                     isExternalSubtitle = isExternalSubtitle,
+                    isAuthorizedSubtitleHeader = isExternalSubtitle,
                 )
             ) {
                 builder.header(name, value)
@@ -291,7 +292,6 @@ internal class Media3PlayerTransport(
     private var preferText: String? = null
     private var textDisabled: Boolean = initialTextDisabled
     private var autoSelectAssSubtitles: Boolean = false
-    private var autoExcludedAssGroups: Set<TrackGroup> = emptySet()
     private var selectedQualityId: String? = null
 
     fun attach(
@@ -309,7 +309,6 @@ internal class Media3PlayerTransport(
             rawTracks = Tracks.EMPTY
             trackHandles = emptyMap()
             qualityHandles = emptyMap()
-            autoExcludedAssGroups = emptySet()
         }
         snapshot = snapshot.copy(
             speed = speed,
@@ -329,7 +328,6 @@ internal class Media3PlayerTransport(
         this.preferText = preferText
         this.textDisabled = textDisabled
         this.selectedQualityId = null
-        this.autoExcludedAssGroups = emptySet()
         positionMs.longValue = initialPositionMs
         bufferedPositionMs.longValue = initialPositionMs
         rawTracks = Tracks.EMPTY
@@ -573,7 +571,6 @@ internal class Media3PlayerTransport(
                     preferText = SubtitlePolicy.encodePreference(handle.language, option.label, role = option.subtitleRole)
                 }
                 textDisabled = false
-                autoExcludedAssGroups = emptySet()
             }
         }
         onTrackPreferencesChanged(preferAudio, preferText, textDisabled)
@@ -601,99 +598,34 @@ internal class Media3PlayerTransport(
         val active = engine ?: return
         if (textDisabled) return
 
-        val existingTextOverrides = active.trackSelectionParameters.overrides.filterValues {
+        val hasManualOverride = active.trackSelectionParameters.overrides.values.any {
             it.type == C.TRACK_TYPE_TEXT
-        }
-        val hasManualOverride = existingTextOverrides.keys.any { group ->
-            group !in autoExcludedAssGroups
         }
         if (hasManualOverride) return
 
         val textTracks = snapshot.textTracks
         if (textTracks.isEmpty()) return
 
-        // Always keep C.TRACK_TYPE_TEXT enabled when textDisabled is false so manual ASS selection
-        // and non-ASS tracks arriving later (HLS/DASH/external) remain selectable and rendered.
-        if (autoSelectAss && autoExcludedAssGroups.isNotEmpty()) {
-            val builder = active.trackSelectionParameters.buildUpon()
-                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
-            autoExcludedAssGroups.forEach { builder.clearOverride(it) }
-            autoExcludedAssGroups = emptySet()
-            val option = SubtitlePolicy.explicitRoleTrack(textTracks, preferText, autoSelectAss = true)
-            if (option != null) {
-                trackHandles[option.id]?.let { handle ->
-                    builder.setOverrideForType(TrackSelectionOverride(handle.trackGroup, handle.trackIndex))
-                }
-            }
-            active.trackSelectionParameters = builder.build()
-            return
-        }
-
-        if (!autoSelectAss && textTracks.any { it.selected && it.isAss }) {
-            val replacement = SubtitlePolicy.selectPreferredTrackOption(
-                tracks = textTracks,
-                preferredLanguage = preferText,
-                textDisabled = false,
-                autoSelectAss = false,
-            )
-            if (replacement != null) {
-                val handle = trackHandles[replacement.id] ?: return
-                autoExcludedAssGroups = emptySet()
-                active.trackSelectionParameters = active.trackSelectionParameters.buildUpon()
-                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
-                    .clearOverridesOfType(C.TRACK_TYPE_TEXT)
-                    .setOverrideForType(TrackSelectionOverride(handle.trackGroup, handle.trackIndex))
-                    .build()
-            } else {
-                // Exclude only the ASS group(s) from automatic selection without disabling C.TRACK_TYPE_TEXT.
-                val assGroups = textTracks
-                    .filter { it.isAss }
-                    .mapNotNull { trackHandles[it.id]?.trackGroup }
-                    .toSet()
-                if (assGroups.isNotEmpty()) {
-                    val builder = active.trackSelectionParameters.buildUpon()
-                        .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
-                    assGroups.forEach { group ->
-                        builder.addOverride(TrackSelectionOverride(group, emptyList()))
-                    }
-                    autoExcludedAssGroups = assGroups
-                    active.trackSelectionParameters = builder.build()
-                }
-            }
-            return
-        }
-
-        // If a non-ASS track appears after ASS tracks were auto-excluded, clear exclusions and select it.
-        if (!autoSelectAss && autoExcludedAssGroups.isNotEmpty()) {
-            val replacement = SubtitlePolicy.selectPreferredTrackOption(
-                tracks = textTracks,
-                preferredLanguage = preferText,
-                textDisabled = false,
-                autoSelectAss = false,
-            )
-            if (replacement != null) {
-                val handle = trackHandles[replacement.id] ?: return
-                autoExcludedAssGroups = emptySet()
-                active.trackSelectionParameters = active.trackSelectionParameters.buildUpon()
-                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
-                    .clearOverridesOfType(C.TRACK_TYPE_TEXT)
-                    .setOverrideForType(TrackSelectionOverride(handle.trackGroup, handle.trackIndex))
-                    .build()
-            }
-            return
-        }
-
-        val option = SubtitlePolicy.explicitRoleTrack(textTracks, preferText, autoSelectAss = autoSelectAss) ?: return
-        val handle = trackHandles[option.id] ?: return
+        // Always keep C.TRACK_TYPE_TEXT enabled when textDisabled is false.
+        // Rust prefers non-ASS when an equivalent language/role exists and selects ASS as fallback
+        // on ASS-only streams so subtitles never disappear unexpectedly.
+        val preferred = SubtitlePolicy.selectPreferredTrackOption(
+            tracks = textTracks,
+            preferredLanguage = preferText,
+            textDisabled = false,
+            autoSelectAss = autoSelectAss,
+        ) ?: return
+        if (textTracks.any { it.selected && it.id == preferred.id }) return
+        val handle = trackHandles[preferred.id] ?: return
         active.trackSelectionParameters = active.trackSelectionParameters.buildUpon()
             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
             .setOverrideForType(TrackSelectionOverride(handle.trackGroup, handle.trackIndex))
             .build()
     }
 
     override fun disableTextTracks() {
         textDisabled = true
-        autoExcludedAssGroups = emptySet()
         onTrackPreferencesChanged(preferAudio, preferText, true)
         engine?.let { active ->
             active.trackSelectionParameters = active.trackSelectionParameters.buildUpon()
@@ -1172,9 +1104,44 @@ internal fun PlaybackScreen(
                 .collect(mpvTransport::setSubtitleHudLift)
         }
     }
+    val mpvPlainSubtitleView = remember { arrayOfNulls<SubtitleView>(2) }
     val subtitleViews = remember { arrayOfNulls<SubtitleView>(2) }
+    fun applyCueStyleToViews(
+        targets: Array<SubtitleView?>,
+        cues: List<Cue>,
+        preserveAss: Boolean,
+        effectiveBottomMargin: Float,
+    ) {
+        // Use view.setBottomPaddingFraction(effectiveBottomMargin) as the single positioning knob
+        // for bottom dialogue so cues are never double-shifted; only normalize negative line numbers.
+        val visibleCues = if (preserveAss) cues else cues.map { cue ->
+            when {
+                cue.bitmap != null || cue.text == null || cue.line == Cue.DIMEN_UNSET -> cue
+                cue.lineType == Cue.LINE_TYPE_NUMBER && cue.line < 0f ->
+                    cue.buildUpon().setLine(Cue.DIMEN_UNSET, Cue.TYPE_UNSET).build()
+                else -> cue
+            }
+        }
+        val showSubtitles = expandFraction >= 0.85f
+        val both = style.edge == SubtitleEdgePreset.Both
+        targets.forEachIndexed { index, view ->
+            if (view == null) return@forEachIndexed
+            val shadow = index == 1
+            val visible = showSubtitles && (!shadow || both)
+            view.visibility = if (visible) android.view.View.VISIBLE else android.view.View.INVISIBLE
+            view.setApplyEmbeddedStyles(preserveAss)
+            view.setApplyEmbeddedFontSizes(preserveAss)
+            view.setFractionalTextSize(fractionalTextSize)
+            view.setStyle(
+                if (shadow) style.toCaptionStyleCompat(shadowLayer = true, typeface = resolvedTypeface)
+                else captionStyle,
+            )
+            view.setBottomPaddingFraction(effectiveBottomMargin)
+            view.setCues(if (visible) visibleCues else emptyList())
+        }
+    }
     fun renderCues(cues: List<Cue>) {
-        val primary = subtitleViews[0] ?: return
+        val primary = subtitleViews[0] ?: videoView?.subtitleView ?: return
         val hasSelectedAss = media3Player?.currentTracks?.groups?.any { group ->
             group.type == C.TRACK_TYPE_TEXT && (0 until group.length).any { index ->
                 val format = group.getTrackFormat(index)
@@ -1202,33 +1169,7 @@ internal fun PlaybackScreen(
             userBottomMargin = style.bottomMargin,
             hudClearanceFraction = viewportHudClearance,
         )
-        // Use view.setBottomPaddingFraction(effectiveBottomMargin) as the single positioning knob
-        // for bottom dialogue so cues are never double-shifted; only normalize negative line numbers.
-        val visibleCues = if (preserveAss) cues else cues.map { cue ->
-            when {
-                cue.bitmap != null || cue.text == null || cue.line == Cue.DIMEN_UNSET -> cue
-                cue.lineType == Cue.LINE_TYPE_NUMBER && cue.line < 0f ->
-                    cue.buildUpon().setLine(Cue.DIMEN_UNSET, Cue.TYPE_UNSET).build()
-                else -> cue
-            }
-        }
-        val both = style.edge == SubtitleEdgePreset.Both
-        subtitleViews.forEachIndexed { index, view ->
-            if (view == null) return@forEachIndexed
-            val shadow = index == 1
-            view.visibility = if (!shadow || both) android.view.View.VISIBLE else android.view.View.GONE
-            if (!shadow || both) {
-                view.setApplyEmbeddedStyles(preserveAss)
-                view.setApplyEmbeddedFontSizes(preserveAss)
-                view.setFractionalTextSize(fractionalTextSize)
-                view.setStyle(
-                    if (shadow) style.toCaptionStyleCompat(shadowLayer = true, typeface = resolvedTypeface)
-                    else captionStyle,
-                )
-                view.setBottomPaddingFraction(effectiveBottomMargin)
-                view.setCues(visibleCues)
-            }
-        }
+        applyCueStyleToViews(subtitleViews, cues, preserveAss, effectiveBottomMargin)
         val outline = style.edge == SubtitleEdgePreset.Outline || style.edge == SubtitleEdgePreset.Both
         val shadow = style.edge == SubtitleEdgePreset.DropShadow || style.edge == SubtitleEdgePreset.Both
         media3Transport.updateSubtitleEngineState(
@@ -1300,11 +1241,46 @@ internal fun PlaybackScreen(
                 Modifier.fillMaxSize()
             }
             if (activeEngineKind == PlayerEngineKind.LibMpv) {
-                androidx.compose.runtime.key(mpvTransport) {
-                    MpvVideoSurface(
-                        transport = mpvTransport,
-                        modifier = videoTransformModifier,
-                        cornerRadiusPx = activeVideoCornerPx,
+                val mpvPlainCues = mpvTransport.plainSubtitleCues
+                val mpvViewportMargin = resolveEffectiveSubtitleBottomMargin(
+                    userBottomMargin = style.bottomMargin,
+                    hudClearanceFraction = hudClearanceFraction.value,
+                )
+                Box(Modifier.fillMaxSize()) {
+                    androidx.compose.runtime.key(mpvTransport) {
+                        MpvVideoSurface(
+                            transport = mpvTransport,
+                            modifier = videoTransformModifier,
+                            cornerRadiusPx = activeVideoCornerPx,
+                        )
+                    }
+                    // Zangetsu plain-mode overlay: renders Spyou-MPV sub-text with Android SubtitleView
+                    // when overrideAssStyles is enabled and the active track is text (not bitmap).
+                    AndroidView(
+                        factory = { viewContext ->
+                            android.widget.FrameLayout(viewContext).apply {
+                                isClickable = false
+                                isFocusable = false
+                                importantForAccessibility = android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                                for (layer in 1 downTo 0) {
+                                    mpvPlainSubtitleView[layer] = SubtitleView(viewContext).also { view ->
+                                        addView(view, android.widget.FrameLayout.LayoutParams(-1, -1))
+                                    }
+                                }
+                            }
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                        update = {
+                            applyCueStyleToViews(
+                                targets = mpvPlainSubtitleView,
+                                cues = mpvPlainCues,
+                                preserveAss = false,
+                                effectiveBottomMargin = mpvViewportMargin,
+                            )
+                        },
+                        onRelease = {
+                            mpvPlainSubtitleView.fill(null)
+                        },
                     )
                 }
             } else {
@@ -1328,16 +1304,32 @@ internal fun PlaybackScreen(
                                     }
                                     clipToOutline = activeVideoCornerPx > 0.5f
                                 }
-                                // Hide stock SubtitleView inside AspectRatioFrameLayout so video resize/crop/stretch
-                                // never transforms subtitle geometry.
-                                subtitleView?.visibility = android.view.View.GONE
+                                // Reparent stock SubtitleView out of AspectRatioFrameLayout into the root
+                                // PlayerView viewport (Zangetsu pattern) so cues never detach or distort.
+                                keepSubtitlesInViewport()
+                                subtitleViews[0] = subtitleView
+                                renderSubtitleCues = ::renderCues
+                                subtitleOverlayDiagnostics = {
+                                    subtitleViews[0]?.let { v ->
+                                        "reparented=${v.parent === this} vis=${v.visibility == android.view.View.VISIBLE} size=${v.width}x${v.height} shadowVis=${subtitleViews[1]?.visibility == android.view.View.VISIBLE}"
+                                    } ?: "attached=false"
+                                }
                             }
                         },
-                        modifier = videoTransformModifier,
+                        modifier = Modifier.fillMaxSize(),
                         update = {
                             if (it.player !== media3Player) it.player = media3Player
                             if (it.resizeMode != resizeMode) it.resizeMode = resizeMode
-                            it.subtitleView?.visibility = android.view.View.GONE
+                            it.keepSubtitlesInViewport()
+                            // Apply pinch-zoom/pan strictly to exo_content_frame so reparented subtitles stay screen-aligned.
+                            val contentFrame = it.findViewById<android.view.View>(androidx.media3.ui.R.id.exo_content_frame)
+                            if (contentFrame != null) {
+                                val applyZoom = videoZoom > 1.001f && isExpanded
+                                contentFrame.scaleX = if (applyZoom) videoZoom else 1f
+                                contentFrame.scaleY = if (applyZoom) videoZoom else 1f
+                                contentFrame.translationX = if (applyZoom) videoPanX else 0f
+                                contentFrame.translationY = if (applyZoom) videoPanY else 0f
+                            }
                             if (android.os.Build.VERSION.SDK_INT >= 31) {
                                 val prev = it.tag as? Float ?: -1f
                                 if (kotlin.math.abs(prev - activeVideoCornerPx) > 0.5f) {
@@ -1346,47 +1338,44 @@ internal fun PlaybackScreen(
                                     it.invalidateOutline()
                                 }
                             }
+                            subtitleViews[0] = it.subtitleView
+                            renderSubtitleCues = ::renderCues
+                            subtitleOverlayDiagnostics = {
+                                subtitleViews[0]?.let { v ->
+                                    "reparented=${v.parent === it} vis=${v.visibility == android.view.View.VISIBLE} size=${v.width}x${v.height} shadowVis=${subtitleViews[1]?.visibility == android.view.View.VISIBLE}"
+                                } ?: "attached=false"
+                            }
+                            renderCues(latestCueGroup.cues)
                         },
                         onRelease = {
+                            renderSubtitleCues = null
+                            subtitleOverlayDiagnostics = null
+                            subtitleViews[0] = null
                             it.player = null
                             if (videoView === it) {
                                 videoView = null
                             }
                         },
                     )
-                    // Independent subtitle viewport decoupled from video transforms (Fit / Crop / Stretch / zoom / pan).
-                    // Hidden while minimized so tiny mini-player thumbnails never display unreadable micro-text.
-                    if (expandFraction >= 0.85f) {
-                        AndroidView(
-                            factory = { viewContext ->
-                                android.widget.FrameLayout(viewContext).apply {
-                                    isClickable = false
-                                    isFocusable = false
-                                    importantForAccessibility = android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO
-                                    for (layer in 1 downTo 0) {
-                                        subtitleViews[layer] = SubtitleView(viewContext).also { view ->
-                                            addView(view, android.widget.FrameLayout.LayoutParams(-1, -1))
-                                        }
-                                    }
-                                }
-                            },
-                            modifier = Modifier.fillMaxSize(),
-                            update = {
-                                renderSubtitleCues = ::renderCues
-                                subtitleOverlayDiagnostics = {
-                                    subtitleViews[0]?.let { v ->
-                                        "vis=${v.visibility == android.view.View.VISIBLE} size=${v.width}x${v.height} shadowVis=${subtitleViews[1]?.visibility == android.view.View.VISIBLE}"
-                                    } ?: "attached=false"
-                                }
-                                renderCues(latestCueGroup.cues)
-                            },
-                            onRelease = {
-                                renderSubtitleCues = null
-                                subtitleOverlayDiagnostics = null
-                                subtitleViews.fill(null)
-                            },
-                        )
-                    }
+                    // Persistent shadow layer for the "Both" edge preset (never unmounted so cues stay smooth).
+                    AndroidView(
+                        factory = { viewContext ->
+                            SubtitleView(viewContext).apply {
+                                isClickable = false
+                                isFocusable = false
+                                importantForAccessibility = android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                                subtitleViews[1] = this
+                            }
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                        update = {
+                            subtitleViews[1] = it
+                            renderCues(latestCueGroup.cues)
+                        },
+                        onRelease = {
+                            subtitleViews[1] = null
+                        },
+                    )
                 }
             }
         }
@@ -1827,4 +1816,28 @@ internal fun resolveMpvReadableUri(context: Context, uri: Uri): Uri {
         }
     }
     return if (outFile.exists()) Uri.fromFile(outFile) else uri
+}
+
+/**
+ * Reparents PlayerView's stock SubtitleView out of AspectRatioFrameLayout directly into the root
+ * PlayerView viewport (matching Spyou/Zangetsu's SubtitleViewport.kt) so aspect ratio, crop,
+ * stretch, orientation, and mini-player transitions never detach or distort subtitles.
+ */
+@OptIn(UnstableApi::class)
+internal fun PlayerView.keepSubtitlesInViewport() {
+    val subtitles = subtitleView ?: return
+    if (subtitles.parent === this) return
+    val parent = subtitles.parent as? android.view.ViewGroup ?: return
+    val content = findViewById<android.view.View>(androidx.media3.ui.R.id.exo_content_frame) ?: return
+    val contentIndex = indexOfChild(content)
+    if (contentIndex < 0) return
+    parent.removeView(subtitles)
+    addView(
+        subtitles,
+        contentIndex + 1,
+        android.widget.FrameLayout.LayoutParams(
+            android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+            android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+        ),
+    )
 }

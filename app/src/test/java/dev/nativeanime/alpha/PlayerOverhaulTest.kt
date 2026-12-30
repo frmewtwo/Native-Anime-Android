@@ -157,12 +157,21 @@ class PlayerOverhaulTest {
         val defaults = SubtitleStyleConfig()
         assertTrue(defaults.overrideAssStyles)
         assertFalse(defaults.autoSelectAssSubtitles)
-        // Even with overrideAssStyles=true, auto-select must NOT pick ASS automatically when autoSelectAssSubtitles=false.
-        assertNull(
+        // ASS styling override stays independent of selection; ASS-only streams select ASS as fallback.
+        assertEquals(
+            "Text:1",
             SubtitlePolicy.selectPreferredTrackOption(
                 tracks = assOnly,
                 preferredLanguage = "en:standard",
                 textDisabled = false,
+                autoSelectAss = defaults.autoSelectAssSubtitles,
+            )?.id,
+        )
+        assertNull(
+            SubtitlePolicy.selectPreferredTrackOption(
+                tracks = assOnly,
+                preferredLanguage = "en:standard",
+                textDisabled = true,
                 autoSelectAss = defaults.autoSelectAssSubtitles,
             ),
         )
@@ -183,7 +192,7 @@ class PlayerOverhaulTest {
     }
 
     @Test
-    fun autoSelectAssFalseSkipsAssEvenWhenOnlyOrDefaultTrack() {
+    fun autoSelectAssFalseFallsBackToAssWhenOnlyTrack() {
         val assOnly = listOf(
             PlayerTrackOption(
                 id = "Text:1",
@@ -196,19 +205,29 @@ class PlayerOverhaulTest {
                 isAss = true,
             ),
         )
-        assertNull(
+        assertEquals(
+            "Text:1",
             SubtitlePolicy.selectPreferredTrackOption(
                 tracks = assOnly,
                 preferredLanguage = "en:standard",
                 textDisabled = false,
                 autoSelectAss = false,
-            ),
+            )?.id,
         )
-        assertNotNull(
+        assertEquals(
+            "Text:1",
             SubtitlePolicy.selectPreferredTrackOption(
                 tracks = assOnly,
                 preferredLanguage = "en:standard",
                 textDisabled = false,
+                autoSelectAss = true,
+            )?.id,
+        )
+        assertNull(
+            SubtitlePolicy.selectPreferredTrackOption(
+                tracks = assOnly,
+                preferredLanguage = "en:standard",
+                textDisabled = true,
                 autoSelectAss = true,
             ),
         )
@@ -248,7 +267,7 @@ class PlayerOverhaulTest {
     }
 
     @Test
-    fun forcedSignsPairingRespectsAutoSelectAss() {
+    fun forcedSignsPairingFallsBackToAssSignsAndPrefersNonAss() {
         val primary = PlayerTrackOption(
             id = "Text:1",
             kind = PlayerTrackKind.Text,
@@ -267,7 +286,63 @@ class PlayerOverhaulTest {
             subtitleRole = SubtitleTrackRole.SignsAndSongs,
             isAss = true,
         )
-        assertNull(SubtitlePolicy.secondaryTrack(primary, listOf(primary, assSigns), autoSelectAss = false))
+        val vttSigns = PlayerTrackOption(
+            id = "Text:3",
+            kind = PlayerTrackKind.Text,
+            label = "English Signs & Songs (VTT)",
+            language = "en",
+            selected = false,
+            subtitleRole = SubtitleTrackRole.SignsAndSongs,
+            isAss = false,
+        )
+        assertEquals("Text:2", SubtitlePolicy.secondaryTrack(primary, listOf(primary, assSigns), autoSelectAss = false)?.id)
+        assertEquals("Text:3", SubtitlePolicy.secondaryTrack(primary, listOf(primary, assSigns, vttSigns), autoSelectAss = false)?.id)
         assertEquals("Text:2", SubtitlePolicy.secondaryTrack(primary, listOf(primary, assSigns), autoSelectAss = true)?.id)
+    }
+
+    @Test
+    fun crossOriginAuthorizedSubtitleHeadersAllowContextAndBlockCredentialsOrCustom() {
+        assertTrue(
+            PlaybackHeaderPolicy.shouldAttachHeader(
+                headerName = "Referer",
+                headerValue = "https://megaplay.buzz/",
+                requestScheme = "https",
+                requestHost = "subs.cdn.example",
+                requestPort = 443,
+                mediaScheme = "https",
+                mediaHost = "video.cdn.example",
+                mediaPort = 443,
+                isExternalSubtitle = true,
+                isAuthorizedSubtitleHeader = true,
+            ),
+        )
+        assertTrue(
+            PlaybackHeaderPolicy.shouldAttachHeader(
+                headerName = "User-Agent",
+                headerValue = "Mozilla/5.0",
+                requestScheme = "https",
+                requestHost = "subs.cdn.example",
+                requestPort = 443,
+                mediaScheme = "https",
+                mediaHost = "video.cdn.example",
+                mediaPort = 443,
+                isExternalSubtitle = true,
+                isAuthorizedSubtitleHeader = true,
+            ),
+        )
+        assertFalse(
+            PlaybackHeaderPolicy.shouldAttachHeader(
+                headerName = "X-Custom-Header",
+                headerValue = "value",
+                requestScheme = "https",
+                requestHost = "subs.cdn.example",
+                requestPort = 443,
+                mediaScheme = "https",
+                mediaHost = "video.cdn.example",
+                mediaPort = 443,
+                isExternalSubtitle = true,
+                isAuthorizedSubtitleHeader = true,
+            ),
+        )
     }
 }

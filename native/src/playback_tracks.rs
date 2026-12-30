@@ -24,6 +24,7 @@ pub struct PlaybackSubtitleTrack {
     pub role: PlaybackSubtitleRole,
     pub default_track: bool,
     pub eligible: bool,
+    pub is_ass: bool,
 }
 
 #[derive(Clone, Copy, Debug, uniffi::Enum)]
@@ -40,6 +41,7 @@ pub fn choose_playback_subtitle(
     role: Option<PlaybackSubtitleRole>,
     disabled: bool,
     selection: PlaybackSubtitleSelection,
+    prefer_non_ass: bool,
 ) -> Option<u32> {
     use PlaybackSubtitleSelection as Mode;
     if disabled {
@@ -49,6 +51,7 @@ pub fn choose_playback_subtitle(
         .iter()
         .enumerate()
         .filter(|(_, track)| track.eligible);
+    let ass_penalty = |track: &PlaybackSubtitleTrack| prefer_non_ass && track.is_ass;
     let lang = language.as_deref();
     let chosen = match selection {
         Mode::Preferred if lang.is_some() => eligible
@@ -57,25 +60,49 @@ pub fn choose_playback_subtitle(
             })
             .min_by_key(|(_, track)| {
                 let role_penalty = role.is_some_and(|role| role != track.role);
-                (role_penalty, track.role.rank(), !track.default_track)
+                (
+                    role_penalty,
+                    ass_penalty(track),
+                    track.role.rank(),
+                    !track.default_track,
+                )
             }),
         Mode::Preferred => eligible
             .clone()
-            .find(|(_, track)| track.default_track)
+            .filter(|(_, track)| !ass_penalty(track) && track.default_track)
+            .min_by_key(|(_, track)| track.role.rank())
             .or_else(|| {
                 eligible
+                    .clone()
+                    .filter(|(_, track)| {
+                        !ass_penalty(track)
+                            && (track.language.as_deref() == Some("en")
+                                || track.label_language.as_deref() == Some("en"))
+                    })
+                    .min_by_key(|(_, track)| track.role.rank())
+            })
+            .or_else(|| {
+                eligible
+                    .clone()
+                    .filter(|(_, track)| track.default_track)
+                    .min_by_key(|(_, track)| (ass_penalty(track), track.role.rank()))
+            })
+            .or_else(|| {
+                eligible
+                    .clone()
                     .filter(|(_, track)| {
                         track.language.as_deref() == Some("en")
                             || track.label_language.as_deref() == Some("en")
                     })
-                    .min_by_key(|(_, track)| track.role.rank())
-            }),
+                    .min_by_key(|(_, track)| (ass_penalty(track), track.role.rank()))
+            })
+            .or_else(|| eligible.min_by_key(|(_, track)| (ass_penalty(track), track.role.rank()))),
         Mode::ExactRole if lang.is_some() && role.is_some() => eligible
             .filter(|(_, track)| {
                 (track.language.as_deref() == lang || track.label_language.as_deref() == lang)
                     && Some(track.role) == role
             })
-            .min_by_key(|(_, track)| !track.default_track),
+            .min_by_key(|(_, track)| (ass_penalty(track), !track.default_track)),
         Mode::Secondary if lang.is_some() => eligible
             .filter(|(_, track)| {
                 (track.language.as_deref() == lang || track.label_language.as_deref() == lang)
@@ -84,7 +111,12 @@ pub fn choose_playback_subtitle(
                         PlaybackSubtitleRole::Forced | PlaybackSubtitleRole::Signs
                     )
             })
-            .min_by_key(|(_, track)| track.role != PlaybackSubtitleRole::Signs),
+            .min_by_key(|(_, track)| {
+                (
+                    ass_penalty(track),
+                    track.role != PlaybackSubtitleRole::Signs,
+                )
+            }),
         _ => None,
     };
     chosen.map(|(index, _)| index as u32)
@@ -105,6 +137,7 @@ mod tests {
             role,
             default_track,
             eligible: true,
+            is_ass: false,
         }
     }
 
@@ -125,7 +158,8 @@ mod tests {
                     Some("en".into()),
                     Some(Forced),
                     false,
-                    mode
+                    mode,
+                    true,
                 ),
                 Some(1)
             );
@@ -135,7 +169,8 @@ mod tests {
                     Some("en".into()),
                     Some(Forced),
                     true,
-                    mode
+                    mode,
+                    true,
                 ),
                 None
             );
@@ -157,6 +192,7 @@ mod tests {
                 None,
                 false,
                 PlaybackSubtitleSelection::Secondary,
+                true,
             )
         };
         assert_eq!(select(tracks.clone()), Some(2));
@@ -174,6 +210,7 @@ mod tests {
                 role: Forced,
                 default_track: false,
                 eligible: true,
+                is_ass: false,
             },
             PlaybackSubtitleTrack {
                 language: None,
@@ -181,6 +218,7 @@ mod tests {
                 role: Signs,
                 default_track: false,
                 eligible: true,
+                is_ass: false,
             },
         ];
         assert_eq!(
@@ -189,7 +227,8 @@ mod tests {
                 Some("en".into()),
                 Some(Forced),
                 false,
-                PlaybackSubtitleSelection::ExactRole
+                PlaybackSubtitleSelection::ExactRole,
+                true,
             ),
             Some(0)
         );
@@ -199,9 +238,107 @@ mod tests {
                 Some("en".into()),
                 None,
                 false,
-                PlaybackSubtitleSelection::Secondary
+                PlaybackSubtitleSelection::Secondary,
+                true,
             ),
             Some(1)
+        );
+    }
+
+    #[test]
+    fn prefers_non_ass_when_equivalent_exists_and_falls_back_to_ass_when_only_format() {
+        use PlaybackSubtitleRole::*;
+        let mut ass = subtitle("en", Dialogue, true);
+        ass.is_ass = true;
+        let vtt = subtitle("en", Dialogue, false);
+
+        // With both ASS (default) and VTT available, prefer_non_ass selects VTT.
+        assert_eq!(
+            choose_playback_subtitle(
+                vec![ass.clone(), vtt.clone()],
+                Some("en".into()),
+                None,
+                false,
+                PlaybackSubtitleSelection::Preferred,
+                true,
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            choose_playback_subtitle(
+                vec![ass.clone(), vtt.clone()],
+                None,
+                None,
+                false,
+                PlaybackSubtitleSelection::Preferred,
+                true,
+            ),
+            Some(1)
+        );
+        // When prefer_non_ass is false, honor default_track (ASS).
+        assert_eq!(
+            choose_playback_subtitle(
+                vec![ass.clone(), vtt],
+                Some("en".into()),
+                None,
+                false,
+                PlaybackSubtitleSelection::Preferred,
+                false,
+            ),
+            Some(0)
+        );
+        // When ASS is the ONLY available track, STILL select it as fallback (never return None).
+        assert_eq!(
+            choose_playback_subtitle(
+                vec![ass.clone()],
+                Some("en".into()),
+                Some(Dialogue),
+                false,
+                PlaybackSubtitleSelection::Preferred,
+                true,
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            choose_playback_subtitle(
+                vec![ass.clone()],
+                None,
+                None,
+                false,
+                PlaybackSubtitleSelection::Preferred,
+                true,
+            ),
+            Some(0)
+        );
+        // Explicitly disabling subtitles still returns None on ASS-only streams.
+        assert_eq!(
+            choose_playback_subtitle(
+                vec![ass],
+                Some("en".into()),
+                Some(Dialogue),
+                true,
+                PlaybackSubtitleSelection::Preferred,
+                true,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn falls_back_to_only_non_english_default_or_single_track_when_no_preference() {
+        use PlaybackSubtitleRole::*;
+        let mut es_ass = subtitle("es", Dialogue, false);
+        es_ass.is_ass = true;
+        assert_eq!(
+            choose_playback_subtitle(
+                vec![es_ass],
+                None,
+                None,
+                false,
+                PlaybackSubtitleSelection::Preferred,
+                true,
+            ),
+            Some(0)
         );
     }
 }
