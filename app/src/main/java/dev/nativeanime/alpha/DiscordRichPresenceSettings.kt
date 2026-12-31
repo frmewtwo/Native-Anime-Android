@@ -124,11 +124,21 @@ internal fun DiscordRichPresenceSheetContent(
                     color = statusColor,
                 )
             }
+            val detail = snapshot?.lastError?.takeIf { it.isNotBlank() }
+                ?: snapshot?.lastDiagnostic?.takeIf { it.isNotBlank() }
+            if (prefs.enabled && detail != null) {
+                SettingsText(
+                    detail,
+                    size = 12,
+                    color = if (snapshot?.lastError != null) palette.error else palette.muted,
+                )
+            }
             if (canReconnect) {
+                val context = androidx.compose.ui.platform.LocalContext.current
                 SettingsActionButton(
                     label = "Reconnect",
                     accent = true,
-                    onClick = { DiscordPresenceHost.reconnect() },
+                    onClick = { DiscordPresenceHost.reconnect(context) },
                 )
             }
         }

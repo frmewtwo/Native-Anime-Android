@@ -22,31 +22,39 @@ import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.IBinder
+import android.os.SystemClock
 import android.util.Log
 import com.discord.socialsdk.rpc.IDiscordRpcCallback
 import com.discord.socialsdk.rpc.IDiscordRpcConnection
 import com.discord.socialsdk.rpc.IDiscordRpcService
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 
 internal sealed interface DiscordConnectResult {
-    data class Connected(val handle: DiscordIpcConnection) : DiscordConnectResult
+    data class Connected(
+        val handle: DiscordIpcConnection,
+        val component: String,
+        val handshakeMs: Long,
+    ) : DiscordConnectResult
+
     data class Unavailable(val reason: String) : DiscordConnectResult
     data class Failed(val reason: String) : DiscordConnectResult
 }
 
 internal class DiscordIpcConnection private constructor(
+    val id: Long,
+    val componentName: String,
     private val appContext: Context,
     private val serviceConnection: ServiceConnection,
     private val rpcConnection: IDiscordRpcConnection,
 ) {
-    @Volatile
-    private var closed = false
+    private val closed = AtomicBoolean(false)
 
     val isOpen: Boolean
-        get() = !closed && runCatching { rpcConnection.asBinder().isBinderAlive }.getOrDefault(false)
+        get() = !closed.get() && runCatching { rpcConnection.asBinder().isBinderAlive }.getOrDefault(false)
 
     fun sendFrame(frame: String): Boolean {
         if (!isOpen) return false
@@ -54,22 +62,22 @@ internal class DiscordIpcConnection private constructor(
             rpcConnection.sendFrame(frame)
             true
         }.onFailure {
-            Log.w(TAG, "Discord RPC sendFrame failed", it)
+            Log.w(TAG, "[#$id] Discord RPC sendFrame failed", it)
         }.getOrDefault(false)
     }
 
     fun close() {
-        if (closed) return
-        closed = true
+        if (!closed.compareAndSet(false, true)) return
         runCatching { rpcConnection.disconnect() }
-            .onFailure { Log.d(TAG, "Discord RPC disconnect ignored", it) }
+            .onFailure { Log.d(TAG, "[#$id] Discord RPC disconnect ignored", it) }
         runCatching { appContext.unbindService(serviceConnection) }
-            .onFailure { Log.d(TAG, "Discord RPC unbind ignored", it) }
+            .onFailure { Log.d(TAG, "[#$id] Discord RPC unbind ignored", it) }
     }
 
     companion object {
         private const val TAG = "DiscordIpcBridge"
         private const val RPC_ACTION = "com.discord.socialsdk.rpc.IDiscordRpcService"
+        private val nextConnectionId = AtomicLong(1L)
 
         private val DISCORD_PACKAGES = listOf(
             "com.discord",
@@ -129,16 +137,30 @@ internal class DiscordIpcConnection private constructor(
             context: Context,
             applicationId: Long,
             rpcVersion: String,
-            timeoutMs: Long = 3_000L,
-            onDisconnected: (String?) -> Unit,
+            timeoutMs: Long = 4_000L,
+            onDiagnostic: (String) -> Unit,
+            onFrame: (connectionId: Long, frame: String) -> Unit,
+            onDisconnected: (connectionId: Long, reason: String?) -> Unit,
         ): DiscordConnectResult {
-            val component = runCatching { findRpcComponent(context) }.getOrNull()
+            val connectionId = nextConnectionId.getAndIncrement()
+            val startMs = SystemClock.elapsedRealtime()
+
+            val component = runCatching { findRpcComponent(context) }
+                .onFailure {
+                    Log.w(TAG, "[#$connectionId] PackageManager lookup threw", it)
+                }
+                .getOrNull()
                 ?: return DiscordConnectResult.Unavailable(
-                    "Discord RPC service not found (missing, outdated, or package visibility blocked)",
+                    "Discord RPC service not found (missing, outdated, or queries blocked)",
                 )
+
+            val componentLabel = component.flattenToShortString()
+            onDiagnostic("Binding $componentLabel…")
+            Log.i(TAG, "[#$connectionId] Binding Discord RPC component $componentLabel")
 
             val appContext = context.applicationContext
             val intent = Intent(RPC_ACTION).setComponent(component)
+            var bindFailure: String? = null
 
             val bound = withTimeoutOrNull(timeoutMs) {
                 suspendCancellableCoroutine<Pair<IBinder, ServiceConnection>?> { cont ->
@@ -152,6 +174,8 @@ internal class DiscordIpcConnection private constructor(
                     val serviceConnection = object : ServiceConnection {
                         override fun onServiceConnected(name: ComponentName?, serviceBinder: IBinder?) {
                             if (serviceBinder == null) {
+                                bindFailure = "onServiceConnected returned null binder"
+                                Log.w(TAG, "[#$connectionId] $bindFailure")
                                 safeResume(null)
                                 return
                             }
@@ -159,27 +183,35 @@ internal class DiscordIpcConnection private constructor(
                         }
 
                         override fun onServiceDisconnected(name: ComponentName?) {
-                            onDisconnected("Discord service disconnected")
+                            Log.w(TAG, "[#$connectionId] onServiceDisconnected: ${name?.flattenToShortString()}")
+                            onDisconnected(connectionId, "Discord service disconnected")
                         }
 
                         override fun onBindingDied(name: ComponentName?) {
+                            bindFailure = "Discord service binding died"
+                            Log.w(TAG, "[#$connectionId] $bindFailure")
                             safeResume(null)
-                            onDisconnected("Discord service binding died")
+                            onDisconnected(connectionId, bindFailure)
                         }
 
                         override fun onNullBinding(name: ComponentName?) {
+                            bindFailure = "Discord service returned null binding"
+                            Log.w(TAG, "[#$connectionId] $bindFailure")
                             safeResume(null)
-                            onDisconnected("Discord service returned null binding")
+                            onDisconnected(connectionId, bindFailure)
                         }
                     }
 
                     val ok = runCatching {
                         appContext.bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE)
-                    }.onFailure {
-                        Log.w(TAG, "bindService failed for $component", it)
+                    }.onFailure { err ->
+                        bindFailure = "${err::class.java.simpleName}: ${err.message ?: "bindService threw"}"
+                        Log.w(TAG, "[#$connectionId] bindService threw for $componentLabel", err)
                     }.getOrDefault(false)
 
                     if (!ok) {
+                        if (bindFailure == null) bindFailure = "bindService returned false for $componentLabel"
+                        Log.w(TAG, "[#$connectionId] $bindFailure")
                         safeResume(null)
                         return@suspendCancellableCoroutine
                     }
@@ -187,32 +219,59 @@ internal class DiscordIpcConnection private constructor(
                     cont.invokeOnCancellation {
                         resumed.set(true)
                         runCatching { appContext.unbindService(serviceConnection) }
+                            .onFailure { Log.d(TAG, "[#$connectionId] Unbind ignored on cancel", it) }
                     }
                 }
-            } ?: return DiscordConnectResult.Failed("Timed out binding to Discord RPC service")
+            }
+
+            if (bound == null) {
+                val reason = bindFailure ?: "Timed out binding to $componentLabel after ${timeoutMs}ms"
+                return DiscordConnectResult.Failed(reason)
+            }
 
             val (binder, connection) = bound
             val service = IDiscordRpcService.Stub.asInterface(binder)
             val callback = object : IDiscordRpcCallback.Stub() {
-                override fun onFrame(frame: String?) = Unit
+                override fun onFrame(frame: String?) {
+                    if (!frame.isNullOrBlank()) {
+                        onFrame(connectionId, frame)
+                    }
+                }
+
                 override fun onClose(code: Int, message: String?) {
-                    onDisconnected(message?.takeIf { it.isNotBlank() } ?: "Closed ($code)")
+                    val reason = message?.takeIf { it.isNotBlank() } ?: "Closed ($code)"
+                    Log.w(TAG, "[#$connectionId] Discord RPC onClose: $code $reason")
+                    onDisconnected(connectionId, reason)
                 }
             }
 
+            onDiagnostic("Handshaking appId=$applicationId v$rpcVersion…")
+            var connectFailure: String? = null
             val rpcConnection = runCatching {
                 service.connect(applicationId, rpcVersion, callback)
-            }.onFailure {
-                Log.w(TAG, "Discord RPC connect() failed", it)
+            }.onFailure { err ->
+                connectFailure = "${err::class.java.simpleName}: ${err.message ?: "connect() threw"}"
+                Log.w(TAG, "[#$connectionId] Discord RPC connect() failed", err)
             }.getOrNull()
 
             if (rpcConnection == null) {
                 runCatching { appContext.unbindService(connection) }
-                return DiscordConnectResult.Failed("Discord rejected RPC handshake")
+                val reason = connectFailure ?: "Discord rejected RPC handshake (null connection)"
+                return DiscordConnectResult.Failed(reason)
             }
 
+            val handshakeMs = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(0L)
+            Log.i(TAG, "[#$connectionId] Connected to $componentLabel in ${handshakeMs}ms")
             return DiscordConnectResult.Connected(
-                DiscordIpcConnection(appContext, connection, rpcConnection),
+                handle = DiscordIpcConnection(
+                    id = connectionId,
+                    componentName = componentLabel,
+                    appContext = appContext,
+                    serviceConnection = connection,
+                    rpcConnection = rpcConnection,
+                ),
+                component = componentLabel,
+                handshakeMs = handshakeMs,
             )
         }
     }

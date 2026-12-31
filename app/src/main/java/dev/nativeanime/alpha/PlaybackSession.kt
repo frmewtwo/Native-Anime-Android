@@ -178,6 +178,32 @@ internal class PlaybackSession(
                 StillExtensionController.setActivePlaybackIfInitialized(it)
             }
         }
+        scope.launch {
+            snapshotFlow {
+                val active = activeTransport
+                val snap = active.snapshot
+                val ep = request.episodes.getOrNull(index)
+                if (ep == null) null else {
+                    uniffi.native_anime_core.DiscordPlaybackInput(
+                        animeTitle = request.animeTitle,
+                        episodeNumber = ep.number.takeIf { it > 0 }?.toUInt(),
+                        episodeTitle = ep.title,
+                        artworkUrl = ep.thumbnailUrl?.takeIf { it.isNotBlank() }
+                            ?: DiscordPresenceHost.resolvedCoverFor(request.animeId),
+                        phase = mapPlaybackPhaseForDiscord(snap),
+                        playIntent = playIntent,
+                        positionMs = active.positionMs.longValue.coerceAtLeast(0L),
+                        durationMs = snap.durationMs.coerceAtLeast(ep.durationMs ?: 0L).coerceAtLeast(0L),
+                        speed = speed,
+                        pid = android.os.Process.myPid().toUInt(),
+                    )
+                }
+            }.collect { input ->
+                if (!closed) {
+                    DiscordPresenceHost.updatePlayback(input)
+                }
+            }
+        }
         media3Transport.onSpeedChanged = {
             speed = it
             persist()

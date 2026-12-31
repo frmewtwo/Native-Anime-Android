@@ -15,6 +15,8 @@ import uniffi.native_anime_core.discordDefaultConfig
 import uniffi.native_anime_core.discordLogoAssetKey
 import uniffi.native_anime_core.discordRpcVersion
 
+import uniffi.native_anime_core.DiscordPublishState
+
 class DiscordPresenceBridgeTest {
 
     @Test
@@ -114,8 +116,35 @@ class DiscordPresenceBridgeTest {
         assertTrue(frame.contains("\"small_text\":\"still.\""))
         assertFalse(frame.contains("\"buttons\""))
         assertEquals(DiscordConnectionState.CONNECTED, engine.snapshot().connectionState)
+        assertEquals(DiscordPublishState.PUBLISHING, engine.snapshot().publishState)
 
-        val clear = engine.clearAndDisconnect(1234u, "n3")
+        engine.onFrame("""{"cmd":"SET_ACTIVITY","nonce":"n2","data":{}}""", 1_600uL)
+        assertEquals(DiscordPublishState.ACCEPTED, engine.snapshot().publishState)
+
+        val clearOnly = engine.clearPresence(1234u, "n3")
+        assertTrue(clearOnly is DiscordPresenceAction.SendClear)
+        assertEquals(DiscordConnectionState.CONNECTED, engine.snapshot().connectionState)
+
+        engine.evaluate(input, 6_000uL, 1_700_000_005_000uL, "n4")
+        val clear = engine.clearAndDisconnect(1234u, "n5")
         assertTrue(clear is DiscordPresenceAction.ClearAndDisconnect)
+        assertEquals(DiscordConnectionState.DISCONNECTED, engine.snapshot().connectionState)
+    }
+
+    @Test
+    fun manualReconnectWhileIdleStaysConnectedAndHandlesErrorFrames() {
+        val engine = DiscordPresenceEngine()
+        engine.configure(DiscordPresencePrefs(enabled = true).toNativeConfig())
+
+        assertEquals(DiscordPresenceAction.Connect, engine.requestReconnect())
+        engine.onConnected()
+        assertEquals(DiscordPresenceAction.Noop, engine.evaluate(null, 2_000uL, 1_700_000_001_000uL, "n1"))
+        assertEquals(DiscordConnectionState.CONNECTED, engine.snapshot().connectionState)
+        assertEquals(DiscordPublishState.IDLE, engine.snapshot().publishState)
+        assertEquals("Connected · Idle", engine.snapshot().statusMessage)
+
+        engine.onFrame("""{"cmd":"SET_ACTIVITY","evt":"ERROR","data":{"code":5000,"message":"Rejected"}}""", 2_100uL)
+        assertEquals(DiscordPublishState.REJECTED, engine.snapshot().publishState)
+        assertEquals("Discord error 5000: Rejected", engine.snapshot().lastError)
     }
 }

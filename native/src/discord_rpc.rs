@@ -122,13 +122,25 @@ pub struct DiscordPlaybackInput {
     pub pid: u32,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, uniffi::Enum)]
+pub enum DiscordPublishState {
+    #[default]
+    Idle,
+    Publishing,
+    Accepted,
+    Rejected,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct DiscordPresenceSnapshot {
     pub connection_state: DiscordConnectionState,
+    pub publish_state: DiscordPublishState,
     pub status_message: String,
     pub last_error: Option<String>,
+    pub last_diagnostic: Option<String>,
     pub retry_count: u32,
     pub active_summary: Option<String>,
+    pub pending_nonce: Option<String>,
     pub next_wake_ms: Option<u64>,
 }
 
@@ -137,6 +149,7 @@ pub enum DiscordPresenceAction {
     Noop,
     Connect,
     SendFrame { frame: String },
+    SendClear { clear_frame: String },
     ClearAndDisconnect { clear_frame: String },
     Disconnect,
 }
@@ -145,12 +158,17 @@ pub enum DiscordPresenceAction {
 struct CoreState {
     config: DiscordPresenceConfig,
     connection_state: DiscordConnectionState,
+    publish_state: DiscordPublishState,
     last_error: Option<String>,
+    last_diagnostic: Option<String>,
     retry_count: u32,
     last_attempt_ms: Option<u64>,
     next_retry_delay_ms: u64,
     was_playing: bool,
     paused_at_ms: Option<u64>,
+    has_active_activity: bool,
+    pending_nonce: Option<String>,
+    pending_clear_nonce: Option<String>,
     last_signature: String,
     last_push_ms: Option<u64>,
     last_end_wall_ms: Option<i64>,
@@ -164,6 +182,7 @@ impl CoreState {
         Self {
             config: DiscordPresenceConfig::default(),
             connection_state: DiscordConnectionState::Disabled,
+            publish_state: DiscordPublishState::Idle,
             next_retry_delay_ms: DISCORD_BASE_RETRY_MS,
             ..Default::default()
         }
@@ -175,16 +194,33 @@ impl CoreState {
         }
         match self.connection_state {
             DiscordConnectionState::Disabled => "Disabled".to_string(),
-            DiscordConnectionState::Disconnected => "Not connected".to_string(),
+            DiscordConnectionState::Disconnected => self
+                .last_error
+                .as_deref()
+                .map(|msg| format!("Disconnected: {msg}"))
+                .unwrap_or_else(|| "Not connected".to_string()),
             DiscordConnectionState::Connecting => "Connecting…".to_string(),
-            DiscordConnectionState::Connected => {
-                if let Some(summary) = &self.active_summary {
-                    format!("Connected · {summary}")
-                } else {
-                    "Connected".to_string()
-                }
-            }
-            DiscordConnectionState::Unavailable => "Discord not available".to_string(),
+            DiscordConnectionState::Connected => match self.publish_state {
+                DiscordPublishState::Idle => "Connected · Idle".to_string(),
+                DiscordPublishState::Publishing => match &self.active_summary {
+                    Some(summary) => format!("Publishing · {summary}"),
+                    None => "Connected · Publishing…".to_string(),
+                },
+                DiscordPublishState::Accepted => match &self.active_summary {
+                    Some(summary) => format!("Connected · {summary}"),
+                    None => "Connected".to_string(),
+                },
+                DiscordPublishState::Rejected => self
+                    .last_error
+                    .as_deref()
+                    .map(|msg| format!("Connected · Rejected: {msg}"))
+                    .unwrap_or_else(|| "Connected · Activity rejected".to_string()),
+            },
+            DiscordConnectionState::Unavailable => self
+                .last_error
+                .as_deref()
+                .map(|msg| format!("Unavailable: {msg}"))
+                .unwrap_or_else(|| "Discord not available".to_string()),
             DiscordConnectionState::Error => self
                 .last_error
                 .as_deref()
@@ -200,10 +236,17 @@ impl CoreState {
             } else {
                 DiscordConnectionState::Disabled
             },
+            publish_state: if self.config.enabled {
+                self.publish_state
+            } else {
+                DiscordPublishState::Idle
+            },
             status_message: self.status_message(),
             last_error: self.last_error.clone(),
+            last_diagnostic: self.last_diagnostic.clone(),
             retry_count: self.retry_count,
             active_summary: self.active_summary.clone(),
+            pending_nonce: self.pending_nonce.clone(),
             next_wake_ms: self.next_wake_ms,
         }
     }
@@ -213,6 +256,10 @@ impl CoreState {
         self.last_push_ms = None;
         self.last_end_wall_ms = None;
         self.active_summary = None;
+        self.has_active_activity = false;
+        self.pending_nonce = None;
+        self.pending_clear_nonce = None;
+        self.publish_state = DiscordPublishState::Idle;
     }
 
     fn reset_backoff(&mut self) {
@@ -222,38 +269,46 @@ impl CoreState {
         self.last_error = None;
     }
 
-    fn clear_action(&mut self, pid: u32, nonce: &str) -> DiscordPresenceAction {
-        let was_connected = matches!(self.connection_state, DiscordConnectionState::Connected);
-        let was_connecting = matches!(self.connection_state, DiscordConnectionState::Connecting);
+    fn clear_presence_keep_connection(&mut self, pid: u32, nonce: &str) -> DiscordPresenceAction {
+        let should_send_clear = matches!(self.connection_state, DiscordConnectionState::Connected)
+            && (self.has_active_activity || self.pending_nonce.is_some());
         let target_pid = if pid > 0 { pid } else { self.last_pid };
         self.reset_activity_tracking();
         self.next_wake_ms = None;
-        if was_connected {
-            self.connection_state = if self.config.enabled {
-                DiscordConnectionState::Disconnected
-            } else {
-                DiscordConnectionState::Disabled
-            };
-            // Deliberate clear/disconnect is not a failed attempt; allow immediate
-            // reconnect when playback resumes.
-            self.last_attempt_ms = None;
+        if should_send_clear {
+            self.pending_clear_nonce = Some(nonce.to_string());
+            self.last_diagnostic =
+                Some("Sending clear SET_ACTIVITY (keeping connection)".to_string());
+            DiscordPresenceAction::SendClear {
+                clear_frame: build_clear_activity_frame(target_pid, nonce),
+            }
+        } else {
+            DiscordPresenceAction::Noop
+        }
+    }
+
+    fn clear_and_disconnect_action(&mut self, pid: u32, nonce: &str) -> DiscordPresenceAction {
+        let was_connected = matches!(self.connection_state, DiscordConnectionState::Connected);
+        let was_connecting = matches!(self.connection_state, DiscordConnectionState::Connecting);
+        let had_activity = self.has_active_activity || self.pending_nonce.is_some();
+        let target_pid = if pid > 0 { pid } else { self.last_pid };
+        self.reset_activity_tracking();
+        self.next_wake_ms = None;
+        self.last_attempt_ms = None;
+        self.connection_state = if self.config.enabled {
+            DiscordConnectionState::Disconnected
+        } else {
+            DiscordConnectionState::Disabled
+        };
+        if was_connected && had_activity {
+            self.last_diagnostic = Some("Clearing activity and disconnecting".to_string());
             DiscordPresenceAction::ClearAndDisconnect {
                 clear_frame: build_clear_activity_frame(target_pid, nonce),
             }
-        } else if was_connecting {
-            self.connection_state = if self.config.enabled {
-                DiscordConnectionState::Disconnected
-            } else {
-                DiscordConnectionState::Disabled
-            };
-            self.last_attempt_ms = None;
+        } else if was_connected || was_connecting {
+            self.last_diagnostic = Some("Disconnecting idle IPC transport".to_string());
             DiscordPresenceAction::Disconnect
         } else {
-            self.connection_state = if self.config.enabled {
-                DiscordConnectionState::Disconnected
-            } else {
-                DiscordConnectionState::Disabled
-            };
             DiscordPresenceAction::Noop
         }
     }
@@ -265,10 +320,11 @@ impl CoreState {
             self.was_playing = false;
             self.paused_at_ms = None;
             self.reset_backoff();
-            return self.clear_action(self.last_pid, "disable");
+            return self.clear_and_disconnect_action(self.last_pid, "disable");
         }
         if !was_enabled && config.enabled {
             self.connection_state = DiscordConnectionState::Disconnected;
+            self.last_diagnostic = Some("Enabled; waiting to connect".to_string());
             self.reset_backoff();
             self.reset_activity_tracking();
         }
@@ -285,7 +341,7 @@ impl CoreState {
         if !self.config.enabled {
             self.was_playing = false;
             self.paused_at_ms = None;
-            return self.clear_action(
+            return self.clear_and_disconnect_action(
                 input.as_ref().map(|i| i.pid).unwrap_or(self.last_pid),
                 nonce,
             );
@@ -294,7 +350,7 @@ impl CoreState {
         let Some(raw) = input else {
             self.was_playing = false;
             self.paused_at_ms = None;
-            return self.clear_action(self.last_pid, nonce);
+            return self.clear_presence_keep_connection(self.last_pid, nonce);
         };
 
         if raw.pid > 0 {
@@ -304,7 +360,7 @@ impl CoreState {
         let Some(anime_title) = sanitize_text(&raw.anime_title, DISCORD_MAX_FIELD_CHARS) else {
             self.was_playing = false;
             self.paused_at_ms = None;
-            return self.clear_action(raw.pid, nonce);
+            return self.clear_presence_keep_connection(raw.pid, nonce);
         };
 
         // Distinguish intentional pauses from buffering stalls where play_intent is true.
@@ -319,7 +375,7 @@ impl CoreState {
         if is_ended_or_idle_or_error {
             self.was_playing = false;
             self.paused_at_ms = None;
-            return self.clear_action(raw.pid, nonce);
+            return self.clear_presence_keep_connection(raw.pid, nonce);
         }
 
         self.paused_at_ms = if is_playing_for_presence {
@@ -340,7 +396,7 @@ impl CoreState {
                 && paused_for_ms.is_some_and(|elapsed| elapsed < DISCORD_PAUSED_TTL_MS));
 
         if !should_show {
-            return self.clear_action(raw.pid, nonce);
+            return self.clear_presence_keep_connection(raw.pid, nonce);
         }
 
         let episode_details = if self.config.show_episode_info {
@@ -476,6 +532,10 @@ impl CoreState {
             Some(ep) => format!("{anime_title} · {ep}"),
             None => anime_title,
         });
+        self.pending_nonce = Some(nonce.to_string());
+        self.pending_clear_nonce = None;
+        self.publish_state = DiscordPublishState::Publishing;
+        self.last_diagnostic = Some(format!("Sent SET_ACTIVITY (nonce={nonce})"));
         self.next_wake_ms = Some(DISCORD_PUSH_INTERVAL_MS);
 
         DiscordPresenceAction::SendFrame { frame }
@@ -489,6 +549,97 @@ impl CoreState {
         self.connection_state = DiscordConnectionState::Connected;
         self.reset_backoff();
         self.reset_activity_tracking();
+        self.last_diagnostic = Some("IPC connected (idle)".to_string());
+    }
+
+    fn on_frame(&mut self, frame: &str, _now_elapsed_ms: u64) {
+        let parsed: Value = match serde_json::from_str(frame) {
+            Ok(v) => v,
+            Err(err) => {
+                self.last_diagnostic = Some(format!("Malformed Discord frame: {err}"));
+                return;
+            }
+        };
+
+        let cmd = parsed.get("cmd").and_then(Value::as_str);
+        let evt = parsed.get("evt").and_then(Value::as_str);
+        let nonce = parsed.get("nonce").and_then(Value::as_str);
+
+        if evt == Some("ERROR") {
+            let code = parsed
+                .get("data")
+                .and_then(|d| d.get("code"))
+                .and_then(Value::as_i64);
+            let message = parsed
+                .get("data")
+                .and_then(|d| d.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("Discord rejected request");
+            let formatted = match code {
+                Some(c) => format!("Discord error {c}: {message}"),
+                None => format!("Discord error: {message}"),
+            };
+            self.last_error = sanitize_text(&formatted, 160);
+            self.last_diagnostic = self.last_error.clone();
+            if nonce == self.pending_nonce.as_deref()
+                || cmd == Some("SET_ACTIVITY")
+                || nonce.is_none()
+            {
+                self.pending_nonce = None;
+                self.has_active_activity = false;
+                self.publish_state = DiscordPublishState::Rejected;
+            }
+            if nonce == self.pending_clear_nonce.as_deref() {
+                self.pending_clear_nonce = None;
+            }
+            return;
+        }
+
+        if evt == Some("READY") {
+            self.last_error = None;
+            self.last_diagnostic = Some("Discord RPC READY".to_string());
+            return;
+        }
+
+        if let (Some(resp_nonce), Some(clear_nonce)) = (nonce, self.pending_clear_nonce.as_deref())
+            && resp_nonce == clear_nonce
+        {
+            self.pending_clear_nonce = None;
+            self.has_active_activity = false;
+            self.publish_state = DiscordPublishState::Idle;
+            self.last_diagnostic = Some("Activity cleared (ACK)".to_string());
+            return;
+        }
+
+        if let (Some(resp_nonce), Some(pending)) = (nonce, self.pending_nonce.as_deref())
+            && resp_nonce == pending
+        {
+            self.pending_nonce = None;
+            self.has_active_activity = true;
+            self.last_error = None;
+            self.publish_state = DiscordPublishState::Accepted;
+            self.last_diagnostic = Some("Activity accepted (ACK)".to_string());
+            return;
+        }
+
+        if cmd == Some("SET_ACTIVITY") && nonce.is_none() && self.pending_nonce.is_some() {
+            self.pending_nonce = None;
+            self.has_active_activity = true;
+            self.last_error = None;
+            self.publish_state = DiscordPublishState::Accepted;
+            self.last_diagnostic = Some("Activity accepted (ACK without nonce)".to_string());
+            return;
+        }
+
+        self.last_diagnostic = Some(format!(
+            "Frame cmd={} evt={}",
+            cmd.unwrap_or("none"),
+            evt.unwrap_or("none")
+        ));
+    }
+
+    fn record_diagnostic(&mut self, message: String) {
+        self.last_diagnostic = sanitize_text(&message, 180);
     }
 
     fn on_connect_failed(&mut self, unavailable: bool, reason: String, now_elapsed_ms: u64) {
@@ -501,11 +652,17 @@ impl CoreState {
         } else {
             DiscordConnectionState::Error
         };
-        self.last_error = sanitize_text(&reason, 160);
+        let clean = sanitize_text(&reason, 160);
+        self.last_error = clean.clone();
+        self.last_diagnostic = clean;
         self.last_attempt_ms = Some(now_elapsed_ms);
         self.retry_count = self.retry_count.saturating_add(1);
         self.next_retry_delay_ms = compute_backoff_ms(self.retry_count);
         self.active_summary = None;
+        self.has_active_activity = false;
+        self.pending_nonce = None;
+        self.pending_clear_nonce = None;
+        self.publish_state = DiscordPublishState::Idle;
         self.next_wake_ms = if self.retry_count < DISCORD_MAX_RETRIES {
             Some(self.next_retry_delay_ms)
         } else {
@@ -519,7 +676,9 @@ impl CoreState {
             return;
         }
         self.connection_state = DiscordConnectionState::Disconnected;
-        self.last_error = reason.and_then(|r| sanitize_text(&r, 160));
+        let clean = reason.and_then(|r| sanitize_text(&r, 160));
+        self.last_error = clean.clone();
+        self.last_diagnostic = clean.or_else(|| Some("IPC disconnected".to_string()));
         self.reset_activity_tracking();
         self.last_attempt_ms = Some(now_elapsed_ms);
         self.next_wake_ms = Some(DISCORD_BASE_RETRY_MS);
@@ -532,7 +691,9 @@ impl CoreState {
             return DiscordPresenceAction::Disconnect;
         }
         self.connection_state = DiscordConnectionState::Error;
-        self.last_error = sanitize_text(&reason, 160);
+        let clean = sanitize_text(&reason, 160);
+        self.last_error = clean.clone();
+        self.last_diagnostic = clean;
         self.last_attempt_ms = Some(now_elapsed_ms);
         self.retry_count = self.retry_count.saturating_add(1);
         self.next_retry_delay_ms = compute_backoff_ms(self.retry_count);
@@ -554,6 +715,7 @@ impl CoreState {
         self.reset_backoff();
         self.reset_activity_tracking();
         self.connection_state = DiscordConnectionState::Connecting;
+        self.last_diagnostic = Some("Manual reconnect requested".to_string());
         self.next_wake_ms = Some(DISCORD_MIN_UPDATE_INTERVAL_MS);
         DiscordPresenceAction::Connect
     }
@@ -601,6 +763,20 @@ impl DiscordPresenceEngine {
             .on_connected();
     }
 
+    pub fn on_frame(&self, frame: String, now_elapsed_ms: u64) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .on_frame(&frame, now_elapsed_ms);
+    }
+
+    pub fn record_diagnostic(&self, message: String) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_diagnostic(message);
+    }
+
     pub fn on_connect_failed(&self, unavailable: bool, reason: String, now_elapsed_ms: u64) {
         self.inner
             .lock()
@@ -629,11 +805,18 @@ impl DiscordPresenceEngine {
             .request_reconnect()
     }
 
+    pub fn clear_presence(&self, pid: u32, nonce: String) -> DiscordPresenceAction {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.was_playing = false;
+        guard.paused_at_ms = None;
+        guard.clear_presence_keep_connection(pid, &nonce)
+    }
+
     pub fn clear_and_disconnect(&self, pid: u32, nonce: String) -> DiscordPresenceAction {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.was_playing = false;
         guard.paused_at_ms = None;
-        guard.clear_action(pid, &nonce)
+        guard.clear_and_disconnect_action(pid, &nonce)
     }
 
     pub fn snapshot(&self) -> DiscordPresenceSnapshot {
@@ -1035,10 +1218,11 @@ mod tests {
             1_700_000_700_000,
             "n5".into(),
         );
-        assert!(matches!(
-            clear,
-            DiscordPresenceAction::ClearAndDisconnect { .. }
-        ));
+        assert!(matches!(clear, DiscordPresenceAction::SendClear { .. }));
+        assert_eq!(
+            engine.snapshot().connection_state,
+            DiscordConnectionState::Connected
+        );
     }
 
     #[test]
@@ -1106,27 +1290,31 @@ mod tests {
     }
 
     #[test]
-    fn disabling_or_ending_emits_clear_and_disconnect() {
+    fn ending_clears_presence_and_disabling_disconnects() {
         let engine = DiscordPresenceEngine::new();
         engine.configure(enabled_config());
         engine.evaluate(Some(base_input()), 1_000, 1_700_000_000_000, "n1".into());
         engine.on_connected();
         engine.evaluate(Some(base_input()), 1_000, 1_700_000_000_000, "n2".into());
 
+        // Ending playback clears the activity while keeping IPC transport connected.
         let mut ended = base_input();
         ended.phase = DiscordPlaybackPhase::Ended;
         match engine.evaluate(Some(ended), 5_000, 1_700_000_004_000, "n3".into()) {
-            DiscordPresenceAction::ClearAndDisconnect { clear_frame } => {
+            DiscordPresenceAction::SendClear { clear_frame } => {
                 let parsed: Value = serde_json::from_str(&clear_frame).unwrap();
                 assert_eq!(parsed["cmd"], "SET_ACTIVITY");
                 assert!(parsed["args"]["activity"].is_null());
             }
-            other => panic!("expected ClearAndDisconnect, got {other:?}"),
+            other => panic!("expected SendClear, got {other:?}"),
         }
+        assert_eq!(
+            engine.snapshot().connection_state,
+            DiscordConnectionState::Connected
+        );
 
-        // Disable while connected also clears.
+        // Disable while connected with active activity emits ClearAndDisconnect.
         engine.evaluate(Some(base_input()), 10_000, 1_700_000_009_000, "n4".into());
-        engine.on_connected();
         let mut off = enabled_config();
         off.enabled = false;
         assert!(matches!(
@@ -1137,6 +1325,91 @@ mod tests {
             engine.snapshot().connection_state,
             DiscordConnectionState::Disabled
         );
+    }
+
+    #[test]
+    fn manual_reconnect_while_idle_stays_connected_without_fake_activity() {
+        let engine = DiscordPresenceEngine::new();
+        engine.configure(enabled_config());
+
+        assert_eq!(engine.request_reconnect(), DiscordPresenceAction::Connect);
+        engine.on_connected();
+
+        // Evaluating with no playback must NOT disconnect or send fake activity.
+        assert_eq!(
+            engine.evaluate(None, 2_000, 1_700_000_001_000, "n1".into()),
+            DiscordPresenceAction::Noop
+        );
+        let snap = engine.snapshot();
+        assert_eq!(snap.connection_state, DiscordConnectionState::Connected);
+        assert_eq!(snap.publish_state, DiscordPublishState::Idle);
+        assert_eq!(snap.status_message, "Connected · Idle");
+        assert!(snap.active_summary.is_none());
+
+        // clear_presence while idle is also a Noop and keeps connection alive.
+        assert_eq!(
+            engine.clear_presence(4242, "n2".into()),
+            DiscordPresenceAction::Noop
+        );
+        assert_eq!(
+            engine.snapshot().connection_state,
+            DiscordConnectionState::Connected
+        );
+    }
+
+    #[test]
+    fn on_frame_correlates_ack_clear_and_protocol_errors() {
+        let engine = DiscordPresenceEngine::new();
+        engine.configure(enabled_config());
+        engine.request_reconnect();
+        engine.on_connected();
+
+        // Sending activity puts publish_state in Publishing, NOT Accepted yet.
+        let _ = extract_activity(engine.evaluate(
+            Some(base_input()),
+            2_000,
+            1_700_000_001_000,
+            "nonce-1".into(),
+        ));
+        assert_eq!(
+            engine.snapshot().publish_state,
+            DiscordPublishState::Publishing
+        );
+
+        // READY frame records diagnostic without pretending activity was accepted.
+        engine.on_frame(
+            r#"{"cmd":"DISPATCH","evt":"READY","data":{}}"#.into(),
+            2_100,
+        );
+        assert_eq!(
+            engine.snapshot().publish_state,
+            DiscordPublishState::Publishing
+        );
+
+        // Matching nonce ACK transitions to Accepted.
+        engine.on_frame(
+            r#"{"cmd":"SET_ACTIVITY","nonce":"nonce-1","data":{"name":"Blue Box Season 2"}}"#
+                .into(),
+            2_200,
+        );
+        assert_eq!(
+            engine.snapshot().publish_state,
+            DiscordPublishState::Accepted
+        );
+        assert!(engine.snapshot().last_error.is_none());
+
+        // ERROR frame marks Rejected and exposes Discord's error code/message.
+        engine.on_frame(
+            r#"{"cmd":"SET_ACTIVITY","evt":"ERROR","nonce":"nonce-2","data":{"code":4004,"message":"Invalid activity"}}"#.into(),
+            2_300,
+        );
+        let err_snap = engine.snapshot();
+        assert_eq!(err_snap.publish_state, DiscordPublishState::Rejected);
+        assert_eq!(
+            err_snap.last_error.as_deref(),
+            Some("Discord error 4004: Invalid activity")
+        );
+        assert!(err_snap.status_message.contains("Invalid activity"));
     }
 
     #[test]

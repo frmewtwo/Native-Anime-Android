@@ -27,9 +27,9 @@ import uniffi.native_anime_core.discordApplicationId
 import uniffi.native_anime_core.discordRpcVersion
 
 /**
- * Thin Android host that forwards preferences and playback events to the
- * authoritative Rust [DiscordPresenceEngine] and executes returned IPC actions
- * on [DiscordIpcConnection].
+ * Thin Android host that forwards preferences, playback events, and Discord
+ * callback frames to the authoritative Rust [DiscordPresenceEngine] and executes
+ * returned IPC actions on [DiscordIpcConnection].
  *
  * Holds no business logic, payload formatting, deduplication, throttling, or
  * backoff rules — all of those live in `native/src/discord_rpc.rs`.
@@ -109,12 +109,16 @@ internal object DiscordPresenceHost {
         }
     }
 
+    /**
+     * Clears any active activity when playback ends or the player closes,
+     * keeping an established IPC connection alive in Idle state.
+     */
     fun clearPlayback() {
         lastPlayback = null
         if (!initialized) return
         scope.launch {
             mutex.withLock {
-                val action = engine.clearAndDisconnect(Process.myPid().toUInt(), nonce())
+                val action = engine.clearPresence(Process.myPid().toUInt(), nonce())
                 executeAction(action)
                 wakeJob?.cancel()
                 wakeJob = null
@@ -123,11 +127,13 @@ internal object DiscordPresenceHost {
         }
     }
 
-    fun reconnect() {
+    fun reconnect(context: Context? = null) {
+        if (context != null) initialize(context)
         if (!initialized) return
         scope.launch {
             mutex.withLock {
                 val action = engine.requestReconnect()
+                publishSnapshot()
                 executeAction(action)
                 publishSnapshot()
             }
@@ -173,10 +179,31 @@ internal object DiscordPresenceHost {
                     context = ctx,
                     applicationId = discordApplicationId().toLong(),
                     rpcVersion = discordRpcVersion(),
-                    onDisconnected = { reason ->
+                    onDiagnostic = { message ->
+                        engine.recordDiagnostic(message)
+                        publishSnapshot()
+                    },
+                    onFrame = { connId, frame ->
                         scope.launch {
                             mutex.withLock {
-                                connection?.close()
+                                if (connection?.id != connId) {
+                                    Log.d(TAG, "Ignoring frame from stale connection #$connId")
+                                    return@withLock
+                                }
+                                engine.onFrame(frame, SystemClock.elapsedRealtime().toULong())
+                                publishSnapshot()
+                            }
+                        }
+                    },
+                    onDisconnected = { connId, reason ->
+                        scope.launch {
+                            mutex.withLock {
+                                val active = connection
+                                if (active != null && active.id != connId) {
+                                    Log.d(TAG, "Ignoring disconnect from stale connection #$connId")
+                                    return@withLock
+                                }
+                                active?.close()
                                 connection = null
                                 engine.onDisconnected(reason, SystemClock.elapsedRealtime().toULong())
                                 publishSnapshot()
@@ -190,7 +217,11 @@ internal object DiscordPresenceHost {
                         connection?.close()
                         connection = result.handle
                         engine.onConnected()
-                        evaluateLocked(lastPlayback)
+                        engine.recordDiagnostic("Connected to ${result.component} (${result.handshakeMs}ms)")
+                        // Only evaluate immediately if there is active playback; otherwise stay Connected · Idle.
+                        if (lastPlayback != null) {
+                            evaluateLocked(lastPlayback)
+                        }
                     }
                     is DiscordConnectResult.Unavailable -> {
                         connection?.close()
@@ -217,11 +248,24 @@ internal object DiscordPresenceHost {
             is DiscordPresenceAction.SendFrame -> {
                 val active = connection
                 if (active == null || !active.isOpen || !active.sendFrame(action.frame)) {
-                    Log.d(TAG, "Discord send failed; delegating disconnect/retry to Rust")
+                    Log.w(TAG, "Discord send failed; delegating disconnect/retry to Rust")
                     active?.close()
                     connection = null
                     engine.onSendFailed(
-                        reason = "IPC send failed",
+                        reason = if (active == null) "No active connection" else "IPC send failed",
+                        nowElapsedMs = SystemClock.elapsedRealtime().toULong(),
+                    )
+                    scheduleNextWake(engine.snapshot().nextWakeMs)
+                }
+            }
+            is DiscordPresenceAction.SendClear -> {
+                val active = connection
+                if (active == null || !active.isOpen || !active.sendFrame(action.clearFrame)) {
+                    Log.d(TAG, "Discord clear frame failed; dropping dead connection")
+                    active?.close()
+                    connection = null
+                    engine.onDisconnected(
+                        reason = "IPC clear failed",
                         nowElapsedMs = SystemClock.elapsedRealtime().toULong(),
                     )
                     scheduleNextWake(engine.snapshot().nextWakeMs)
