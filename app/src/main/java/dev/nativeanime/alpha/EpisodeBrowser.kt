@@ -409,7 +409,7 @@ internal fun EpisodeBrowserRow(
                         BasicText(
                             text = episodeBadge,
                             style = TextStyle(
-                                color = Color(0xFFF2F4F1),
+                                color = Color(0xFFF3F1F8),
                                 fontSize = 10.5.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 fontFamily = FontFamily.Monospace,

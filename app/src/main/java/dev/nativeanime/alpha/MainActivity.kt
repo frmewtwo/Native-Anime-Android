@@ -119,9 +119,11 @@ class MainActivity : ComponentActivity() {
                     val bgArgb = palette.background.toArgb()
                     val isLandscape = androidx.compose.ui.platform.LocalConfiguration.current.orientation ==
                         android.content.res.Configuration.ORIENTATION_LANDSCAPE
-                    val immersivePlayback = playback.session != null &&
-                        playback.miniPlayer.ownsFullScreen &&
-                        isLandscape
+                    val playerCovering = playback.session != null && playback.miniPlayer.ownsFullScreen
+                    val immersivePlayback = playerCovering && isLandscape
+                    androidx.compose.runtime.LaunchedEffect(playerCovering) {
+                        dev.nativeanime.alpha.ui.motion.StillMotionGate.setPlayerCoveringScreen(playerCovering)
+                    }
                     androidx.compose.runtime.LaunchedEffect(isDark, bgArgb, immersivePlayback) {
                         if (!immersivePlayback) {
                             val barStyle = if (isDark) {

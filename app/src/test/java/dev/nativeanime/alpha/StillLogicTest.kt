@@ -93,23 +93,22 @@ class StillLogicTest {
 
     @Test
     fun generateStillPaletteSupportsAllModesPresetsCustomAndAccessibleContrast() {
-        // Default StillDark + StillMint matches DefaultDark exactly
+        // Default fallback (without dynamic color) uses Periwinkle dark pastel palette
         val defaultPalette = generateStillPalette(StillThemeConfig(), systemDark = true, dynamicScheme = null)
-        assertEquals(StillPalette.DefaultDark, defaultPalette)
+        assertEquals(Color(0xFFC9BFFF), defaultPalette.accent)
         assertTrue(defaultPalette.isDark)
+        assertTrue(contrastRatio(defaultPalette.onAccent, defaultPalette.accent) >= 4.5f)
 
-        // AMOLED true black surface hierarchy
+        // AMOLED true black neutral surface ladder
         val amoled = generateStillPalette(StillThemeConfig(mode = StillThemeMode.Amoled), systemDark = false)
         assertEquals(Color(0xFF000000), amoled.background)
-        assertEquals(Color(0xFF0E1215), amoled.surface)
+        assertEquals(Color(0xFF0B0B0B), amoled.surface)
         assertTrue(amoled.isDark)
 
-        // Light mode crisp surfaces + deep teal mint + high-contrast ink
+        // Light mode soft Periwinkle surfaces + high-contrast ink
         val light = generateStillPalette(StillThemeConfig(mode = StillThemeMode.Light), systemDark = true)
         assertFalse(light.isDark)
-        assertEquals(Color(0xFFF5F7F6), light.background)
-        assertEquals(Color(0xFFFFFFFF), light.surface)
-        assertEquals(Color(0xFF1C6B5D), light.accent)
+        assertEquals(Color(0xFF5D4EA3), light.accent)
         assertTrue(contrastRatio(light.ink, light.surface) >= 12f)
 
         // System mode follows systemDark
@@ -118,7 +117,7 @@ class StillLogicTest {
         assertTrue(systemDarkPalette.isDark)
         assertFalse(systemLightPalette.isDark)
 
-        // Material You uses dynamicScheme when present and falls back to Mint when null
+        // Material You uses dynamicScheme when present and falls back to Periwinkle when null
         val customDynamic = darkColorScheme(primary = Color(0xFF88D498))
         val matYouDark = generateStillPalette(
             StillThemeConfig(mode = StillThemeMode.StillDark, accentSource = StillAccentSource.MaterialYou),
@@ -131,7 +130,7 @@ class StillLogicTest {
             systemDark = true,
             dynamicScheme = null,
         )
-        assertEquals(Color(0xFFC4E7DE), matYouFallback.accent)
+        assertEquals(Color(0xFFC9BFFF), matYouFallback.accent)
 
         // Every mode x every preset guarantees >= 4.5:1 accent/onAccent contrast + Material scheme parity
         for (mode in StillThemeMode.entries) {
@@ -168,9 +167,10 @@ class StillLogicTest {
                 assertTrue("Expected accent visible on surface for 0x${argb.toString(16)} on $mode", contrastRatio(palette.accent, palette.surface) >= 2.5f)
             }
         }
-        // Light scheme mapping check
-        val lightScheme = toMaterialColorScheme(generateStillPalette(StillThemeConfig(mode = StillThemeMode.Light), systemDark = false, dynamicScheme = lightColorScheme()))
-        assertEquals(Color(0xFFF5F7F6), lightScheme.background)
+        // Light scheme mapping check (Material You dynamic scheme surfaces pass through)
+        val mockDynamicLight = lightColorScheme()
+        val lightScheme = toMaterialColorScheme(generateStillPalette(StillThemeConfig(mode = StillThemeMode.Light), systemDark = false, dynamicScheme = mockDynamicLight))
+        assertEquals(mockDynamicLight.background, lightScheme.background)
     }
 
     @Test

@@ -121,6 +121,17 @@ internal class StillPreferencesStore internal constructor(
 
     fun setExpressiveMotion(enabled: Boolean) = updateThemeConfig { it.copy(expressiveMotion = enabled) }
 
+    fun setMotionPreference(preference: dev.nativeanime.alpha.ui.motion.StillMotionPreference) = updateThemeConfig {
+        it.copy(
+            motionPreference = preference,
+            expressiveMotion = preference != dev.nativeanime.alpha.ui.motion.StillMotionPreference.Reduced,
+        )
+    }
+
+    fun setFontPreset(preset: dev.nativeanime.alpha.ui.theme.StillFontPreset) = updateThemeConfig {
+        it.copy(fontPreset = preset)
+    }
+
     fun setHapticsEnabled(enabled: Boolean) = updateThemeConfig { it.copy(hapticsEnabled = enabled) }
 
     fun setMetadataBadgePrefs(prefs: MetadataBadgePrefs) = updateThemeConfig { it.copy(badgePrefs = prefs) }
@@ -512,6 +523,8 @@ internal class StillPreferencesStore internal constructor(
         private const val KEY_PLAYER_BADGE_AUDIO = "player_badge_show_audio"
         private const val KEY_PLAYER_BADGE_ENGINE = "player_badge_show_engine"
         private const val KEY_PLAYER_BADGE_PROVIDER = "player_badge_show_provider"
+        private const val KEY_FONT_PRESET = "font_preset"
+        private const val KEY_MOTION_PREFERENCE = "motion_preference"
 
         private val VALID_QUALITIES = setOf("auto", "1080p", "720p", "480p")
         private val VALID_SEEK_INTERVALS = setOf(5, 10, 15, 30)
@@ -559,9 +572,9 @@ internal class StillPreferencesStore internal constructor(
         fun normalizeThemeConfig(config: StillThemeConfig): StillThemeConfig = config.copy(
             customAccentArgb = config.customAccentArgb or 0xFF000000L,
             blurIntensity = if (config.blurIntensity.isFinite()) {
-                config.blurIntensity.coerceIn(MIN_BLUR_INTENSITY, MAX_BLUR_INTENSITY)
+                config.blurIntensity.coerceIn(0f, MAX_BLUR_INTENSITY)
             } else {
-                1.0f
+                0f
             },
         )
 
