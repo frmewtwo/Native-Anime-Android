@@ -1,6 +1,7 @@
 pub mod anilist;
 mod artwork;
 mod cache;
+pub mod discord_rpc;
 pub mod extensions;
 mod network;
 mod playback;

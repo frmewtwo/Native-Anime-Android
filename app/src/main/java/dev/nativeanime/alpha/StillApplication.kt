@@ -125,6 +125,7 @@ class StillApplication : Application(), SingletonImageLoader.Factory {
     override fun onCreate() {
         super.onCreate()
         StillPreferencesStore.warmAsync(this)
+        DiscordPresenceHost.initialize(this)
         if (Build.VERSION.SDK_INT >= 29) {
             val power = getSystemService(android.os.PowerManager::class.java)
             power?.let {

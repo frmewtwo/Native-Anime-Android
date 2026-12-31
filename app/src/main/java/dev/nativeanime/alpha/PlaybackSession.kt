@@ -521,6 +521,7 @@ internal class PlaybackSession(
         mpvTransport.destroy()
         scope.cancel()
         StillExtensionController.setActivePlaybackIfInitialized(false)
+        DiscordPresenceHost.clearPlayback()
     }
 
     private fun retire(nextIndex: Int? = null, keepPrefetch: Boolean = false): Boolean {

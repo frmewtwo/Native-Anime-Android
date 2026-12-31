@@ -3124,6 +3124,7 @@ private fun DetailsScreen(
             return
         }
         unavailableEpisode = false
+        DiscordPresenceHost.rememberAnimeCover(anime.id.toLong(), anime.coverImage?.best())
         launchPlayback(
             PlaybackSessionRequest(
                 animeId = anime.id.toLong(),

@@ -9,6 +9,9 @@
 -keep class is.xyz.mpv.** { *; }
 -keep class dev.nativeanime.alpha.MpvEngineBridge { *; }
 
+# Preserve Discord Android IPC AIDL Binder stubs/proxies under R8 optimization.
+-keep class com.discord.socialsdk.rpc.** { *; }
+
 # Strip debug/verbose log calls from optimized release builds while keeping info/warn/error diagnostics.
 -assumenosideeffects class android.util.Log {
     public static int v(...);

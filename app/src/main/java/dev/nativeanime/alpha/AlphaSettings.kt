@@ -141,6 +141,7 @@ internal enum class SettingsPage(
     Appearance("Customization", "Appearance", "Theme mode, accent, blur, motion, haptics", AlphaIcon.Palette),
     Sources("Customization", "Sources & Artwork", "Metadata status, AniList and optional TMDB", AlphaIcon.Layers),
     Extensions("Customization", "Extensions", "Repositories, native JS providers and runtime", AlphaIcon.Tune),
+    Discord("Customization", "Discord Rich Presence", "Show what you are watching on Discord", AlphaIcon.Info),
     Storage("Customization", "Storage", "Artwork cache, metadata cache and history", AlphaIcon.Storage),
     About("Customization", "About", "Version, credits and open source licenses", AlphaIcon.Info),
 }
@@ -420,6 +421,49 @@ internal object StillSettingsIndex {
             title = "Viewing history",
             subtitle = "Clear saved episode viewing history entries",
             keywords = "history watched episodes clear remove progress",
+        ),
+        // Discord Rich Presence
+        SettingsSearchEntry(
+            prefKey = "discord.enabled",
+            category = SettingsPage.Discord,
+            title = "Enable Discord Rich Presence",
+            subtitle = "Share your currently playing anime via Discord on Android",
+            keywords = "discord rich presence rpc watching activity status",
+        ),
+        SettingsSearchEntry(
+            prefKey = "discord.artwork",
+            category = SettingsPage.Discord,
+            title = "Show anime artwork",
+            subtitle = "Display anime cover art as the Discord activity image",
+            keywords = "discord artwork cover image poster",
+        ),
+        SettingsSearchEntry(
+            prefKey = "discord.episode",
+            category = SettingsPage.Discord,
+            title = "Show episode information",
+            subtitle = "Display episode number and title in Discord",
+            keywords = "discord episode number title details",
+        ),
+        SettingsSearchEntry(
+            prefKey = "discord.progress",
+            category = SettingsPage.Discord,
+            title = "Show playback progress",
+            subtitle = "Display playback timestamps on your Discord activity",
+            keywords = "discord timestamps progress duration time",
+        ),
+        SettingsSearchEntry(
+            prefKey = "discord.paused",
+            category = SettingsPage.Discord,
+            title = "Show presence while paused",
+            subtitle = "Keep a paused card visible briefly when playback pauses",
+            keywords = "discord paused status keep visible",
+        ),
+        SettingsSearchEntry(
+            prefKey = "discord.status",
+            category = SettingsPage.Discord,
+            title = "Connection status",
+            subtitle = "View Discord IPC status and reconnect if needed",
+            keywords = "discord status reconnect connection ipc",
         ),
         // About
         SettingsSearchEntry(
@@ -842,6 +886,10 @@ internal fun AlphaSettings(
                     highlightedKey = highlightedPrefKey,
                 )
                 SettingsPage.Extensions -> ExtensionsSheetContent(
+                    highlightedKey = highlightedPrefKey,
+                )
+                SettingsPage.Discord -> DiscordRichPresenceSheetContent(
+                    store = store,
                     highlightedKey = highlightedPrefKey,
                 )
                 SettingsPage.Storage -> StorageSheetContent(
@@ -2070,7 +2118,7 @@ internal fun SettingsField(
 }
 
 @Composable
-private fun SettingsText(
+internal fun SettingsText(
     text: String,
     size: Int = 15,
     weight: FontWeight = FontWeight.Normal,
@@ -2090,6 +2138,7 @@ private fun settingsFolderAccent(page: SettingsPage): Color {
             SettingsPage.Appearance -> Color(0xFFD7C7F3) // lavender
             SettingsPage.Sources -> Color(0xFFB0D9EE) // ocean blue
             SettingsPage.Extensions -> Color(0xFFEFC0C9) // rose
+            SettingsPage.Discord -> Color(0xFFC7C9FF) // soft indigo
             SettingsPage.Storage -> lerp(palette.muted, palette.accent, 0.45f)
             SettingsPage.About -> lerp(palette.ink, palette.accent, 0.35f)
         }
@@ -2101,6 +2150,7 @@ private fun settingsFolderAccent(page: SettingsPage): Color {
             SettingsPage.Appearance -> Color(0xFF664CA4)
             SettingsPage.Sources -> Color(0xFF21668B)
             SettingsPage.Extensions -> Color(0xFF9E3B5C)
+            SettingsPage.Discord -> Color(0xFF4752C4)
             SettingsPage.Storage -> lerp(palette.muted, palette.accent, 0.55f)
             SettingsPage.About -> lerp(palette.ink, palette.accent, 0.40f)
         }
@@ -2114,6 +2164,7 @@ private fun settingsFolderIconShape(page: SettingsPage): Shape = when (page) {
     SettingsPage.Appearance -> RoundedCornerShape(topStart = 17.dp, topEnd = 17.dp, bottomEnd = 17.dp, bottomStart = 8.dp)
     SettingsPage.Sources -> RoundedCornerShape(topStart = 22.dp, topEnd = 9.dp, bottomEnd = 22.dp, bottomStart = 9.dp)
     SettingsPage.Extensions -> RoundedCornerShape(topStart = 12.dp, topEnd = 20.dp, bottomEnd = 12.dp, bottomStart = 20.dp)
+    SettingsPage.Discord -> RoundedCornerShape(16.dp)
     SettingsPage.Storage -> RoundedCornerShape(16.dp)
     SettingsPage.About -> CircleShape
 }

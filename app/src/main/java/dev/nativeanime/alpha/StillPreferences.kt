@@ -33,6 +33,9 @@ internal class StillPreferencesStore internal constructor(
     private val playbackPreferencesFlow = MutableStateFlow(StillPlaybackPreferences())
     val playbackPreferences: StateFlow<StillPlaybackPreferences> = playbackPreferencesFlow.asStateFlow()
 
+    private val discordPresenceFlow = MutableStateFlow(DiscordPresencePrefs())
+    val discordPresence: StateFlow<DiscordPresencePrefs> = discordPresenceFlow.asStateFlow()
+
     private val cacheClearEpochFlow = MutableStateFlow(0L)
     val cacheClearEpoch: StateFlow<Long> = cacheClearEpochFlow.asStateFlow()
 
@@ -40,7 +43,10 @@ internal class StillPreferencesStore internal constructor(
     private val prefChangeListener = SharedPreferences.OnSharedPreferenceChangeListener { prefs, key ->
         when (prefs) {
             appearancePrefs -> themeConfigFlow.value = readThemeConfig()
-            playbackPrefs -> playbackPreferencesFlow.value = readPlaybackPreferences()
+            playbackPrefs -> {
+                playbackPreferencesFlow.value = readPlaybackPreferences()
+                discordPresenceFlow.value = readDiscordPresencePrefs()
+            }
             legacyAppearancePrefs -> {
                 if (key == KEY_LEGACY_BLUR || key == KEY_LEGACY_MOTION) {
                     val synced = readThemeConfigFromLegacyOverlay()
@@ -74,11 +80,13 @@ internal class StillPreferencesStore internal constructor(
                 migrateLegacyPlaybackIfNeeded()
                 val readTheme = readThemeConfig()
                 val readPlayback = readPlaybackPreferences()
+                val readDiscord = readDiscordPresencePrefs()
                 if (!themeModifiedBeforeLoad) {
                     themeConfigFlow.value = readTheme
                 }
                 if (!playbackModifiedBeforeLoad) {
                     playbackPreferencesFlow.value = readPlayback
+                    discordPresenceFlow.value = readDiscord
                 }
                 appearancePrefs.registerOnSharedPreferenceChangeListener(prefChangeListener)
                 playbackPrefs.registerOnSharedPreferenceChangeListener(prefChangeListener)
@@ -211,9 +219,19 @@ internal class StillPreferencesStore internal constructor(
         savePlaybackPreferences(StillPlaybackPreferences())
     }
 
+    fun updateDiscordPresence(transform: (DiscordPresencePrefs) -> DiscordPresencePrefs) {
+        val next = transform(discordPresenceFlow.value)
+        saveDiscordPresencePrefs(next)
+    }
+
+    fun resetDiscordPresenceToDefaults() {
+        saveDiscordPresencePrefs(DiscordPresencePrefs())
+    }
+
     fun resetAllToDefaults() {
         resetAppearanceToDefaults()
         resetPlaybackToDefaults()
+        resetDiscordPresenceToDefaults()
     }
 
     fun bumpCacheClearEpoch(): Long {
@@ -449,6 +467,28 @@ internal class StillPreferencesStore internal constructor(
         playbackPreferencesFlow.value = prefs
     }
 
+    private fun readDiscordPresencePrefs(): DiscordPresencePrefs {
+        val defaults = DiscordPresencePrefs()
+        return DiscordPresencePrefs(
+            enabled = playbackPrefs.getBoolean(KEY_DISCORD_ENABLED, defaults.enabled),
+            showAnimeArtwork = playbackPrefs.getBoolean(KEY_DISCORD_ARTWORK, defaults.showAnimeArtwork),
+            showEpisodeInfo = playbackPrefs.getBoolean(KEY_DISCORD_EPISODE, defaults.showEpisodeInfo),
+            showPlaybackProgress = playbackPrefs.getBoolean(KEY_DISCORD_PROGRESS, defaults.showPlaybackProgress),
+            showWhilePaused = playbackPrefs.getBoolean(KEY_DISCORD_PAUSED, defaults.showWhilePaused),
+        )
+    }
+
+    private fun saveDiscordPresencePrefs(prefs: DiscordPresencePrefs) {
+        playbackPrefs.edit()
+            .putBoolean(KEY_DISCORD_ENABLED, prefs.enabled)
+            .putBoolean(KEY_DISCORD_ARTWORK, prefs.showAnimeArtwork)
+            .putBoolean(KEY_DISCORD_EPISODE, prefs.showEpisodeInfo)
+            .putBoolean(KEY_DISCORD_PROGRESS, prefs.showPlaybackProgress)
+            .putBoolean(KEY_DISCORD_PAUSED, prefs.showWhilePaused)
+            .apply()
+        discordPresenceFlow.value = prefs
+    }
+
     internal companion object {
         const val APPEARANCE_PREFS = "still_appearance"
         const val PLAYBACK_PREFS = "playback_settings"
@@ -512,6 +552,11 @@ internal class StillPreferencesStore internal constructor(
         private const val KEY_PLAYER_BADGE_AUDIO = "player_badge_show_audio"
         private const val KEY_PLAYER_BADGE_ENGINE = "player_badge_show_engine"
         private const val KEY_PLAYER_BADGE_PROVIDER = "player_badge_show_provider"
+        private const val KEY_DISCORD_ENABLED = "discord_rpc_enabled"
+        private const val KEY_DISCORD_ARTWORK = "discord_rpc_show_artwork"
+        private const val KEY_DISCORD_EPISODE = "discord_rpc_show_episode"
+        private const val KEY_DISCORD_PROGRESS = "discord_rpc_show_progress"
+        private const val KEY_DISCORD_PAUSED = "discord_rpc_show_paused"
 
         private val VALID_QUALITIES = setOf("auto", "1080p", "720p", "480p")
         private val VALID_SEEK_INTERVALS = setOf(5, 10, 15, 30)
@@ -594,3 +639,21 @@ internal class StillPreferencesStore internal constructor(
             )
     }
 }
+
+@androidx.compose.runtime.Immutable
+internal data class DiscordPresencePrefs(
+    val enabled: Boolean = false,
+    val showAnimeArtwork: Boolean = true,
+    val showEpisodeInfo: Boolean = true,
+    val showPlaybackProgress: Boolean = true,
+    val showWhilePaused: Boolean = true,
+) {
+    fun toNativeConfig() = uniffi.native_anime_core.DiscordPresenceConfig(
+        enabled = enabled,
+        showAnimeArtwork = showAnimeArtwork,
+        showEpisodeInfo = showEpisodeInfo,
+        showPlaybackProgress = showPlaybackProgress,
+        showWhilePaused = showWhilePaused,
+    )
+}
+
