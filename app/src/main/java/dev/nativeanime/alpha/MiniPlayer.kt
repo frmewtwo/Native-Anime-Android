@@ -824,8 +824,7 @@ internal fun MiniPlayerCardChrome(
                 spotColor = Color.Black.copy(alpha = 0.38f),
             )
             .clip(shape)
-            .background(palette.surfaceHigh.copy(alpha = 0.96f), shape)
-            .border(0.75.dp, palette.borderStrong, shape)
+            .background(palette.surfaceHigh, shape)
             .then(swipeModifier)
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },

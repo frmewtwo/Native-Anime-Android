@@ -1404,36 +1404,41 @@ private fun AppearanceSheetContent(
     }
 
     SettingRowBlock("appearance.accent_preset", highlightedKey, index = 3, count = 13) {
-        SettingsText("Accent presets", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
+        SettingsText("Curated palettes", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
+        val curatedPalettes = remember {
+            listOf(
+                StillAccentPreset.Periwinkle,
+                StillAccentPreset.Sakura,
+                StillAccentPreset.Apricot,
+                StillAccentPreset.Ocean,
+                StillAccentPreset.Matcha,
+                StillAccentPreset.Mint,
+            )
+        }
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            StillAccentPreset.entries.forEach { preset ->
+            curatedPalettes.forEach { preset ->
                 val selected = config.accentSource == StillAccentSource.Preset && config.accentPreset == preset
-                val swatchColor = Color(preset.colorArgb)
+                val primarySwatch = Color(preset.colorArgb)
+                val secondarySwatch = Color(preset.secondaryDarkArgb)
+                val tertiarySwatch = Color(preset.tertiaryDarkArgb)
+                val chipShape = RoundedCornerShape(if (selected) 24.dp else 16.dp)
                 Row(
                     Modifier
                         .heightIn(min = 48.dp)
-                        .clip(RoundedCornerShape(if (selected) 20.dp else 14.dp))
+                        .clip(chipShape)
                         .background(if (selected) palette.accentDim else palette.surfaceHigh)
-                        .border(1.5.dp, if (selected) palette.accent else palette.border, RoundedCornerShape(if (selected) 20.dp else 14.dp))
                         .clickable(role = Role.RadioButton) { store.setAccentPreset(preset) }
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Box(
-                        Modifier
-                            .size(20.dp)
-                            .clip(if (selected) RoundedCornerShape(7.dp) else CircleShape)
-                            .background(swatchColor)
-                            .border(1.dp, palette.borderStrong, if (selected) RoundedCornerShape(7.dp) else CircleShape),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        if (selected) {
-                            StillIcon(AlphaIcon.Check, resolveAccessibleOnAccent(swatchColor), Modifier.size(12.dp))
-                        }
+                    Row(horizontalArrangement = Arrangement.spacedBy((-6).dp)) {
+                        Box(Modifier.size(16.dp).clip(CircleShape).background(primarySwatch))
+                        Box(Modifier.size(16.dp).clip(CircleShape).background(secondarySwatch))
+                        Box(Modifier.size(16.dp).clip(CircleShape).background(tertiarySwatch))
                     }
                     BasicText(
                         preset.label,
@@ -1447,11 +1452,39 @@ private fun AppearanceSheetContent(
                 }
             }
         }
+        // Google Sans Flex variable typography preset selector
+        SettingsText("Typography style (Google Sans Flex)", size = 13, weight = FontWeight.SemiBold, color = palette.muted)
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            dev.nativeanime.alpha.ui.theme.StillFontPreset.entries.forEach { fontPreset ->
+                StillChip(
+                    label = fontPreset.label,
+                    selected = config.fontPreset == fontPreset,
+                    onClick = { store.setFontPreset(fontPreset) },
+                )
+            }
+        }
+        // Motion physics preference selector
+        SettingsText("Animation style", size = 13, weight = FontWeight.SemiBold, color = palette.muted)
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            dev.nativeanime.alpha.ui.motion.StillMotionPreference.entries.forEach { pref ->
+                StillChip(
+                    label = pref.label,
+                    selected = config.motionPreference == pref,
+                    onClick = { store.setMotionPreference(pref) },
+                )
+            }
+        }
     }
 
     SettingRowBlock("appearance.custom_color", highlightedKey, index = 4, count = 13) {
         SettingsText("Custom accent color", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
-        val customSwatches = listOf(0xFF4ECDC4L, 0xFF7B9EFFL, 0xFFFF8A80L, 0xFFFFD166L, 0xFFB39DDBL, 0xFF80CBC4L)
+        val customSwatches = listOf(0xFFC9BFFFL, 0xFFFFB4CBL, 0xFFFFB59CL, 0xFFAACBFFL, 0xFFC1DDA4L, 0xFFC4E7DEL)
         Row(
             horizontalArrangement = Arrangement.spacedBy(2.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -2082,28 +2115,15 @@ private fun SettingsText(
 @Composable
 private fun settingsFolderAccent(page: SettingsPage): Color {
     val palette = LocalStillPalette.current
-    return if (palette.isDark) {
-        when (page) {
-            SettingsPage.Watching -> palette.accent
-            SettingsPage.Controls -> lerp(palette.accent, Color(0xFF9AD5C8), 0.35f)
-            SettingsPage.Tracks -> StillForcedSubtitleAccent // amber
-            SettingsPage.Appearance -> Color(0xFFD7C7F3) // lavender
-            SettingsPage.Sources -> Color(0xFFB0D9EE) // ocean blue
-            SettingsPage.Extensions -> Color(0xFFEFC0C9) // rose
-            SettingsPage.Storage -> lerp(palette.muted, palette.accent, 0.45f)
-            SettingsPage.About -> lerp(palette.ink, palette.accent, 0.35f)
-        }
-    } else {
-        when (page) {
-            SettingsPage.Watching -> palette.accent
-            SettingsPage.Controls -> lerp(palette.accent, Color(0xFF1F6E61), 0.35f)
-            SettingsPage.Tracks -> Color(0xFF9A6614)
-            SettingsPage.Appearance -> Color(0xFF664CA4)
-            SettingsPage.Sources -> Color(0xFF21668B)
-            SettingsPage.Extensions -> Color(0xFF9E3B5C)
-            SettingsPage.Storage -> lerp(palette.muted, palette.accent, 0.55f)
-            SettingsPage.About -> lerp(palette.ink, palette.accent, 0.40f)
-        }
+    return when (page) {
+        SettingsPage.Watching -> palette.accent
+        SettingsPage.Controls -> palette.tertiary
+        SettingsPage.Tracks -> palette.highlight
+        SettingsPage.Appearance -> palette.secondary
+        SettingsPage.Sources -> palette.tertiary
+        SettingsPage.Extensions -> palette.secondary
+        SettingsPage.Storage -> palette.positive
+        SettingsPage.About -> lerp(palette.ink, palette.accent, 0.45f)
     }
 }
 

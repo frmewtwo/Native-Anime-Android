@@ -177,3 +177,33 @@ The report records host verification separately from physical-device checks. The
 - **Download**: [STILL-Subtitle-Reliability-ARM64-MPV.apk on Buzzheavier](https://buzzheavier.com/z2g4pi0vnaqw) (HTTP 201, expires `2027-01-03T15:49:24.737711Z`)
 - **Signing**: Test-signed (APK Signature Scheme v2) with the same RSA-2048 testing keystore (`CN=STILL Subtitle Reliability Test, O=STILL, C=US`, cert SHA-256 `1646876c2fec340025c3e3cad3f83cf39fd3b8fb7857a9c02e6afa3198a30643`); upgrades the previous `154be78` test build in place.
 
+## Material 3 Expressive Redesign (`feat/complete-material-expressive-redesign`)
+
+- **Original branch**: `main`
+- **Baseline commit**: `f39ab1bb0b90d584e165e7ebba71a9ac249671ea` (`docs: add minimal Material 3 Expressive README`)
+- **Inventory & architecture doc**: [M3E_REDESIGN_INVENTORY.md](M3E_REDESIGN_INVENTORY.md)
+
+### Summary of changes
+
+- **Colour Engine** (`StillSharedContracts.kt`, `StillDesignSystem.kt`, `AlphaBackdrop.kt`): Material You default on Android 12+ with `System` theme mode, harmonized **Periwinkle** fallback (`#C9BFFF` / `#E9B8D6` / `#B6C9F0`), curated pastel palettes (`Periwinkle`, `Sakura`, `Apricot`, `Ocean`, `Matcha`, plus optional legacy `Mint`), neutral AMOLED ladder (`#000000` → `#0B0B0B` → `#141414` → `#1E1E1E` → `#282828`), and solid tonal surfaces with Liquid Glass, blur, and decorative borders disabled.
+- **Typography Engine** (`ui/theme/StillTypography.kt`, `res/font/google_sans_flex.ttf`, `assets/licenses/GoogleSansFlex-OFL.txt`): Official Google Sans Flex v6.000 (SIL OFL 1.1) with cached variable-axis `FontFamily` instances (`opsz`, `wdth`, `ROND`, `wght`) and presets (`Expressive`, `Editorial`, `Compact`, `System`). User subtitle rendering fonts remain untouched.
+- **Motion Architecture** (`ui/motion/`): Dedicated native Compose spring, motion scheme, transition gate, GPU-only motion kit, 25-shape `MaterialShapes`/`Morph` catalog, hybrid ~120 Hz / ~60 FPS decorative frame pacer, shared transition keys, semantic throttled haptics, and motion preferences.
+- **Branding & Splash**: Updated adaptive launcher icons (including Android 13+ monochrome), splash logo, and light/night splash themes to Periwinkle; wired `StillMotionGate` player coverage in `MainActivity.kt`.
+- **UI & Player**: Upgraded floating tonal pill navigation (`AlphaChrome.kt`), Appearance settings with 3-dot palette harmony previews plus font and animation selectors (`AlphaSettings.kt`, `StillPreferences.kt`), removed remaining hardcoded mint/teal colors (`Catalog.kt`, `EpisodeBrowser.kt`, `StillBadges.kt`), solid tonal `MiniPlayer.kt` without decorative border, fixed side-panel landscape HUD centering in `computeLandscapeViewportGeometry()`, and ~60 FPS frame pacing in `WavyTimelineCanvas`.
+
+### Verification
+
+- **Rust**: `cargo test --manifest-path native/Cargo.toml --locked`: **86 unit**, **22 `extension_integration`**, **4 `zangetsu_integration`** passed (0 failed).
+- **Android / Kotlin**: `:app:testDebugUnitTest` passed (**124/124**), `:app:assembleRelease -PnativeAbi=arm64-v8a` passed (R8 minified, resource-shrunk, `lintVitalRelease` passed).
+- **APK Packaging**: `STILL_SKIP_MPV=0 ./scripts/verify-apk.sh STILL-Material-Expressive-ARM64.apk arm64-v8a` — **Verification successful** (16 KiB `zipalign -P 16`, v2/v3 signed, all 13 ARM64 `.so` libraries `ZIP_STORED` with 16 KiB ELF `LOAD` alignment and resolved `NEEDED` deps, including full Spyou-MPV `0.2.2` runtime).
+- **Physical device**: **Not executed** in this remote environment; POCO X6 Pro (Dimensity 8300 Ultra / Android 16 / 120 Hz OLED) visual, 120 Hz frame pacing, live codec switching, and ASS subtitle checks remain pending on-device verification.
+
+### APK delivery
+
+- **File**: `STILL-Material-Expressive-ARM64.apk` (`56,557,827` bytes / `53.9 MiB`, ARM64-v8a, R8 minified, resource-shrunk, Media3 ExoPlayer + Spyou-MPV 0.2.2)
+- **SHA-256**: `c5c8b4d1edbba6daf331afefc15347f3fb260fcce127752b00b0abdbdfecd937`
+- **MD5**: `8c1dc8c333b8089e62854b5d9ea01ba2`
+- **Download**: [STILL-Material-Expressive-ARM64.apk on Buzzheavier](https://buzzheavier.com/1hpyum2t1mga) (HTTP 201, expires `2027-01-04T22:30:02.620674Z`)
+- **Signing**: Test-signed with a generated RSA-2048 keystore (`CN=STILL M3E Redesign Test, O=STILL, C=US`) because `STILL_KEYSTORE` is absent in this environment. Cannot upgrade differently signed installations in place.
+
+

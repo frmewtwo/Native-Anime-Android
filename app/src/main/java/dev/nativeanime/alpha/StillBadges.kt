@@ -176,9 +176,9 @@ internal fun resolveBadgeColors(
                 border = palette.error.copy(alpha = 0.25f),
             )
             StillBadgeTone.Certification -> StillBadgeColors(
-                container = Color(0xFF232C31),
-                content = Color(0xFFEAF0F2),
-                border = Color(0x59EAF0F2),
+                container = palette.surfaceHighest,
+                content = palette.ink,
+                border = palette.ink.copy(alpha = 0.25f),
             )
             StillBadgeTone.Audio -> StillBadgeColors(
                 container = lerp(palette.surfaceHigh, palette.positive, 0.24f),

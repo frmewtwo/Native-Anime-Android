@@ -69,8 +69,8 @@ class M3eDesignSystemTest {
         )
         assertNotNull(StillTitleFont)
         for ((base, emphasized) in pairs) {
-            assertEquals(StillTitleFont, base.fontFamily)
-            assertEquals(StillTitleFont, emphasized.fontFamily)
+            assertNotNull(base.fontFamily)
+            assertEquals(base.fontFamily, emphasized.fontFamily)
             val baseWeight = base.fontWeight?.weight ?: 400
             val empWeight = emphasized.fontWeight?.weight ?: 400
             assertTrue("Expected emphasized weight ($empWeight) >= base ($baseWeight)", empWeight >= baseWeight)
@@ -119,5 +119,73 @@ class M3eDesignSystemTest {
     @Test
     fun themeModeLabelsAreConciseToAvoidTruncation() {
         assertEquals(listOf("Still Dark", "AMOLED", "Light", "System"), StillThemeMode.entries.map { it.label })
+    }
+
+    @Test
+    fun m3eDefaultsUseMaterialYouPeriwinkleFallbackAndSolidSurfaces() {
+        val defaults = StillThemeConfig()
+        assertEquals(StillThemeMode.System, defaults.mode)
+        assertEquals(StillSurfaceSource.MaterialYou, defaults.surfaceSource)
+        assertEquals(StillAccentSource.MaterialYou, defaults.accentSource)
+        assertEquals(StillAccentPreset.Periwinkle, defaults.accentPreset)
+        assertEquals(false, defaults.blurEnabled)
+        assertEquals(false, defaults.ambientGlow)
+    }
+
+    @Test
+    fun allCuratedPastelPalettesMeetContrastAcrossDarkLightAndAmoled() {
+        val curated = listOf(
+            StillAccentPreset.Periwinkle,
+            StillAccentPreset.Sakura,
+            StillAccentPreset.Apricot,
+            StillAccentPreset.Ocean,
+            StillAccentPreset.Matcha,
+            StillAccentPreset.Mint,
+        )
+        val modes = listOf(StillThemeMode.StillDark, StillThemeMode.Amoled, StillThemeMode.Light)
+        for (mode in modes) {
+            for (preset in curated) {
+                val config = StillThemeConfig(
+                    mode = mode,
+                    surfaceSource = StillSurfaceSource.StillOriginal,
+                    accentSource = StillAccentSource.Preset,
+                    accentPreset = preset,
+                )
+                val palette = generateStillPalette(config, systemDark = mode != StillThemeMode.Light)
+                val label = "$mode/$preset"
+                assertTrue("$label onAccent/accent contrast", contrastRatio(palette.onAccent, palette.accent) >= 4.5f)
+                assertTrue("$label onSecondary/secondary contrast", contrastRatio(palette.onSecondary, palette.secondary) >= 4.5f)
+                assertTrue("$label onTertiary/tertiary contrast", contrastRatio(palette.onTertiary, palette.tertiary) >= 4.5f)
+                assertTrue("$label onHighlight/highlight contrast", contrastRatio(palette.onHighlight, palette.highlight) >= 4.5f)
+            }
+        }
+    }
+
+    @Test
+    fun amoledUsesNeutralSurfaceLadder() {
+        val palette = generateStillPalette(
+            StillThemeConfig(mode = StillThemeMode.Amoled, surfaceSource = StillSurfaceSource.StillOriginal),
+            systemDark = true,
+        )
+        assertEquals(Color(0xFF000000), palette.background)
+        assertEquals(Color(0xFF0B0B0B), palette.surface)
+        assertEquals(Color(0xFF141414), palette.surfaceHigh)
+        assertEquals(Color(0xFF1E1E1E), palette.surfaceHighest)
+        assertEquals(Color(0xFF282828), palette.secondaryButton)
+    }
+
+    @Test
+    fun landscapeViewportCentersHudWhenSidePanelOpenAndLeftCutoutPresent() {
+        val geometry = computeLandscapeViewportGeometry(
+            windowWidthDp = 915.dp,
+            windowHeightDp = 412.dp,
+            leftInsetDp = 36.dp,
+            rightInsetDp = 0.dp,
+            topInsetDp = 0.dp,
+            bottomInsetDp = 0.dp,
+            baseEdgePaddingDp = 16.dp,
+            sidePanelWidthDp = 340.dp,
+        )
+        assertEquals(geometry.videoCenterXDp.value, geometry.hudCenterXDp.value, 0.01f)
     }
 }

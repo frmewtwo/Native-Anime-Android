@@ -205,55 +205,51 @@ internal object StillColors {
 }
 
 /**
- * Uses distinct static TTF instances derived from the bundled licensed Plus Jakarta Sans
- * variable font so Android/Compose reliably resolves weights 400–800 across all API levels.
+ * Google Sans Flex variable font (SIL OFL 1.1) with role-specific optical size, width,
+ * and roundness axes. Subtitle rendering fonts remain completely independent.
  */
-internal val StillTitleFont = FontFamily(
-    Font(R.font.plus_jakarta_sans_regular, weight = FontWeight.Normal),
-    Font(R.font.plus_jakarta_sans_medium, weight = FontWeight.Medium),
-    Font(R.font.plus_jakarta_sans_semibold, weight = FontWeight.SemiBold),
-    Font(R.font.plus_jakarta_sans_bold, weight = FontWeight.Bold),
-    Font(R.font.plus_jakarta_sans_extrabold, weight = FontWeight.ExtraBold),
-)
+internal val StillTitleFont: FontFamily
+    get() = dev.nativeanime.alpha.ui.theme.StillVariableFontFactory.defaultFamily
 
-internal val StillForcedSubtitleAccent = Color(0xFFF2CA85)
+internal val StillForcedSubtitleAccent = Color(0xFFF5CF95)
 
 internal object StillSpacing {
     val screenHorizontal = 20.dp
-    val sectionGap = 20.dp
+    val sectionGap = 24.dp
     val itemGap = 12.dp
     val tightGap = 6.dp
-    val cardRadius = 22.dp
-    val posterRadius = 12.dp
+    val groupedGap = 2.dp
+    val cardRadius = 24.dp
+    val posterRadius = 16.dp
     val pillRadius = 999.dp
 }
 
 internal object StillMotion {
-    // Reference durations (ms) aligned with the M3 Expressive HTML contract.
-    const val ScreenEntranceMs = 430
-    const val FolderEntranceMs = 360
-    const val PressFeedbackMs = 250
-    const val ShapeMorphMs = 350
-    const val ThemeColorMs = 280
-    const val ButtonColorMs = 220
-    const val PaginationMs = 300
-    const val SheetMs = 320
-    const val PlayerHudMs = 220
-    const val PlayPauseMorphMs = 350
-    const val SwitchMs = 320
-    const val SubtitlePositionMs = 220
+    // Reference durations (ms) aligned with Material 3 Expressive motion specs.
+    const val ScreenEntranceMs = 380
+    const val FolderEntranceMs = 320
+    const val PressFeedbackMs = 200
+    const val ShapeMorphMs = 300
+    const val ThemeColorMs = 260
+    const val ButtonColorMs = 180
+    const val PaginationMs = 280
+    const val SheetMs = 300
+    const val PlayerHudMs = 200
+    const val PlayPauseMorphMs = 300
+    const val SwitchMs = 260
+    const val SubtitlePositionMs = 200
 
-    // Expressive springs: subtle overshoot for small interactive controls, controlled for containers.
-    val spatialFast = spring<Float>(dampingRatio = 0.72f, stiffness = Spring.StiffnessMedium)
-    val spatialDefault = spring<Float>(dampingRatio = 0.80f, stiffness = Spring.StiffnessMediumLow)
-    val spatialBouncy = spring<Float>(dampingRatio = 0.62f, stiffness = 460f)
-    val miniPlayerSpring = spring<Float>(dampingRatio = 0.82f, stiffness = 340f)
-    val heroSettleSpring = spring<Float>(dampingRatio = 0.84f, stiffness = 360f)
-    val effectsFast = spring<Float>(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMedium)
-    val effectsDefault = spring<Float>(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow)
-    val navPillSpring = spring<Float>(dampingRatio = 0.78f, stiffness = 420f)
-    val dpSpatial = spring<Dp>(dampingRatio = 0.78f, stiffness = 420f)
-    val dpMorph = spring<Dp>(dampingRatio = 0.70f, stiffness = 360f)
+    // Expressive springs delegated from StillSpring tokens.
+    val spatialFast = dev.nativeanime.alpha.ui.motion.StillSpring.buttonPress<Float>()
+    val spatialDefault = dev.nativeanime.alpha.ui.motion.StillSpring.navigation<Float>()
+    val spatialBouncy = dev.nativeanime.alpha.ui.motion.StillSpring.playfulMorph<Float>()
+    val miniPlayerSpring = dev.nativeanime.alpha.ui.motion.StillSpring.miniPlayer<Float>()
+    val heroSettleSpring = dev.nativeanime.alpha.ui.motion.StillSpring.sheetSettle<Float>()
+    val effectsFast = dev.nativeanime.alpha.ui.motion.StillSpring.crossfade<Float>(140)
+    val effectsDefault = dev.nativeanime.alpha.ui.motion.StillSpring.crossfade<Float>(200)
+    val navPillSpring = dev.nativeanime.alpha.ui.motion.StillSpring.navigation<Float>()
+    val dpSpatial = dev.nativeanime.alpha.ui.motion.StillSpring.navigation<Dp>()
+    val dpMorph = dev.nativeanime.alpha.ui.motion.StillSpring.playfulMorph<Dp>()
     val dpHud = tween<Dp>(durationMillis = SubtitlePositionMs)
     val colorEffect = tween<Color>(durationMillis = ButtonColorMs)
     val themeColor = tween<Color>(durationMillis = ThemeColorMs)
@@ -277,48 +273,82 @@ internal val StillShapes = Shapes(
 )
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
-internal val StillTypography = Typography(
-    displayLarge = TextStyle(fontFamily = StillTitleFont, fontSize = 57.sp, lineHeight = 64.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.5).sp),
-    displayMedium = TextStyle(fontFamily = StillTitleFont, fontSize = 45.sp, lineHeight = 52.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.25).sp),
-    displaySmall = TextStyle(fontFamily = StillTitleFont, fontSize = 36.sp, lineHeight = 44.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 0.sp),
-    headlineLarge = TextStyle(fontFamily = StillTitleFont, fontSize = 32.sp, lineHeight = 40.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.5).sp),
-    headlineMedium = TextStyle(fontFamily = StillTitleFont, fontSize = 28.sp, lineHeight = 36.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 0.sp),
-    headlineSmall = TextStyle(fontFamily = StillTitleFont, fontSize = 24.sp, lineHeight = 32.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 0.sp),
-    titleLarge = TextStyle(fontFamily = StillTitleFont, fontSize = 22.sp, lineHeight = 28.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 0.sp),
-    titleMedium = TextStyle(fontFamily = StillTitleFont, fontSize = 16.sp, lineHeight = 24.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 0.1.sp),
-    titleSmall = TextStyle(fontFamily = StillTitleFont, fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 0.1.sp),
-    bodyLarge = TextStyle(fontFamily = StillTitleFont, fontSize = 16.sp, lineHeight = 24.sp, fontWeight = FontWeight.Normal, letterSpacing = 0.sp),
-    bodyMedium = TextStyle(fontFamily = StillTitleFont, fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.Normal, letterSpacing = 0.25.sp),
-    bodySmall = TextStyle(fontFamily = StillTitleFont, fontSize = 12.sp, lineHeight = 16.sp, fontWeight = FontWeight.Normal, letterSpacing = 0.4.sp),
-    labelLarge = TextStyle(fontFamily = StillTitleFont, fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 0.1.sp),
-    labelMedium = TextStyle(fontFamily = StillTitleFont, fontSize = 12.sp, lineHeight = 16.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 0.5.sp),
-    labelSmall = TextStyle(fontFamily = StillTitleFont, fontSize = 11.sp, lineHeight = 16.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 0.5.sp),
-    displayLargeEmphasized = TextStyle(fontFamily = StillTitleFont, fontSize = 57.sp, lineHeight = 64.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.5).sp),
-    displayMediumEmphasized = TextStyle(fontFamily = StillTitleFont, fontSize = 45.sp, lineHeight = 52.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.25).sp),
-    displaySmallEmphasized = TextStyle(fontFamily = StillTitleFont, fontSize = 36.sp, lineHeight = 44.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.sp),
-    headlineLargeEmphasized = TextStyle(fontFamily = StillTitleFont, fontSize = 32.sp, lineHeight = 40.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = (-0.5).sp),
-    headlineMediumEmphasized = TextStyle(fontFamily = StillTitleFont, fontSize = 28.sp, lineHeight = 36.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.sp),
-    headlineSmallEmphasized = TextStyle(fontFamily = StillTitleFont, fontSize = 24.sp, lineHeight = 32.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.sp),
-    titleLargeEmphasized = TextStyle(fontFamily = StillTitleFont, fontSize = 22.sp, lineHeight = 28.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = (-0.45).sp),
-    titleMediumEmphasized = TextStyle(fontFamily = StillTitleFont, fontSize = 16.sp, lineHeight = 24.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.2).sp),
-    titleSmallEmphasized = TextStyle(fontFamily = StillTitleFont, fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.1.sp),
-    bodyLargeEmphasized = TextStyle(fontFamily = StillTitleFont, fontSize = 16.sp, lineHeight = 24.sp, fontWeight = FontWeight.Medium, letterSpacing = 0.sp),
-    bodyMediumEmphasized = TextStyle(fontFamily = StillTitleFont, fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.Medium, letterSpacing = 0.25.sp),
-    bodySmallEmphasized = TextStyle(fontFamily = StillTitleFont, fontSize = 12.sp, lineHeight = 16.sp, fontWeight = FontWeight.Medium, letterSpacing = 0.4.sp),
-    labelLargeEmphasized = TextStyle(fontFamily = StillTitleFont, fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.1.sp),
-    labelMediumEmphasized = TextStyle(fontFamily = StillTitleFont, fontSize = 12.sp, lineHeight = 16.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.5.sp),
-    labelSmallEmphasized = TextStyle(fontFamily = StillTitleFont, fontSize = 11.sp, lineHeight = 16.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.5.sp),
-)
+internal val StillTypography: Typography by lazy {
+    dev.nativeanime.alpha.ui.theme.StillVariableFontFactory.buildTypography(
+        dev.nativeanime.alpha.ui.theme.StillFontPreset.Expressive,
+    )
+}
 
 internal object StillTextStyles {
-    val brandWordmark = TextStyle(fontFamily = StillTitleFont, fontSize = 29.sp, lineHeight = 29.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = (-2.32).sp)
-    val sectionTitle = TextStyle(fontFamily = StillTitleFont, fontSize = 22.sp, lineHeight = 28.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = (-0.99).sp)
-    val folderTitle = TextStyle(fontFamily = StillTitleFont, fontSize = 16.sp, lineHeight = 22.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.4).sp)
-    val cardTitle = TextStyle(fontFamily = StillTitleFont, fontSize = 15.sp, lineHeight = 20.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.45).sp)
-    val eyebrow = TextStyle(fontFamily = StillTitleFont, fontSize = 11.sp, lineHeight = 16.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = 1.4.sp)
-    val dataSmall = TextStyle(fontFamily = StillTitleFont, fontSize = 11.sp, lineHeight = 14.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 0.3.sp, fontFeatureSettings = "tnum")
-    val dataMedium = TextStyle(fontFamily = StillTitleFont, fontSize = 13.sp, lineHeight = 18.sp, fontWeight = FontWeight.SemiBold, fontFeatureSettings = "tnum")
-    val description = TextStyle(fontFamily = StillTitleFont, fontSize = 12.sp, lineHeight = 16.8.sp, fontWeight = FontWeight.Normal)
+    val brandWordmark: TextStyle
+        get() = TextStyle(
+            fontFamily = dev.nativeanime.alpha.ui.theme.StillVariableFontFactory.familyFor(
+                dev.nativeanime.alpha.ui.theme.StillFontPreset.Expressive,
+                opticalSize = 30f,
+                width = 106f,
+                roundness = 75f,
+            ),
+            fontSize = 30.sp,
+            lineHeight = 30.sp,
+            fontWeight = FontWeight.ExtraBold,
+            letterSpacing = (-1.6).sp,
+        )
+    val sectionTitle: TextStyle
+        get() = TextStyle(
+            fontFamily = StillTitleFont,
+            fontSize = 22.sp,
+            lineHeight = 28.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = (-0.5).sp,
+        )
+    val folderTitle: TextStyle
+        get() = TextStyle(
+            fontFamily = StillTitleFont,
+            fontSize = 16.sp,
+            lineHeight = 22.sp,
+            fontWeight = FontWeight.SemiBold,
+            letterSpacing = (-0.2).sp,
+        )
+    val cardTitle: TextStyle
+        get() = TextStyle(
+            fontFamily = StillTitleFont,
+            fontSize = 15.sp,
+            lineHeight = 20.sp,
+            fontWeight = FontWeight.SemiBold,
+            letterSpacing = (-0.2).sp,
+        )
+    val eyebrow: TextStyle
+        get() = TextStyle(
+            fontFamily = StillTitleFont,
+            fontSize = 11.sp,
+            lineHeight = 16.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = 1.2.sp,
+        )
+    val dataSmall: TextStyle
+        get() = TextStyle(
+            fontFamily = StillTitleFont,
+            fontSize = 11.sp,
+            lineHeight = 14.sp,
+            fontWeight = FontWeight.SemiBold,
+            letterSpacing = 0.25.sp,
+            fontFeatureSettings = "tnum",
+        )
+    val dataMedium: TextStyle
+        get() = TextStyle(
+            fontFamily = StillTitleFont,
+            fontSize = 13.sp,
+            lineHeight = 18.sp,
+            fontWeight = FontWeight.SemiBold,
+            fontFeatureSettings = "tnum",
+        )
+    val description: TextStyle
+        get() = TextStyle(
+            fontFamily = StillTitleFont,
+            fontSize = 13.sp,
+            lineHeight = 18.sp,
+            fontWeight = FontWeight.Normal,
+        )
 }
 
 internal enum class StillHaptic { Tick, Tap, Confirm, Reject, LongPress, Start, Stop }
@@ -410,18 +440,45 @@ internal fun resolveAccessibleOnAccent(accent: Color): Color {
 private fun presetAccentForBrightness(preset: StillAccentPreset, isDark: Boolean): Color {
     if (isDark) return Color(preset.colorArgb)
     return when (preset) {
-        StillAccentPreset.Mint -> Color(0xFF1C6B5D)
-        StillAccentPreset.Lavender -> Color(0xFF5B4399)
-        StillAccentPreset.OceanBlue -> Color(0xFF1C5D99)
-        StillAccentPreset.Rose -> Color(0xFF9E3B5C)
-        StillAccentPreset.Amber -> Color(0xFF8A5A10)
-        StillAccentPreset.Neutral -> Color(0xFF455054)
+        StillAccentPreset.Periwinkle, StillAccentPreset.Lavender -> Color(0xFF5D4EA3)
+        StillAccentPreset.Sakura, StillAccentPreset.Rose -> Color(0xFF9B4062)
+        StillAccentPreset.Apricot, StillAccentPreset.Amber -> Color(0xFF9A4E2F)
+        StillAccentPreset.Ocean, StillAccentPreset.OceanBlue -> Color(0xFF285C99)
+        StillAccentPreset.Matcha -> Color(0xFF476930)
+        StillAccentPreset.Mint -> Color(0xFF1F6A5C)
+        StillAccentPreset.Neutral -> Color(0xFF565161)
+    }
+}
+
+private fun presetSecondaryForBrightness(preset: StillAccentPreset, isDark: Boolean): Color {
+    if (isDark) return Color(preset.secondaryDarkArgb)
+    return when (preset) {
+        StillAccentPreset.Periwinkle, StillAccentPreset.Lavender -> Color(0xFF7B4E6E)
+        StillAccentPreset.Sakura, StillAccentPreset.Rose -> Color(0xFF6A4E85)
+        StillAccentPreset.Apricot, StillAccentPreset.Amber -> Color(0xFF7C5A28)
+        StillAccentPreset.Ocean, StillAccentPreset.OceanBlue -> Color(0xFF2B676B)
+        StillAccentPreset.Matcha -> Color(0xFF7B5B28)
+        StillAccentPreset.Mint -> Color(0xFF2E6363)
+        StillAccentPreset.Neutral -> Color(0xFF5F5665)
+    }
+}
+
+private fun presetTertiaryForBrightness(preset: StillAccentPreset, isDark: Boolean): Color {
+    if (isDark) return Color(preset.tertiaryDarkArgb)
+    return when (preset) {
+        StillAccentPreset.Periwinkle, StillAccentPreset.Lavender -> Color(0xFF3A5A94)
+        StillAccentPreset.Sakura, StillAccentPreset.Rose -> Color(0xFF8B5630)
+        StillAccentPreset.Apricot, StillAccentPreset.Amber -> Color(0xFF6E4E75)
+        StillAccentPreset.Ocean, StillAccentPreset.OceanBlue -> Color(0xFF5A4E99)
+        StillAccentPreset.Matcha -> Color(0xFF2E655E)
+        StillAccentPreset.Mint -> Color(0xFF5D4EA3)
+        StillAccentPreset.Neutral -> Color(0xFF635A53)
     }
 }
 
 private fun ensureSurfaceVisibility(accent: Color, surface: Color, isDark: Boolean): Color {
     if (contrastRatio(accent, surface) >= 3.0f) return accent
-    val target = if (isDark) Color(0xFFF2F4F1) else Color(0xFF11181A)
+    val target = if (isDark) Color(0xFFECE9F4) else Color(0xFF1A1822)
     var candidate = accent
     for (step in 1..6) {
         candidate = lerp(accent, target, step * 0.14f)
@@ -442,17 +499,58 @@ internal fun generateStillPalette(
         StillThemeMode.System -> systemDark
     }
 
-    val mintDefault = if (isDark) StillPalette.DefaultDark.accent else Color(0xFF1C6B5D)
+    val activePreset = config.accentPreset
+    val fallbackAccent = presetAccentForBrightness(StillAccentPreset.Periwinkle, isDark)
 
+    val rawAccent = when (config.accentSource) {
+        StillAccentSource.StillMint -> presetAccentForBrightness(StillAccentPreset.Mint, isDark)
+        StillAccentSource.MaterialYou -> dynamicScheme?.primary ?: fallbackAccent
+        StillAccentSource.Preset -> presetAccentForBrightness(activePreset, isDark)
+        StillAccentSource.Custom -> Color((config.customAccentArgb or 0xFF000000L).toInt())
+    }
+
+    val rawSecondary = when (config.accentSource) {
+        StillAccentSource.MaterialYou -> dynamicScheme?.secondary ?: presetSecondaryForBrightness(StillAccentPreset.Periwinkle, isDark)
+        StillAccentSource.Preset -> presetSecondaryForBrightness(activePreset, isDark)
+        StillAccentSource.StillMint -> presetSecondaryForBrightness(StillAccentPreset.Mint, isDark)
+        StillAccentSource.Custom -> lerp(rawAccent, Color(if (isDark) 0xFFE9B8D6 else 0xFF6E5B7B), 0.35f)
+    }
+
+    val rawTertiary = when (config.accentSource) {
+        StillAccentSource.MaterialYou -> dynamicScheme?.tertiary ?: presetTertiaryForBrightness(StillAccentPreset.Periwinkle, isDark)
+        StillAccentSource.Preset -> presetTertiaryForBrightness(activePreset, isDark)
+        StillAccentSource.StillMint -> presetTertiaryForBrightness(StillAccentPreset.Mint, isDark)
+        StillAccentSource.Custom -> lerp(rawAccent, Color(if (isDark) 0xFFB6C9F0 else 0xFF3E5A94), 0.45f)
+    }
+
+    // Solid tonal surface hierarchy — NO Liquid Glass, NO ambient glow, NO teal bias.
     val (background, surface, surfaceHigh, surfaceHighest, ink, muted, subtle, secondaryButton, error, errorContainer, scrim, navCapsuleBg, navCapsuleFallbackBg, navInactiveInk, sheetBg, sheetFallbackBg, sheetHandle) =
         when {
+            config.mode == StillThemeMode.Amoled -> {
+                // Neutral AMOLED ladder: #000000 -> #0B0B0B -> #141414 -> #1E1E1E -> #282828
+                StillSurfaceSet(
+                    background = Color(0xFF000000),
+                    surface = Color(0xFF0B0B0B),
+                    surfaceHigh = Color(0xFF141414),
+                    surfaceHighest = Color(0xFF1E1E1E),
+                    ink = Color(0xFFF3F1F8),
+                    muted = Color(0xFFB5B2C0),
+                    subtle = Color(0xFF83808E),
+                    secondaryButton = Color(0xFF282828),
+                    error = Color(0xFFFFB4AB),
+                    errorContainer = Color(0xFF5C1E23),
+                    scrim = Color(0xB8000000),
+                    navCapsuleBg = Color(0xFF141414),
+                    navCapsuleFallbackBg = Color(0xFF141414),
+                    navInactiveInk = Color(0xFFBDBAC8),
+                    sheetBg = Color(0xFF141414),
+                    sheetFallbackBg = Color(0xFF141414),
+                    sheetHandle = Color(0xFF5A5764),
+                )
+            }
             config.surfaceSource == StillSurfaceSource.MaterialYou && dynamicScheme != null -> {
-                val bg = if (config.mode == StillThemeMode.Amoled) Color(0xFF000000) else dynamicScheme.background
-                val surf = if (config.mode == StillThemeMode.Amoled) {
-                    dynamicScheme.surfaceContainerLowest
-                } else {
-                    dynamicScheme.surfaceContainerLow
-                }
+                val bg = dynamicScheme.background
+                val surf = dynamicScheme.surfaceContainerLow
                 val surfHigh = dynamicScheme.surfaceContainer
                 val surfHighest = dynamicScheme.surfaceContainerHigh
                 val sheetSolid = dynamicScheme.surfaceContainerHigh.copy(alpha = 1f)
@@ -468,108 +566,83 @@ internal fun generateStillPalette(
                     error = dynamicScheme.error,
                     errorContainer = dynamicScheme.errorContainer,
                     scrim = Color(if (isDark) 0xA6000000.toInt() else 0x66000000),
-                    navCapsuleBg = surfHigh.copy(alpha = if (isDark) 0.78f else 0.84f),
-                    navCapsuleFallbackBg = surfHigh.copy(alpha = 0.96f),
+                    navCapsuleBg = surfHigh.copy(alpha = 1f),
+                    navCapsuleFallbackBg = surfHigh.copy(alpha = 1f),
                     navInactiveInk = dynamicScheme.onSurfaceVariant,
-                    sheetBg = sheetSolid.copy(alpha = if (isDark) 0.86f else 0.92f),
+                    sheetBg = sheetSolid,
                     sheetFallbackBg = sheetSolid,
                     sheetHandle = dynamicScheme.outline,
                 )
             }
-            config.mode == StillThemeMode.Amoled -> {
+            isDark -> {
+                val tint = rawAccent
+                val bg = lerp(Color(0xFF111014), tint, 0.04f)
+                val surf = lerp(Color(0xFF18171D), tint, 0.05f)
+                val surfHigh = lerp(Color(0xFF212028), tint, 0.06f)
+                val surfHighest = lerp(Color(0xFF2B2A34), tint, 0.07f)
+                val secBtn = lerp(Color(0xFF262530), tint, 0.12f)
                 StillSurfaceSet(
-                    background = Color(0xFF000000),
-                    surface = Color(0xFF0E1215),
-                    surfaceHigh = Color(0xFF161C20),
-                    surfaceHighest = Color(0xFF1F272D),
-                    ink = Color(0xFFF4F6F4),
-                    muted = Color(0xFFA5B3B7),
-                    subtle = Color(0xFF76868A),
-                    secondaryButton = Color(0xFF1F272D),
-                    error = Color(0xFFF2B8B5),
-                    errorContainer = Color(0xFF3B1F21),
-                    scrim = Color(0xB3000000),
-                    navCapsuleBg = Color(0xC0050708),
-                    navCapsuleFallbackBg = Color(0xF2080B0D),
-                    navInactiveInk = Color(0xFFBFCACE),
-                    sheetBg = Color(0xE00C1012),
-                    sheetFallbackBg = Color(0xFF0E1215),
-                    sheetHandle = Color(0xFF4A565B),
-                )
-            }
-            isDark -> with(StillPalette.DefaultDark) {
-                StillSurfaceSet(
-                    background = background,
-                    surface = surface,
-                    surfaceHigh = surfaceHigh,
-                    surfaceHighest = surfaceHighest,
-                    ink = ink,
-                    muted = muted,
-                    subtle = subtle,
-                    secondaryButton = secondaryButton,
-                    error = error,
-                    errorContainer = errorContainer,
-                    scrim = scrim,
-                    navCapsuleBg = navCapsuleBg,
-                    navCapsuleFallbackBg = navCapsuleFallbackBg,
-                    navInactiveInk = navInactiveInk,
-                    sheetBg = sheetBg,
-                    sheetFallbackBg = sheetFallbackBg,
-                    sheetHandle = sheetHandle,
+                    background = bg,
+                    surface = surf,
+                    surfaceHigh = surfHigh,
+                    surfaceHighest = surfHighest,
+                    ink = lerp(Color(0xFFECEAEF), tint, 0.04f),
+                    muted = lerp(Color(0xFFB3B0BC), tint, 0.06f),
+                    subtle = lerp(Color(0xFF848090), tint, 0.06f),
+                    secondaryButton = secBtn,
+                    error = Color(0xFFFFB4AB),
+                    errorContainer = Color(0xFF5C1E23),
+                    scrim = Color(0xA608070B),
+                    navCapsuleBg = surfHigh,
+                    navCapsuleFallbackBg = surfHigh,
+                    navInactiveInk = lerp(Color(0xFFBDBAC6), tint, 0.05f),
+                    sheetBg = surfHigh,
+                    sheetFallbackBg = surfHigh,
+                    sheetHandle = lerp(Color(0xFF6B6775), tint, 0.08f),
                 )
             }
             else -> {
+                val tint = rawAccent
+                val bg = lerp(Color(0xFFFBF9FE), tint, 0.03f)
+                val surf = lerp(Color(0xFFF4F1FA), tint, 0.03f)
+                val surfHigh = lerp(Color(0xFFECE8F5), tint, 0.04f)
+                val surfHighest = lerp(Color(0xFFE3DFEE), tint, 0.05f)
+                val secBtn = lerp(Color(0xFFE8E3F2), tint, 0.12f)
                 StillSurfaceSet(
-                    background = Color(0xFFF5F7F6),
-                    surface = Color(0xFFFFFFFF),
-                    surfaceHigh = Color(0xFFE9EFEA),
-                    surfaceHighest = Color(0xFFDFE7E2),
-                    ink = Color(0xFF11181A),
-                    muted = Color(0xFF4A595D),
-                    subtle = Color(0xFF68787C),
-                    secondaryButton = Color(0xFFE1E8E4),
-                    error = Color(0xFFB3261E),
-                    errorContainer = Color(0xFFF9DEDC),
-                    scrim = Color(0x660B1012),
-                    navCapsuleBg = Color(0xCCF2F6F4),
-                    navCapsuleFallbackBg = Color(0xF5F4F8F6),
-                    navInactiveInk = Color(0xFF415054),
-                    sheetBg = Color(0xEBFAFDFB),
-                    sheetFallbackBg = Color(0xFFFFFFFF),
-                    sheetHandle = Color(0xFF9AA8AB),
+                    background = bg,
+                    surface = surf,
+                    surfaceHigh = surfHigh,
+                    surfaceHighest = surfHighest,
+                    ink = Color(0xFF1B1923),
+                    muted = Color(0xFF524E5E),
+                    subtle = Color(0xFF726E7E),
+                    secondaryButton = secBtn,
+                    error = Color(0xFFBA1A1A),
+                    errorContainer = Color(0xFFFFDAD6),
+                    scrim = Color(0x660B0912),
+                    navCapsuleBg = surfHigh,
+                    navCapsuleFallbackBg = surfHigh,
+                    navInactiveInk = Color(0xFF494554),
+                    sheetBg = surfHigh,
+                    sheetFallbackBg = surfHigh,
+                    sheetHandle = Color(0xFFA09BAE),
                 )
             }
         }
 
-    val rawAccent = when (config.accentSource) {
-        StillAccentSource.StillMint -> mintDefault
-        StillAccentSource.MaterialYou -> dynamicScheme?.primary ?: mintDefault
-        StillAccentSource.Preset -> presetAccentForBrightness(config.accentPreset, isDark)
-        StillAccentSource.Custom -> {
-            val opaque = Color((config.customAccentArgb or 0xFF000000L).toInt())
-            ensureSurfaceVisibility(opaque, surface, isDark)
-        }
-    }
-
     val accent = ensureSurfaceVisibility(rawAccent, surface, isDark)
     val onAccent = resolveAccessibleOnAccent(accent)
-    val accentDim = accent.copy(alpha = if (isDark) 0.20f else 0.14f)
+    val accentDim = accent.copy(alpha = if (isDark) 0.22f else 0.15f)
+    val secondary = ensureSurfaceVisibility(rawSecondary, surface, isDark)
+    val onSecondary = resolveAccessibleOnAccent(secondary)
+    val tertiary = ensureSurfaceVisibility(rawTertiary, surface, isDark)
+    val onTertiary = resolveAccessibleOnAccent(tertiary)
+    val tertiaryContainer = if (isDark) lerp(surfaceHighest, tertiary, 0.26f) else lerp(surface, tertiary, 0.18f)
+    val onTertiaryContainer = if (isDark) lerp(tertiary, Color.White, 0.55f) else lerp(tertiary, Color.Black, 0.55f)
 
-    val isDefaultDarkMint =
-        config.mode != StillThemeMode.Amoled &&
-            isDark &&
-            config.accentSource == StillAccentSource.StillMint
-
-    val border = when {
-        isDefaultDarkMint -> Color(0x1FD5EFE9)
-        isDark -> accent.copy(alpha = 0.13f)
-        else -> Color(0x1F121A1D)
-    }
-    val borderStrong = when {
-        isDefaultDarkMint -> Color(0x38D5EFE9)
-        isDark -> accent.copy(alpha = 0.25f)
-        else -> Color(0x38121A1D)
-    }
+    // Minimal decorative borders — tonal surface separation replaces outlines.
+    val border = Color.Transparent
+    val borderStrong = if (isDark) accent.copy(alpha = 0.24f) else accent.copy(alpha = 0.28f)
 
     return StillPalette(
         background = background,
@@ -595,6 +668,12 @@ internal fun generateStillPalette(
         sheetFallbackBg = sheetFallbackBg,
         sheetHandle = sheetHandle,
         isDark = isDark,
+        secondary = secondary,
+        onSecondary = onSecondary,
+        tertiary = tertiary,
+        onTertiary = onTertiary,
+        tertiaryContainer = tertiaryContainer,
+        onTertiaryContainer = onTertiaryContainer,
     )
 }
 
@@ -620,22 +699,25 @@ private data class StillSurfaceSet(
 
 internal fun toMaterialColorScheme(palette: StillPalette): ColorScheme {
     val primaryContainer = if (palette.isDark) {
-        lerp(palette.surfaceHighest, palette.accent, 0.24f)
+        lerp(palette.surfaceHighest, palette.accent, 0.26f)
     } else {
-        lerp(palette.surface, palette.accent, 0.16f)
+        lerp(palette.surface, palette.accent, 0.18f)
     }
-    val onPrimaryContainer = if (palette.isDark) palette.accent else palette.ink
-    val secondary = lerp(palette.muted, palette.accent, 0.28f)
-    val onSecondary = resolveAccessibleOnAccent(secondary)
-    val surfaceContainerLowest = if (palette.isDark) {
-        lerp(palette.background, Color.Black, 0.25f)
+    val onPrimaryContainer = if (palette.isDark) {
+        lerp(palette.accent, Color.White, 0.45f)
     } else {
-        Color.White
+        lerp(palette.accent, Color.Black, 0.45f)
     }
-    val surfaceContainerHighest = if (palette.isDark) {
-        lerp(palette.surfaceHighest, Color.White, 0.05f)
-    } else {
-        lerp(palette.surfaceHighest, Color.Black, 0.04f)
+    val isAmoled = palette.isDark && palette.background == Color.Black
+    val surfaceContainerLowest = when {
+        isAmoled -> Color.Black
+        palette.isDark -> lerp(palette.background, Color.Black, 0.25f)
+        else -> Color.White
+    }
+    val surfaceContainerHighest = when {
+        isAmoled -> Color(0xFF282828)
+        palette.isDark -> lerp(palette.surfaceHighest, Color.White, 0.05f)
+        else -> lerp(palette.surfaceHighest, Color.Black, 0.04f)
     }
 
     return if (palette.isDark) {
@@ -644,8 +726,8 @@ internal fun toMaterialColorScheme(palette: StillPalette): ColorScheme {
             onPrimary = palette.onAccent,
             primaryContainer = primaryContainer,
             onPrimaryContainer = onPrimaryContainer,
-            secondary = secondary,
-            onSecondary = onSecondary,
+            secondary = palette.secondary,
+            onSecondary = palette.onSecondary,
             secondaryContainer = palette.secondaryButton,
             onSecondaryContainer = palette.ink,
             tertiary = palette.tertiary,
@@ -680,8 +762,8 @@ internal fun toMaterialColorScheme(palette: StillPalette): ColorScheme {
             onPrimary = palette.onAccent,
             primaryContainer = primaryContainer,
             onPrimaryContainer = onPrimaryContainer,
-            secondary = secondary,
-            onSecondary = onSecondary,
+            secondary = palette.secondary,
+            onSecondary = palette.onSecondary,
             secondaryContainer = palette.secondaryButton,
             onSecondaryContainer = palette.ink,
             tertiary = palette.tertiary,
@@ -1903,40 +1985,21 @@ internal fun StillBrandMark(
 }
 
 /**
- * Performant glass surface helper backed by Haze blur when supported and enabled,
- * falling back cleanly to a crisp opaque/translucent tonal surface for AMOLED,
- * older APIs, or low-overhead video overlays.
+ * Solid Material 3 Expressive tonal surface helper.
+ * Avoids Liquid Glass, backdrop blur, and unnecessary decorative borders across all screens.
  */
 @Composable
 internal fun Modifier.stillGlassSurface(
     shape: Shape,
-    fallbackColor: Color = LocalStillPalette.current.surfaceHigh.copy(alpha = 0.94f),
-    borderColor: Color = LocalStillPalette.current.border,
-    hazeState: dev.chrisbanes.haze.HazeState? = null,
-    blurEnabled: Boolean = LocalStillThemeConfig.current.blurEnabled,
+    fallbackColor: Color = LocalStillPalette.current.surfaceHigh,
+    borderColor: Color = Color.Transparent,
+    @Suppress("UNUSED_PARAMETER") hazeState: dev.chrisbanes.haze.HazeState? = null,
+    @Suppress("UNUSED_PARAMETER") blurEnabled: Boolean = false,
 ): Modifier {
-    val palette = LocalStillPalette.current
-    val effectiveBlur = blurEnabled && hazeState != null && palette.background != Color.Black
-    val blurStyle = if (effectiveBlur) {
-        rememberStillSurfaceBlurStyle(blurSupported = true, palette = palette)
-    } else {
-        null
-    }
+    val solidSurface = fallbackColor.copy(alpha = 1f)
     return this
         .clip(shape)
-        .then(
-            if (effectiveBlur && blurStyle != null) {
-                Modifier.stillBackdropBlur(
-                    hazeState = hazeState,
-                    blurEnabled = true,
-                    blurStyle = blurStyle,
-                    fallbackColor = fallbackColor,
-                    shape = shape,
-                )
-            } else {
-                Modifier.background(fallbackColor, shape)
-            },
-        )
+        .background(solidSurface, shape)
         .then(
             if (borderColor != Color.Transparent) {
                 Modifier.border(0.75.dp, borderColor, shape)

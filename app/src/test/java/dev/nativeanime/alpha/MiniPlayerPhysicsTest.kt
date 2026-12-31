@@ -130,7 +130,8 @@ class MiniPlayerPhysicsTest {
         assertEquals(595.dp.value, g.videoViewportWidthDp.value, 0.01f)
         assertEquals(297.5f, g.videoCenterXDp.value, 0.01f)
         assertTrue(g.hudStartPaddingDp.value >= 54f)
-        assertEquals(18f, g.hudEndPaddingDp.value, 0.01f)
+        assertEquals(g.hudStartPaddingDp.value, g.hudEndPaddingDp.value, 0.01f)
+        assertEquals(g.videoCenterXDp.value, g.hudCenterXDp.value, 0.01f)
     }
 
     @Test

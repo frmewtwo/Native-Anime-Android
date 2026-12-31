@@ -1771,13 +1771,13 @@ private fun ContinueWatchingShelf(
                                     .align(Alignment.TopStart)
                                     .padding(start = 10.dp, top = 10.dp)
                                     .clip(RoundedCornerShape(20.dp))
-                                    .background(Color(0xC410191D))
+                                    .background(Color(0xC4101018))
                                     .padding(horizontal = 9.dp, vertical = 4.dp),
                             ) {
                                 BasicText(
                                     text = labels.badgeLabel,
                                     style = TextStyle(
-                                        color = Color(0xFFEFF4EE),
+                                        color = Color(0xFFF3F1F8),
                                         fontFamily = StillTitleFont,
                                         fontSize = 10.sp,
                                         fontWeight = FontWeight.Bold,
@@ -1792,12 +1792,12 @@ private fun ContinueWatchingShelf(
                                 .padding(start = 12.dp, bottom = 22.dp)
                                 .size(38.dp)
                                 .clip(CircleShape)
-                                .background(if (palette.isDark) Color(0xFFE4F1E8) else palette.accent),
+                                .background(palette.accent),
                             contentAlignment = Alignment.Center,
                         ) {
                             StillIcon(
                                 AlphaIcon.Play,
-                                if (palette.isDark) Color(0xFF132E29) else palette.onAccent,
+                                palette.onAccent,
                                 Modifier.size(18.dp),
                             )
                         }

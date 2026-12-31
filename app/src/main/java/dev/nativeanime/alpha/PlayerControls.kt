@@ -223,9 +223,13 @@ internal fun computeLandscapeViewportGeometry(
     val hudStart: Dp
     val hudEnd: Dp
     if (hasPanel) {
-        // Side panel covers the right edge, so only clear the left cutout/bar inset.
-        hudStart = safeLeft + base
-        hudEnd = base
+        // Keep the video viewport HUD centered even when a left cutout inset is present,
+        // unless symmetrical padding would squeeze the usable HUD below 260dp.
+        val leftPad = safeLeft + base
+        val symmetricalEnd = leftPad
+        val minHudW = 260.dp
+        hudStart = leftPad
+        hudEnd = if (videoW - leftPad - symmetricalEnd >= minHudW) symmetricalEnd else base
     } else {
         val symmetrical = computeSymmetricalLandscapeHudInsets(
             leftInsetDp = safeLeft,
@@ -1620,12 +1624,16 @@ private fun PlayerTimeline(
     LaunchedEffect(animateWave) {
         if (!animateWave) return@LaunchedEffect
         val start = withFrameNanos { it }
+        var lastUpdateNs = start
         val initialPhase = phase.floatValue
         val cycle = 1_500_000_000L
         val turn = (2 * PI).toFloat()
         while (true) {
             withFrameNanos { now ->
-                phase.floatValue = (initialPhase + ((now - start) % cycle).toFloat() / cycle * turn) % turn
+                if (now - lastUpdateNs >= dev.nativeanime.alpha.ui.motion.StillFramePacer.DECORATIVE_MIN_FRAME_NS) {
+                    phase.floatValue = (initialPhase + ((now - start) % cycle).toFloat() / cycle * turn) % turn
+                    lastUpdateNs = now
+                }
             }
         }
     }

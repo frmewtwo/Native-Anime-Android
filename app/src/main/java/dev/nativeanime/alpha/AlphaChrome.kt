@@ -184,27 +184,27 @@ internal fun AlphaNavigation(
         modifier = modifier
             .widthIn(min = 264.dp, max = 360.dp)
             .fillMaxWidth()
-            .heightIn(min = 60.dp)
+            .heightIn(min = 64.dp)
             .onSizeChanged { onMeasuredHeight(it.height) }
             .shadow(
-                elevation = if (palette.isDark) 6.dp else 8.dp,
-                shape = navigationShape,
+                elevation = if (palette.isDark) 4.dp else 6.dp,
+                shape = RoundedCornerShape(999.dp),
                 clip = false,
-                ambientColor = Color.Black.copy(alpha = 0.28f),
-                spotColor = Color.Black.copy(alpha = 0.34f),
+                ambientColor = Color.Black.copy(alpha = 0.22f),
+                spotColor = Color.Black.copy(alpha = 0.28f),
             )
-            .clip(navigationShape)
+            .clip(RoundedCornerShape(999.dp))
             .stillBackdropBlur(
-                hazeState = hazeState,
-                blurEnabled = effectiveBlur,
+                hazeState = null,
+                blurEnabled = false,
                 blurStyle = blurStyle,
-                fallbackColor = if (palette.isDark) palette.surface.copy(alpha = 0.80f) else palette.navCapsuleFallbackBg,
-                shape = navigationShape,
+                fallbackColor = palette.navCapsuleFallbackBg,
+                shape = RoundedCornerShape(999.dp),
             )
-            .padding(5.dp),
+            .padding(6.dp),
         contentAlignment = Alignment.CenterStart,
     ) {
-        val spacing = 3.dp
+        val spacing = 4.dp
         val cellWidth = (maxWidth - spacing * (tabCount - 1)) / tabCount
         val stepPx = with(density) { (cellWidth + spacing).toPx() }.coerceAtLeast(1f)
         val currentStepPx by rememberUpdatedState(stepPx)
@@ -219,14 +219,14 @@ internal fun AlphaNavigation(
                 }
                 .width(cellWidth)
                 .heightIn(min = with(density) { pillHeightPx.toDp() })
-                .clip(navigationActiveItemShape)
+                .clip(RoundedCornerShape(999.dp))
                 .then(
                     Modifier.stillBackdropBlur(
                         hazeState = null,
                         blurEnabled = false,
                         blurStyle = blurStyle,
-                        fallbackColor = palette.accent,
-                        shape = navigationActiveItemShape,
+                        fallbackColor = androidx.compose.material3.MaterialTheme.colorScheme.primaryContainer,
+                        shape = RoundedCornerShape(999.dp),
                     ),
                 ),
         )
@@ -355,15 +355,16 @@ internal fun AlphaNavigation(
             horizontalArrangement = Arrangement.spacedBy(spacing),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            val activeInk = androidx.compose.material3.MaterialTheme.colorScheme.onPrimaryContainer
             CatalogTab.entries.forEach { tab ->
                 val proximity = (1f - abs(activeFraction - tab.ordinal)).coerceIn(0f, 1f)
-                val tint = lerp(palette.navInactiveInk, palette.onAccent, proximity)
+                val tint = lerp(palette.navInactiveInk, activeInk, proximity)
                 val isSelected = selected == tab
                 Column(
                     Modifier
                         .weight(1f)
-                        .heightIn(min = 50.dp)
-                        .clip(if (isSelected) navigationActiveItemShape else navigationInactiveItemShape)
+                        .heightIn(min = 52.dp)
+                        .clip(RoundedCornerShape(999.dp))
                         .selectable(
                             selected = isSelected,
                             role = Role.Tab,
