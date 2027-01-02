@@ -1903,74 +1903,27 @@ internal fun StillBrandMark(
 }
 
 /**
- * Performant glass surface helper backed by Haze blur when supported and enabled,
- * falling back cleanly to a crisp opaque/translucent tonal surface for AMOLED,
- * older APIs, or low-overhead video overlays.
+ * Crisp Material 3 Expressive tonal container surface with subtle outlineVariant border.
  */
 @Composable
 internal fun Modifier.stillGlassSurface(
     shape: Shape,
-    fallbackColor: Color = LocalStillPalette.current.surfaceHigh.copy(alpha = 0.94f),
-    borderColor: Color = LocalStillPalette.current.border,
-    hazeState: dev.chrisbanes.haze.HazeState? = null,
-    blurEnabled: Boolean = LocalStillThemeConfig.current.blurEnabled,
-): Modifier {
-    val palette = LocalStillPalette.current
-    val effectiveBlur = blurEnabled && hazeState != null && palette.background != Color.Black
-    val blurStyle = if (effectiveBlur) {
-        rememberStillSurfaceBlurStyle(blurSupported = true, palette = palette)
+    fallbackColor: Color = if (LocalStillPalette.current.isDark) {
+        androidx.compose.material3.MaterialTheme.colorScheme.surfaceContainerHigh
     } else {
-        null
-    }
-    return this
-        .clip(shape)
-        .then(
-            if (effectiveBlur && blurStyle != null) {
-                Modifier.stillBackdropBlur(
-                    hazeState = hazeState,
-                    blurEnabled = true,
-                    blurStyle = blurStyle,
-                    fallbackColor = fallbackColor,
-                    shape = shape,
-                )
-            } else {
-                Modifier.background(fallbackColor, shape)
-            },
-        )
-        .then(
-            if (borderColor != Color.Transparent) {
-                Modifier.border(0.75.dp, borderColor, shape)
-            } else {
-                Modifier
-            },
-        )
-}
-
-/**
- * Expressive animated rounded corner shape that responds cleanly to press/active states
- * without altering sibling layout bounds.
- */
-@Composable
-internal fun rememberStillMorphShape(
-    pressed: Boolean,
-    active: Boolean = false,
-    restingRadius: Dp = 18.dp,
-    activeRadius: Dp = 24.dp,
-    pressedRadius: Dp = 11.dp,
-): Shape {
-    val motion = LocalStillMotionEnabled.current
-    val target = when {
-        pressed -> pressedRadius
-        active -> activeRadius
-        else -> restingRadius
-    }
-    val radius by animateDpAsState(
-        targetValue = target,
-        animationSpec = if (motion) StillMotion.dpMorph else tween(0),
-        label = "Morph corner radius",
+        androidx.compose.material3.MaterialTheme.colorScheme.surfaceContainer
+    },
+    borderColor: Color = androidx.compose.material3.MaterialTheme.colorScheme.outlineVariant,
+): Modifier = this
+    .clip(shape)
+    .background(fallbackColor, shape)
+    .then(
+        if (borderColor != Color.Transparent) {
+            Modifier.border(1.dp, borderColor, shape)
+        } else {
+            Modifier
+        },
     )
-    return RoundedCornerShape(radius)
-}
 
 /**
  * Item for a connected floating control group whose outer group boundaries remain stationary

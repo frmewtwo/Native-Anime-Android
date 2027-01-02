@@ -42,7 +42,7 @@ internal class StillPreferencesStore internal constructor(
             appearancePrefs -> themeConfigFlow.value = readThemeConfig()
             playbackPrefs -> playbackPreferencesFlow.value = readPlaybackPreferences()
             legacyAppearancePrefs -> {
-                if (key == KEY_LEGACY_BLUR || key == KEY_LEGACY_MOTION) {
+                if (key == KEY_LEGACY_MOTION) {
                     val synced = readThemeConfigFromLegacyOverlay()
                     if (synced != themeConfigFlow.value) {
                         saveThemeConfig(synced, syncLegacy = false)
@@ -105,12 +105,6 @@ internal class StillPreferencesStore internal constructor(
         updateThemeConfig {
             it.copy(accentSource = StillAccentSource.Custom, customAccentArgb = opaqueArgb)
         }
-    }
-
-    fun setBlurEnabled(enabled: Boolean) = updateThemeConfig { it.copy(blurEnabled = enabled) }
-
-    fun setBlurIntensity(intensity: Float) = updateThemeConfig {
-        it.copy(blurIntensity = intensity.coerceIn(MIN_BLUR_INTENSITY, MAX_BLUR_INTENSITY))
     }
 
     fun setAmbientGlow(enabled: Boolean) = updateThemeConfig { it.copy(ambientGlow = enabled) }
@@ -230,9 +224,6 @@ internal class StillPreferencesStore internal constructor(
         val legacy = legacyAppearancePrefs
         val editor = appearancePrefs.edit().putBoolean(KEY_LEGACY_APPEARANCE_MIGRATED, true)
         if (legacy != null) {
-            if (!appearancePrefs.contains(KEY_BLUR_ENABLED) && legacy.contains(KEY_LEGACY_BLUR)) {
-                editor.putBoolean(KEY_BLUR_ENABLED, legacy.getBoolean(KEY_LEGACY_BLUR, true))
-            }
             if (!appearancePrefs.contains(KEY_EXPRESSIVE_MOTION) && legacy.contains(KEY_LEGACY_MOTION)) {
                 editor.putBoolean(KEY_EXPRESSIVE_MOTION, legacy.getBoolean(KEY_LEGACY_MOTION, true))
             }
@@ -262,8 +253,6 @@ internal class StillPreferencesStore internal constructor(
         val sourceKey = appearancePrefs.getString(KEY_ACCENT_SOURCE, defaults.accentSource.key)
         val presetKey = appearancePrefs.getString(KEY_ACCENT_PRESET, defaults.accentPreset.key)
         val customArgb = appearancePrefs.getLong(KEY_CUSTOM_ACCENT_ARGB, defaults.customAccentArgb)
-        val blur = appearancePrefs.getBoolean(KEY_BLUR_ENABLED, defaults.blurEnabled)
-        val intensity = appearancePrefs.getFloat(KEY_BLUR_INTENSITY, defaults.blurIntensity)
         val glow = appearancePrefs.getBoolean(KEY_AMBIENT_GLOW, defaults.ambientGlow)
         val motion = appearancePrefs.getBoolean(KEY_EXPRESSIVE_MOTION, defaults.expressiveMotion)
         val haptics = appearancePrefs.getBoolean(KEY_HAPTICS_ENABLED, defaults.hapticsEnabled)
@@ -281,8 +270,6 @@ internal class StillPreferencesStore internal constructor(
                 accentSource = StillAccentSource.entries.firstOrNull { it.key == sourceKey } ?: defaults.accentSource,
                 accentPreset = StillAccentPreset.entries.firstOrNull { it.key == presetKey } ?: defaults.accentPreset,
                 customAccentArgb = customArgb,
-                blurEnabled = blur,
-                blurIntensity = intensity,
                 ambientGlow = glow,
                 expressiveMotion = motion,
                 hapticsEnabled = haptics,
@@ -303,9 +290,8 @@ internal class StillPreferencesStore internal constructor(
     private fun readThemeConfigFromLegacyOverlay(): StillThemeConfig {
         val base = readThemeConfig()
         val legacy = legacyAppearancePrefs ?: return base
-        val blur = if (legacy.contains(KEY_LEGACY_BLUR)) legacy.getBoolean(KEY_LEGACY_BLUR, base.blurEnabled) else base.blurEnabled
         val motion = if (legacy.contains(KEY_LEGACY_MOTION)) legacy.getBoolean(KEY_LEGACY_MOTION, base.expressiveMotion) else base.expressiveMotion
-        return base.copy(blurEnabled = blur, expressiveMotion = motion)
+        return base.copy(expressiveMotion = motion)
     }
 
     private fun saveThemeConfig(config: StillThemeConfig, syncLegacy: Boolean) {
@@ -316,8 +302,6 @@ internal class StillPreferencesStore internal constructor(
             .putString(KEY_ACCENT_SOURCE, config.accentSource.key)
             .putString(KEY_ACCENT_PRESET, config.accentPreset.key)
             .putLong(KEY_CUSTOM_ACCENT_ARGB, config.customAccentArgb)
-            .putBoolean(KEY_BLUR_ENABLED, config.blurEnabled)
-            .putFloat(KEY_BLUR_INTENSITY, config.blurIntensity)
             .putBoolean(KEY_AMBIENT_GLOW, config.ambientGlow)
             .putString(KEY_TITLE_ARTWORK_MODE, config.titleArtworkMode.key)
             .putString(KEY_POSTER_LAYOUT, config.posterLayout.key)
@@ -334,7 +318,6 @@ internal class StillPreferencesStore internal constructor(
             .apply()
         if (syncLegacy && legacyAppearancePrefs != null) {
             legacyAppearancePrefs.edit()
-                .putBoolean(KEY_LEGACY_BLUR, config.blurEnabled)
                 .putBoolean(KEY_LEGACY_MOTION, config.expressiveMotion)
                 .apply()
         }
@@ -454,11 +437,7 @@ internal class StillPreferencesStore internal constructor(
         const val PLAYBACK_PREFS = "playback_settings"
         const val LEGACY_APPEARANCE_PREFS = "appearance"
 
-        const val MIN_BLUR_INTENSITY = 0.4f
-        const val MAX_BLUR_INTENSITY = 1.2f
-
         private const val KEY_LEGACY_APPEARANCE_MIGRATED = "__migrated_legacy_appearance_v1"
-        private const val KEY_LEGACY_BLUR = "blur"
         private const val KEY_LEGACY_MOTION = "motion"
 
         private const val KEY_THEME_MODE = "theme_mode"
@@ -466,8 +445,6 @@ internal class StillPreferencesStore internal constructor(
         private const val KEY_ACCENT_SOURCE = "accent_source"
         private const val KEY_ACCENT_PRESET = "accent_preset"
         private const val KEY_CUSTOM_ACCENT_ARGB = "custom_accent_argb"
-        private const val KEY_BLUR_ENABLED = "blur_enabled"
-        private const val KEY_BLUR_INTENSITY = "blur_intensity"
         private const val KEY_AMBIENT_GLOW = "ambient_glow"
         private const val KEY_LEGACY_TITLE_ARTWORK = "title_artwork"
         private const val KEY_TITLE_ARTWORK_MODE = "title_artwork_mode"
@@ -558,11 +535,6 @@ internal class StillPreferencesStore internal constructor(
 
         fun normalizeThemeConfig(config: StillThemeConfig): StillThemeConfig = config.copy(
             customAccentArgb = config.customAccentArgb or 0xFF000000L,
-            blurIntensity = if (config.blurIntensity.isFinite()) {
-                config.blurIntensity.coerceIn(MIN_BLUR_INTENSITY, MAX_BLUR_INTENSITY)
-            } else {
-                1.0f
-            },
         )
 
         fun normalizeQuality(quality: String): String {

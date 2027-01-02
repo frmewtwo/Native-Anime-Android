@@ -51,8 +51,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.unit.sp
-import dev.chrisbanes.haze.HazeState
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
@@ -120,8 +122,6 @@ internal fun AlphaNavigation(
     select: (CatalogTab) -> Unit,
     modifier: Modifier = Modifier,
     motion: Boolean = true,
-    hazeState: HazeState? = null,
-    blur: Boolean = true,
     onMeasuredHeight: (Int) -> Unit = {},
 ) {
     val palette = LocalStillPalette.current
@@ -131,7 +131,6 @@ internal fun AlphaNavigation(
     val haptics = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
     val effectiveMotion = motion && LocalStillMotionEnabled.current && themeConfig.expressiveMotion
-    val effectiveBlur = blur && themeConfig.blurEnabled
     val tabCount = CatalogTab.entries.size
 
     var pressed by remember { mutableStateOf(false) }
@@ -173,12 +172,11 @@ internal fun AlphaNavigation(
         label = "Navigation pill press and drag scale",
     )
 
-    val blurSupported = isHazeBlurSupported(effectiveBlur)
-    val blurStyle = rememberStillNavigationBlurStyle(
-        blurSupported = blurSupported,
-        palette = palette,
-        intensity = themeConfig.blurIntensity,
-    )
+    val containerColor = if (palette.isDark) {
+        MaterialTheme.colorScheme.surfaceContainerHigh
+    } else {
+        MaterialTheme.colorScheme.surfaceContainer
+    }
 
     BoxWithConstraints(
         modifier = modifier
@@ -187,20 +185,15 @@ internal fun AlphaNavigation(
             .heightIn(min = 60.dp)
             .onSizeChanged { onMeasuredHeight(it.height) }
             .shadow(
-                elevation = if (palette.isDark) 6.dp else 8.dp,
+                elevation = if (palette.isDark) 10.dp else 12.dp,
                 shape = navigationShape,
                 clip = false,
-                ambientColor = Color.Black.copy(alpha = 0.28f),
-                spotColor = Color.Black.copy(alpha = 0.34f),
+                ambientColor = Color.Black.copy(alpha = 0.24f),
+                spotColor = Color.Black.copy(alpha = 0.30f),
             )
             .clip(navigationShape)
-            .stillBackdropBlur(
-                hazeState = hazeState,
-                blurEnabled = effectiveBlur,
-                blurStyle = blurStyle,
-                fallbackColor = if (palette.isDark) palette.surface.copy(alpha = 0.80f) else palette.navCapsuleFallbackBg,
-                shape = navigationShape,
-            )
+            .background(containerColor, navigationShape)
+            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, navigationShape)
             .padding(5.dp),
         contentAlignment = Alignment.CenterStart,
     ) {
@@ -220,15 +213,7 @@ internal fun AlphaNavigation(
                 .width(cellWidth)
                 .heightIn(min = with(density) { pillHeightPx.toDp() })
                 .clip(navigationActiveItemShape)
-                .then(
-                    Modifier.stillBackdropBlur(
-                        hazeState = null,
-                        blurEnabled = false,
-                        blurStyle = blurStyle,
-                        fallbackColor = palette.accent,
-                        shape = navigationActiveItemShape,
-                    ),
-                ),
+                .background(palette.accent, navigationActiveItemShape),
         )
 
         Row(

@@ -332,7 +332,6 @@ class FunctionalityRegressionTest {
         )
 
         // Legacy keys migrated cleanly on construction
-        assertFalse(store.themeConfig.value.blurEnabled)
         assertFalse(store.themeConfig.value.expressiveMotion)
         assertEquals(TitleArtworkMode.WhereverAppropriate, store.themeConfig.value.titleArtworkMode)
         assertFalse(store.playbackPreferences.value.autoNext)
@@ -344,7 +343,6 @@ class FunctionalityRegressionTest {
         // Update appearance + playback settings
         store.setThemeMode(StillThemeMode.Amoled)
         store.setAccentPreset(StillAccentPreset.OceanBlue)
-        store.setBlurIntensity(2.5f) // clamped to MAX_BLUR_INTENSITY (1.2f)
         store.setAmbientGlow(true)
         store.setTitleArtworkMode(TitleArtworkMode.HomeAndDetails)
         store.setHapticsEnabled(false)
@@ -358,7 +356,6 @@ class FunctionalityRegressionTest {
         assertEquals(StillThemeMode.Amoled, store.themeConfig.value.mode)
         assertEquals(StillAccentSource.Preset, store.themeConfig.value.accentSource)
         assertEquals(StillAccentPreset.OceanBlue, store.themeConfig.value.accentPreset)
-        assertEquals(StillPreferencesStore.MAX_BLUR_INTENSITY, store.themeConfig.value.blurIntensity, 0.001f)
         assertTrue(store.themeConfig.value.ambientGlow)
         assertEquals(TitleArtworkMode.HomeAndDetails, store.themeConfig.value.titleArtworkMode)
         assertFalse(store.themeConfig.value.hapticsEnabled)

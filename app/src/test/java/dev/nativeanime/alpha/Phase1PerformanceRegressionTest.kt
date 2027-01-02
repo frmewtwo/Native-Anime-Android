@@ -114,8 +114,8 @@ class Phase1PerformanceRegressionTest {
             playbackPrefs = playback,
             loadSynchronously = false,
         )
-        // User mutates blur before async init finishes.
-        store.setBlurEnabled(false)
+        // User mutates ambient glow before async init finishes.
+        store.setAmbientGlow(true)
 
         val latch = CountDownLatch(1)
         val thread = Thread {
@@ -129,7 +129,7 @@ class Phase1PerformanceRegressionTest {
         assertTrue(latch.await(4, TimeUnit.SECONDS))
         assertTrue(store.initialized.value)
         // Concurrent user edit must not be overwritten by async load.
-        assertFalse(store.themeConfig.value.blurEnabled)
+        assertTrue(store.themeConfig.value.ambientGlow)
         // Existing user preference saved as false must survive upgrade even though default is now true.
         assertFalse(store.playbackPreferences.value.subtitleStyle.overrideAssStyles)
     }

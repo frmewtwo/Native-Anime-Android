@@ -101,8 +101,6 @@ dependencies {
     implementation(libs.coil.compose)
     implementation(libs.coil.network)
     implementation(libs.coil.svg)
-    implementation(libs.haze)
-    implementation(libs.haze.blur)
     implementation(files(layout.buildDirectory.file("generated/native/libs/mpv-android-lib.jar")))
     implementation(libs.jna) {
         artifact {

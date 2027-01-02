@@ -73,8 +73,6 @@ internal data class StillThemeConfig(
     val accentSource: StillAccentSource = StillAccentSource.StillMint,
     val accentPreset: StillAccentPreset = StillAccentPreset.Mint,
     val customAccentArgb: Long = 0xFFC4E7DEL,
-    val blurEnabled: Boolean = true,
-    val blurIntensity: Float = 1.0f,
     val ambientGlow: Boolean = false,
     val expressiveMotion: Boolean = true,
     val hapticsEnabled: Boolean = true,

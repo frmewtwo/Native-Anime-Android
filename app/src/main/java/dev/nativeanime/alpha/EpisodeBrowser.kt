@@ -589,7 +589,6 @@ private fun EpisodeBadgePill(
 @Composable
 internal fun EpisodeActionsSheet(
     item: BrowserEpisodeItem,
-    @Suppress("UNUSED_PARAMETER") blur: Boolean,
     onDismiss: () -> Unit,
     onPlayFromStart: (() -> Unit)? = null,
     onResume: (() -> Unit)? = null,

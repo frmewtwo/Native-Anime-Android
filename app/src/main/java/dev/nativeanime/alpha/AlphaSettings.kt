@@ -138,7 +138,7 @@ internal enum class SettingsPage(
     Watching("Watching", "Watching", "Engine, quality, auto-next, resume", AlphaIcon.Play),
     Controls("Watching", "Player Controls", "Seek interval, auto-hide, gestures, fit", AlphaIcon.Sliders),
     Tracks("Watching", "Audio & Subtitles", "Languages, subtitle size, color and edge", AlphaIcon.Captions),
-    Appearance("Customization", "Appearance", "Theme mode, accent, blur, motion, haptics", AlphaIcon.Palette),
+    Appearance("Customization", "Appearance", "Theme mode, accent, motion, haptics", AlphaIcon.Palette),
     Sources("Customization", "Sources & Artwork", "Metadata status, AniList and optional TMDB", AlphaIcon.Layers),
     Extensions("Customization", "Extensions", "Repositories, native JS providers and runtime", AlphaIcon.Tune),
     Storage("Customization", "Storage", "Artwork cache, metadata cache and history", AlphaIcon.Storage),
@@ -307,20 +307,6 @@ internal object StillSettingsIndex {
             keywords = "hex color custom accent picker rgb",
         ),
         SettingsSearchEntry(
-            prefKey = "appearance.blur",
-            category = SettingsPage.Appearance,
-            title = "Background blur",
-            subtitle = "Frosted glass navigation bar and sheets",
-            keywords = "haze glass blur transparency frosted",
-        ),
-        SettingsSearchEntry(
-            prefKey = "appearance.blur_intensity",
-            category = SettingsPage.Appearance,
-            title = "Blur intensity",
-            subtitle = "Adjust glass blur strength from 0.4× to 1.2×",
-            keywords = "blur strength slider radius glass intensity",
-        ),
-        SettingsSearchEntry(
             prefKey = "appearance.ambient_glow",
             category = SettingsPage.Appearance,
             title = "Ambient artwork glow",
@@ -359,7 +345,7 @@ internal object StillSettingsIndex {
             prefKey = "appearance.reset",
             category = SettingsPage.Appearance,
             title = "Reset appearance",
-            subtitle = "Restore Still Dark, Still Mint, blur and motion defaults",
+            subtitle = "Restore Still Dark, Still Mint, and motion defaults",
             keywords = "reset defaults restore theme appearance",
         ),
         // Sources & Artwork
@@ -433,8 +419,8 @@ internal object StillSettingsIndex {
             prefKey = "about.credits",
             category = SettingsPage.About,
             title = "Credits & attributions",
-            subtitle = "AniList, TMDB, Media3, libmpv/FFmpeg, Haze, Coil",
-            keywords = "credits anilist tmdb media3 libmpv ffmpeg haze coil",
+            subtitle = "AniList, TMDB, Media3, libmpv/FFmpeg, Coil",
+            keywords = "credits anilist tmdb media3 libmpv ffmpeg coil",
         ),
         SettingsSearchEntry(
             prefKey = "about.licenses",
@@ -525,8 +511,6 @@ internal fun AlphaSettings(
     enhancement: Boolean,
     onRetry: () -> Unit,
     setEnhancement: (Boolean) -> Unit,
-    blur: Boolean,
-    onBlur: (Boolean) -> Unit,
     motion: Boolean,
     onMotion: (Boolean) -> Unit,
     onToken: suspend (String) -> String?,
@@ -544,10 +528,7 @@ internal fun AlphaSettings(
     var activePage by rememberSaveable { mutableStateOf<SettingsPage?>(null) }
     var highlightedPrefKey by rememberSaveable { mutableStateOf<String?>(null) }
 
-    // Keep legacy callbacks from Catalog.kt synchronized if external state changes them.
-    LaunchedEffect(blur) {
-        if (themeConfig.blurEnabled != blur) store.setBlurEnabled(blur)
-    }
+    // Keep legacy callback from Catalog.kt synchronized if external state changes it.
     LaunchedEffect(motion) {
         if (themeConfig.expressiveMotion != motion) store.setExpressiveMotion(motion)
     }
@@ -814,7 +795,6 @@ internal fun AlphaSettings(
                     config = themeConfig,
                     store = store,
                     highlightedKey = highlightedPrefKey,
-                    onBlurSync = onBlur,
                     onMotionSync = onMotion,
                     onRequestResetAppearance = { confirmingResetAppearance = true },
                 )
@@ -904,7 +884,7 @@ internal fun AlphaSettings(
     if (confirmingResetAppearance) {
         StillConfirmDialog(
             title = "Reset appearance?",
-            message = "Restore theme mode, accent colour, poster layout, blur, motion, and haptics back to STILL defaults.",
+            message = "Restore theme mode, accent colour, poster layout, motion, and haptics back to STILL defaults.",
             confirmLabel = "Reset",
             destructive = false,
             icon = AlphaIcon.RestartAlt,
@@ -912,7 +892,6 @@ internal fun AlphaSettings(
             onConfirm = {
                 confirmingResetAppearance = false
                 store.resetAppearanceToDefaults()
-                onBlur(true)
                 onMotion(true)
             },
         )
@@ -1279,7 +1258,6 @@ private fun AppearanceSheetContent(
     config: StillThemeConfig,
     store: StillPreferencesStore,
     highlightedKey: String?,
-    onBlurSync: (Boolean) -> Unit,
     onMotionSync: (Boolean) -> Unit,
     onRequestResetAppearance: () -> Unit,
 ) {
@@ -1344,11 +1322,11 @@ private fun AppearanceSheetContent(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 BasicText(
-                    "Surface card contrast",
+                    "Surface container",
                     style = TextStyle(color = palette.ink, fontSize = 12.5.sp, fontWeight = FontWeight.Medium),
                 )
                 BasicText(
-                    if (config.blurEnabled) "Blur ${String.format(Locale.US, "%.1f×", config.blurIntensity)}" else "Solid",
+                    "M3E Tonal",
                     style = TextStyle(color = palette.accent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold),
                 )
             }
@@ -1558,42 +1536,7 @@ private fun AppearanceSheetContent(
         }
     }
 
-    SettingRowBlock("appearance.blur", highlightedKey, index = 5, count = 13) {
-        StillSwitchRow(
-            label = "Background blur",
-            subtitle = "Frosted glass navigation capsule and modal sheets",
-            checked = config.blurEnabled,
-            grouped = true,
-            onCheckedChange = {
-                store.setBlurEnabled(it)
-                onBlurSync(it)
-            },
-        )
-    }
-
-    SettingRowBlock("appearance.blur_intensity", highlightedKey, index = 6, count = 13) {
-        Row(
-            Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            SettingsText("Blur intensity", size = 14, weight = FontWeight.SemiBold, color = palette.ink)
-            SettingsText(
-                String.format(Locale.US, "%.2f×", config.blurIntensity),
-                size = 12.5f.toInt(),
-                weight = FontWeight.SemiBold,
-                color = palette.accent,
-            )
-        }
-        StillExpressiveSlider(
-            value = config.blurIntensity,
-            onValueChange = { store.setBlurIntensity(it) },
-            enabled = config.blurEnabled,
-            valueRange = StillPreferencesStore.MIN_BLUR_INTENSITY..StillPreferencesStore.MAX_BLUR_INTENSITY,
-        )
-    }
-
-    SettingRowBlock("appearance.ambient_glow", highlightedKey, index = 7, count = 13) {
+    SettingRowBlock("appearance.ambient_glow", highlightedKey, index = 5, count = 11) {
         StillSwitchRow(
             label = "Ambient artwork glow",
             subtitle = "Soft atmospheric highlight behind featured heroes",
@@ -1941,7 +1884,7 @@ private fun AboutSheetContent(
         SettingsText("Anime catalog, airing schedule, and default artwork powered by AniList.", size = 12.5f.toInt(), color = palette.muted)
         SettingsText("This product uses the TMDB API but is not endorsed or certified by TMDB.", size = 12.5f.toInt(), color = palette.muted)
         SettingsText("Video playback powered by AndroidX Media3 and GPL-3.0 libmpv / FFmpeg (mpv-android-lib).", size = 12.5f.toInt(), color = palette.muted)
-        SettingsText("Frosted glass effects by Haze · Image loading & caching by Coil 3.", size = 12.5f.toInt(), color = palette.muted)
+        SettingsText("Image loading & caching by Coil 3.", size = 12.5f.toInt(), color = palette.muted)
         SettingsText("Source code: https://github.com/frmewtwo/Native-Anime-Android", size = 12f.toInt(), color = palette.muted)
     }
 
@@ -1981,7 +1924,6 @@ private fun AboutSheetContent(
                     "AndroidX & Jetpack Compose" to "Apache License 2.0",
                     "AndroidX Media3 ExoPlayer" to "Apache License 2.0",
                     "Coil 3 Image Loader & OkHttp" to "Apache License 2.0",
-                    "Haze Blur" to "Apache License 2.0",
                     "Material Symbols Rounded" to "Apache License 2.0",
                     "Rust core & UniFFI bindings" to "MPL-2.0 / Apache-2.0 / MIT",
                     "QuickJS-NG & rquickjs runtime" to "MIT License",

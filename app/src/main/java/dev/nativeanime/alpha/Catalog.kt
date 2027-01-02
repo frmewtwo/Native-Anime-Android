@@ -80,6 +80,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.LoadingIndicator
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
@@ -150,8 +151,6 @@ import coil3.SingletonImageLoader
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
 import coil3.request.crossfade
-import dev.chrisbanes.haze.hazeSource
-import dev.chrisbanes.haze.rememberHazeState
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -427,7 +426,6 @@ internal fun CatalogApp(playback: PlaybackSessionModel) {
                 miniPlayerReservesSpace = miniPlayerReservesSpace,
                 miniPlayerController = miniPlayer,
                 motion = themeConfig.expressiveMotion,
-                blur = themeConfig.blurEnabled,
                 animeId = animeId,
                 tab = tab,
                 select = selectTab,
@@ -475,7 +473,6 @@ internal fun CatalogApp(playback: PlaybackSessionModel) {
                                 startWatching = watchFromHome,
                                 initialEpisodeKey = watchEpisodeFromHome,
                                 back = back,
-                                blur = themeConfig.blurEnabled,
                                 cacheClearEpoch = cacheClearEpoch,
                                 open = {
                                     watchFromHome = false
@@ -530,7 +527,6 @@ internal fun CatalogApp(playback: PlaybackSessionModel) {
                                         exploration = home?.trending?.media.orEmpty(),
                                         posters = posters,
                                         list = searchListState,
-                                        blur = themeConfig.blurEnabled,
                                         open = {
                                             watchFromHome = false
                                             watchEpisodeFromHome = null
@@ -548,8 +544,6 @@ internal fun CatalogApp(playback: PlaybackSessionModel) {
                                         enhancement = enabled
                                         preferences.edit().putBoolean("tmdb_enhanced", enabled).apply()
                                     },
-                                    blur = themeConfig.blurEnabled,
-                                    onBlur = { enabled -> store.setBlurEnabled(enabled) },
                                     motion = themeConfig.expressiveMotion,
                                     onMotion = { enabled -> store.setExpressiveMotion(enabled) },
                                     onToken = onToken@{ value ->
@@ -628,7 +622,6 @@ private fun CatalogBody(
     miniPlayerReservesSpace: Boolean,
     miniPlayerController: MiniPlayerController,
     motion: Boolean,
-    blur: Boolean,
     animeId: Long?,
     tab: CatalogTab,
     select: (CatalogTab) -> Unit,
@@ -636,7 +629,6 @@ private fun CatalogBody(
 ) {
     val palette = LocalStillPalette.current
     val effectiveMotion = LocalStillMotionEnabled.current && motion
-    val hazeState = rememberHazeState()
     val density = LocalDensity.current
     val imeInsets = WindowInsets.ime
     val imeVisible by remember(density, imeInsets) {
@@ -672,8 +664,7 @@ private fun CatalogBody(
         Box(
             Modifier
                 .fillMaxSize()
-                .then(if (modalDepth == 0) Modifier.imePadding() else Modifier)
-                .hazeSource(state = hazeState),
+                .then(if (modalDepth == 0) Modifier.imePadding() else Modifier),
         ) {
             CompositionLocalProvider(
                 LocalCatalogBottomPadding provides stableBottomPadding,
@@ -708,8 +699,6 @@ private fun CatalogBody(
                 selected = tab,
                 select = { if (dockShown) select(it) },
                 motion = motion,
-                hazeState = hazeState,
-                blur = blur,
                 onMeasuredHeight = { navHeightPx = it },
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
@@ -2315,7 +2304,6 @@ private fun SearchScreen(
     exploration: List<AnimeSummary>,
     posters: VisiblePosters,
     list: LazyListState,
-    blur: Boolean,
     open: (UInt) -> Unit,
 ) {
     val palette = LocalStillPalette.current
@@ -2429,12 +2417,6 @@ private fun SearchScreen(
     }
     var solidHeaderHeightPx by remember { mutableIntStateOf(0) }
     val headerBottomInset = with(density) { solidHeaderHeightPx.toDp() }
-    val searchHazeState = rememberHazeState()
-    val blurStyle = rememberStillSurfaceBlurStyle(
-        blurSupported = isHazeBlurSupported(blur && themeConfig.blurEnabled),
-        palette = palette,
-        intensity = themeConfig.blurIntensity,
-    )
 
     val horizontalCutoutPadding = WindowInsets.displayCutout
         .only(WindowInsetsSides.Horizontal)
@@ -2444,7 +2426,6 @@ private fun SearchScreen(
             state = list,
             modifier = Modifier
                 .fillMaxSize()
-                .hazeSource(state = searchHazeState)
                 .padding(horizontalCutoutPadding),
             contentPadding = PaddingValues(top = headerBottomInset, bottom = LocalCatalogBottomPadding.current),
         ) {
@@ -2558,12 +2539,12 @@ private fun SearchScreen(
             Column(
                 Modifier
                     .fillMaxWidth()
-                    .stillBackdropBlur(
-                        hazeState = searchHazeState,
-                        blurEnabled = blur && themeConfig.blurEnabled,
-                        blurStyle = blurStyle,
-                        fallbackColor = palette.background.copy(alpha = 0.96f),
-                        shape = RoundedCornerShape(0.dp),
+                    .background(
+                        if (palette.isDark) {
+                            MaterialTheme.colorScheme.surfaceContainerHigh
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainer
+                        },
                     )
                     .onSizeChanged { solidHeaderHeightPx = it.height }
                     .statusBarsPadding()
@@ -2892,7 +2873,6 @@ private fun DetailsScreen(
     startWatching: Boolean,
     initialEpisodeKey: String?,
     back: () -> Unit,
-    blur: Boolean,
     cacheClearEpoch: Long,
     open: (UInt) -> Unit,
     launchPlayback: (PlaybackSessionRequest) -> Unit,
@@ -3580,7 +3560,6 @@ private fun DetailsScreen(
         val playableMatch = playableEpisodes.any { it.key == sheetTarget.key }
         EpisodeActionsSheet(
             item = sheetTarget,
-            blur = blur,
             onDismiss = { actionTargetEpisode = null },
             onResume = if (playableMatch && sheetTarget.positionMs > 0L && !sheetTarget.completed) {
                 { launchEpisodePlayback(sheetTarget.key) }
