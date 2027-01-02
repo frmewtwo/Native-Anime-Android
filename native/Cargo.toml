@@ -36,7 +36,7 @@ path = "src/bin/generate_bindings.rs"
 required-features = ["bindgen"]
 
 [profile.release]
-opt-level = "s"
+opt-level = "z"
 lto = "fat"
 codegen-units = 1
 strip = "none"

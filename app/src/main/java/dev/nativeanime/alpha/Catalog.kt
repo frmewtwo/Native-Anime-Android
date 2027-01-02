@@ -10,8 +10,10 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.ExperimentalSharedTransitionApi
+import androidx.compose.animation.SharedTransitionScope
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
@@ -81,6 +83,9 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.carousel.CarouselDefaults
+import androidx.compose.material3.carousel.HorizontalMultiBrowseCarousel
+import androidx.compose.material3.carousel.rememberCarouselState
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
@@ -107,17 +112,24 @@ import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.input.pointer.util.VelocityTracker
@@ -421,6 +433,15 @@ internal fun CatalogApp(playback: PlaybackSessionModel) {
             .background(palette.background),
     ) {
         CatalogFrameRate {
+            val activeListAtTop by remember(tab, homeListState, searchListState) {
+                derivedStateOf {
+                    when (tab) {
+                        CatalogTab.Home -> homeListState.firstVisibleItemIndex == 0 && homeListState.firstVisibleItemScrollOffset == 0
+                        CatalogTab.Search -> searchListState.firstVisibleItemIndex == 0 && searchListState.firstVisibleItemScrollOffset == 0
+                        CatalogTab.Settings -> true
+                    }
+                }
+            }
             CatalogBody(
                 playbackExpanded = playbackExpanded,
                 miniPlayerReservesSpace = miniPlayerReservesSpace,
@@ -428,6 +449,7 @@ internal fun CatalogApp(playback: PlaybackSessionModel) {
                 motion = themeConfig.expressiveMotion,
                 animeId = animeId,
                 tab = tab,
+                atTop = activeListAtTop,
                 select = selectTab,
             ) {
                 val detailsId = animeId
@@ -443,6 +465,8 @@ internal fun CatalogApp(playback: PlaybackSessionModel) {
                     Modifier
                 }
 
+                val spatialScaleSpec = MaterialTheme.motionScheme.defaultSpatialSpec<Float>()
+                val fastEffectsSpec = MaterialTheme.motionScheme.fastEffectsSpec<Float>()
                 AnimatedContent(
                     targetState = detailsId to tab,
                     modifier = backTransformModifier,
@@ -451,17 +475,20 @@ internal fun CatalogApp(playback: PlaybackSessionModel) {
                         when {
                             !effectiveMotion -> EnterTransition.None togetherWith ExitTransition.None
                             detailsTransition -> (
-                                fadeIn(tween(240)) + scaleIn(
-                                    initialScale = 0.96f,
-                                    animationSpec = tween(240),
+                                fadeIn(fastEffectsSpec) + scaleIn(
+                                    initialScale = 0.95f,
+                                    animationSpec = spatialScaleSpec,
                                 )
-                                ) togetherWith fadeOut(tween(180))
-                            else -> fadeIn(tween(190)) togetherWith fadeOut(tween(150))
+                                ) togetherWith fadeOut(fastEffectsSpec)
+                            else -> fadeIn(fastEffectsSpec) togetherWith fadeOut(fastEffectsSpec)
                         }
                     },
                     label = "Catalog destination transition",
                 ) { (activeDetailsId, activeTab) ->
-                    CompositionLocalProvider(LocalNavAnimatedContentScope provides this) {
+                    CompositionLocalProvider(
+                        LocalNavAnimatedContentScope provides this,
+                        LocalOpenSearchTab provides { selectTab(CatalogTab.Search) },
+                    ) {
                         if (activeDetailsId != null) {
                             if (catalogReady) DetailsScreen(
                                 id = activeDetailsId.toUInt(),
@@ -624,6 +651,7 @@ private fun CatalogBody(
     motion: Boolean,
     animeId: Long?,
     tab: CatalogTab,
+    atTop: Boolean,
     select: (CatalogTab) -> Unit,
     content: @Composable () -> Unit,
 ) {
@@ -640,11 +668,44 @@ private fun CatalogBody(
             modalDepth = (modalDepth + if (suppressed) 1 else -1).coerceAtLeast(0)
         }
     }
-    val dockShown = animeId == null && !playbackExpanded && !imeVisible && modalDepth == 0
-    val dockProgress by animateFloatAsState(
+    var dockHiddenByScroll by remember { mutableStateOf(false) }
+    val scrollDeadZonePx = with(density) { 48.dp.toPx() }
+    val dockScrollConnection = remember(scrollDeadZonePx) {
+        var accumulatedDelta = 0f
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                val dy = available.y
+                if (dy == 0f) return Offset.Zero
+                if ((dy < 0f && accumulatedDelta > 0f) || (dy > 0f && accumulatedDelta < 0f)) {
+                    accumulatedDelta = 0f
+                }
+                accumulatedDelta += dy
+                if (accumulatedDelta <= -scrollDeadZonePx) {
+                    dockHiddenByScroll = true
+                    accumulatedDelta = 0f
+                } else if (accumulatedDelta >= scrollDeadZonePx) {
+                    dockHiddenByScroll = false
+                    accumulatedDelta = 0f
+                }
+                return Offset.Zero
+            }
+        }
+    }
+    LaunchedEffect(atTop, tab, animeId) {
+        if (atTop || animeId != null) dockHiddenByScroll = false
+    }
+    val dockShown = animeId == null && !playbackExpanded && !imeVisible && modalDepth == 0 && !dockHiddenByScroll
+    val dockTranslationSpec = MaterialTheme.motionScheme.fastSpatialSpec<Float>()
+    val dockAlphaSpec = MaterialTheme.motionScheme.fastEffectsSpec<Float>()
+    val dockTranslationProgress by animateFloatAsState(
+        targetValue = if (dockShown) 0f else 1f,
+        animationSpec = if (effectiveMotion) dockTranslationSpec else tween(0),
+        label = "Floating dock translationY",
+    )
+    val dockAlphaProgress by animateFloatAsState(
         targetValue = if (dockShown) 1f else 0f,
-        animationSpec = if (effectiveMotion) tween(durationMillis = if (dockShown) 220 else 160) else tween(0),
-        label = "Floating dock visibility",
+        animationSpec = if (effectiveMotion) dockAlphaSpec else tween(0),
+        label = "Floating dock alpha",
     )
     var navHeightPx by remember { mutableIntStateOf(with(density) { 64.dp.roundToPx() }) }
     val navInsetBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
@@ -654,11 +715,12 @@ private fun CatalogBody(
     } else {
         navInsetBottom + 16.dp + miniPlayerClearance
     }
-    val dockSlidePx = with(density) { 28.dp.toPx() }
+    val dockSlidePx = with(density) { 96.dp.toPx() }
     Box(
         Modifier
             .fillMaxSize()
             .background(palette.background)
+            .nestedScroll(dockScrollConnection)
             .semantics { testTagsAsResourceId = true },
     ) {
         Box(
@@ -704,10 +766,10 @@ private fun CatalogBody(
                     .align(Alignment.BottomCenter)
                     .navigationBarsPadding()
                     .displayCutoutPadding()
-                    .padding(horizontal = 10.dp, vertical = 10.dp)
+                    .padding(horizontal = 12.dp, vertical = 10.dp)
                     .graphicsLayer {
-                        alpha = dockProgress
-                        translationY = (1f - dockProgress) * dockSlidePx
+                        alpha = dockAlphaProgress
+                        translationY = dockTranslationProgress * dockSlidePx
                     }
                     .then(if (!dockShown) Modifier.clearAndSetSemantics {} else Modifier),
             )
@@ -1211,127 +1273,60 @@ private fun HomeHeroShowcase(
         else -> "Watch"
     }
 
-    fun stepFeatured(delta: Int) {
-        if (featuredList.size <= 1) return
-        val next = (safeIndex + delta + featuredList.size) % featuredList.size
-        if (next != safeIndex) {
-            if (hapticsEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-            activeIndex = next
-        }
-    }
-
-    val dragOffsetX = remember { Animatable(0f) }
-    val heroScope = rememberCoroutineScope()
-    var heroWidthPx by remember { mutableFloatStateOf(1f) }
-
-    val swipeModifier = if (featuredList.size > 1) {
-        Modifier
-            .onSizeChanged { heroWidthPx = it.width.toFloat().coerceAtLeast(1f) }
-            .pointerInput(featuredList.size, safeIndex, effectiveMotion) {
-                val touchSlop = viewConfiguration.touchSlop
-                val tracker = VelocityTracker()
-                awaitEachGesture {
-                    val down = awaitFirstDown(requireUnconsumed = false)
-                    var totalDx = 0f
-                    var totalDy = 0f
-                    var horizontalLocked = false
-                    while (true) {
-                        val event = awaitPointerEvent()
-                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                        if (!change.pressed) {
-                            if (horizontalLocked) {
-                                val vx = tracker.calculateVelocity().x
-                                val threshold = minOf(72.dp.toPx(), heroWidthPx * 0.18f)
-                                val delta = when {
-                                    vx < -650f || totalDx < -threshold -> 1
-                                    vx > 650f || totalDx > threshold -> -1
-                                    else -> 0
-                                }
-                                if (delta != 0) stepFeatured(delta)
-                                heroScope.launch(start = CoroutineStart.UNDISPATCHED) {
-                                    if (effectiveMotion) {
-                                        dragOffsetX.animateTo(
-                                            targetValue = 0f,
-                                            animationSpec = StillMotion.heroSettleSpring,
-                                            initialVelocity = vx * 0.25f,
-                                        )
-                                    } else {
-                                        dragOffsetX.snapTo(0f)
-                                    }
-                                }
-                            }
-                            break
-                        }
-                        val move = change.positionChange()
-                        totalDx = change.position.x - down.position.x
-                        totalDy = change.position.y - down.position.y
-                        if (!horizontalLocked) {
-                            if (abs(totalDy) > touchSlop && abs(totalDy) >= abs(totalDx)) {
-                                // Yield immediately to vertical Home LazyColumn scrolling.
-                                break
-                            }
-                            if (abs(totalDx) > touchSlop && abs(totalDx) > abs(totalDy) * 1.25f) {
-                                horizontalLocked = true
-                                tracker.resetTracking()
-                                tracker.addPosition(change.uptimeMillis, change.position)
-                                heroScope.launch(start = CoroutineStart.UNDISPATCHED) { dragOffsetX.stop() }
-                            }
-                        }
-                        if (horizontalLocked) {
-                            change.consume()
-                            tracker.addPosition(change.uptimeMillis, change.position)
-                            val clamped = (dragOffsetX.value + move.x).coerceIn(-heroWidthPx * 0.45f, heroWidthPx * 0.45f)
-                            heroScope.launch(start = CoroutineStart.UNDISPATCHED) { dragOffsetX.snapTo(clamped) }
-                        }
-                    }
-                }
-            }
-    } else {
-        Modifier
-    }
-
-    val dragFraction = (dragOffsetX.value / heroWidthPx.coerceAtLeast(1f)).coerceIn(-0.45f, 0.45f)
-
     Box(
         modifier = Modifier
             .fillMaxWidth()
             .height(heroHeight)
-            .clipToBounds()
-            .then(swipeModifier),
+            .clipToBounds(),
     ) {
         val artworkHeightFraction = if (isLandscape) 0.90f else 0.84f
+        val heroEffectsSpec = MaterialTheme.motionScheme.fastEffectsSpec<Float>()
+        val carouselState = rememberCarouselState(initialItem = safeIndex) { featuredList.size }
+        LaunchedEffect(carouselState.currentItem) {
+            if (carouselState.currentItem != safeIndex) {
+                activeIndex = carouselState.currentItem
+            }
+        }
+        LaunchedEffect(safeIndex) {
+            if (carouselState.currentItem != safeIndex && safeIndex in featuredList.indices) {
+                carouselState.animateScrollToItem(safeIndex)
+            }
+        }
+        val preferredWidth = if (isLandscape) (screen.screenWidthDp * 0.78f).dp else (screen.screenWidthDp * 0.92f).dp
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .fillMaxHeight(artworkHeightFraction)
-                .align(Alignment.TopCenter)
-                .clipToBounds()
-                .graphicsLayer {
-                    // Subtle parallax tracks finger movement continuously without jitter.
-                    translationX = dragOffsetX.value * 0.36f
-                    val s = 1f + abs(dragFraction) * 0.04f
-                    scaleX = s
-                    scaleY = s
-                },
+                .align(Alignment.TopCenter),
         ) {
-            AnimatedContent(
-                targetState = activeFeatured,
-                transitionSpec = {
-                    if (effectiveMotion) {
-                        fadeIn(tween(260)) togetherWith fadeOut(tween(200))
-                    } else {
-                        EnterTransition.None togetherWith ExitTransition.None
-                    }
-                },
-                label = "Home hero artwork crossfade",
-            ) { item ->
+            HorizontalMultiBrowseCarousel(
+                state = carouselState,
+                preferredItemWidth = preferredWidth,
+                itemSpacing = 8.dp,
+                flingBehavior = CarouselDefaults.multiBrowseFlingBehavior(state = carouselState),
+                contentPadding = PaddingValues(horizontal = 0.dp),
+                modifier = Modifier.fillMaxSize(),
+            ) { itemIndex ->
+                val item = featuredList[itemIndex]
                 val artwork = posters.hero(item.id).takeIf { token.isNotBlank() }
-                HomeHeroArtwork(
-                    candidates = heroArtworkCandidates(
-                        artwork?.backdrop, item.bannerImage, artwork?.poster, item.coverImage?.best(),
-                    ),
-                    repository = posters,
-                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .maskClip(RoundedCornerShape(20.dp))
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            role = Role.Button,
+                            onClick = { open(item.id) },
+                        ),
+                ) {
+                    HomeHeroArtwork(
+                        candidates = heroArtworkCandidates(
+                            artwork?.backdrop, item.bannerImage, artwork?.poster, item.coverImage?.best(),
+                        ),
+                        repository = posters,
+                    )
+                }
             }
 
             // Continuous multi-stop scrim and bottom fade into exact canvas background.
@@ -1369,11 +1364,7 @@ private fun HomeHeroShowcase(
             modifier = Modifier
                 .fillMaxWidth()
                 .align(Alignment.BottomStart)
-                .padding(start = 20.dp, end = 20.dp, bottom = 15.dp)
-                .graphicsLayer {
-                    translationX = dragOffsetX.value * 0.22f
-                    alpha = (1f - abs(dragFraction) * 0.55f).coerceIn(0.62f, 1f)
-                },
+                .padding(start = 20.dp, end = 20.dp, bottom = 15.dp),
             horizontalAlignment = Alignment.Start,
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
@@ -1381,7 +1372,7 @@ private fun HomeHeroShowcase(
                 targetState = activeFeatured,
                 transitionSpec = {
                     if (effectiveMotion) {
-                        fadeIn(tween(220)) togetherWith fadeOut(tween(150))
+                        fadeIn(heroEffectsSpec) togetherWith fadeOut(heroEffectsSpec)
                     } else {
                         EnterTransition.None togetherWith ExitTransition.None
                     }
@@ -1538,16 +1529,49 @@ private fun HomeHeroShowcase(
     }
 }
 
+private val LocalOpenSearchTab = staticCompositionLocalOf<(() -> Unit)?> { null }
+
+@OptIn(ExperimentalSharedTransitionApi::class)
+@Composable
+private fun Modifier.stillSharedPoster(animeId: Long): Modifier {
+    val sharedScope = LocalSharedTransitionScope.current
+    val navScope = LocalNavAnimatedContentScope.current
+    if (sharedScope == null || navScope == null) return this
+    return with(sharedScope) {
+        this@stillSharedPoster.sharedElement(
+            sharedContentState = rememberSharedContentState(key = "poster:$animeId"),
+            animatedVisibilityScope = navScope,
+        )
+    }
+}
+
+@OptIn(ExperimentalSharedTransitionApi::class)
+@Composable
+private fun Modifier.stillSharedSearchBounds(): Modifier {
+    val sharedScope = LocalSharedTransitionScope.current
+    val navScope = LocalNavAnimatedContentScope.current
+    if (sharedScope == null || navScope == null) return this
+    return with(sharedScope) {
+        this@stillSharedSearchBounds.sharedBounds(
+            sharedContentState = rememberSharedContentState(key = "search_bar"),
+            animatedVisibilityScope = navScope,
+            resizeMode = SharedTransitionScope.ResizeMode.RemeasureToBounds,
+        )
+    }
+}
+
 @Composable
 private fun HomeBrandHeader(
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalStillPalette.current
-    Box(
+    val openSearch = LocalOpenSearchTab.current
+    Row(
         modifier = modifier
             .heightIn(min = 48.dp)
             .semantics { contentDescription = "STILL" },
-        contentAlignment = Alignment.CenterStart,
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -1568,6 +1592,18 @@ private fun HomeBrandHeader(
                     ),
                 ),
             )
+        }
+        if (openSearch != null) {
+            StillIconButton(
+                description = "Search anime",
+                onClick = openSearch,
+                size = 44.dp,
+                containerColor = palette.surfaceHigh.copy(alpha = 0.72f),
+                haptic = true,
+                modifier = Modifier.stillSharedSearchBounds(),
+            ) {
+                StillIcon(AlphaIcon.Search, palette.ink, Modifier.size(20.dp))
+            }
         }
     }
 }
@@ -1694,16 +1730,11 @@ private fun ContinueWatchingShelf(
 
                 val cardWidth = 248.dp
                 val interaction = remember { MutableInteractionSource() }
-                val pressed by interaction.collectIsPressedAsState()
-                val cwCorner by animateDpAsState(
-                    targetValue = if (pressed) 16.dp else 22.dp,
-                    animationSpec = if (LocalStillMotionEnabled.current) StillMotion.dpMorph else tween(0),
-                    label = "Continue watching card corner",
-                )
                 Column(
                     Modifier
+                        .animateItem()
                         .width(cardWidth)
-                        .stillSpringPress(interaction, pressedScale = 0.975f)
+                        .pressMorph(interactionSource = interaction, restingCorner = 22.dp, pressedScale = 0.975f)
                         .clickable(
                             enabled = animeId != null,
                             interactionSource = interaction,
@@ -1716,7 +1747,7 @@ private fun ContinueWatchingShelf(
                         Modifier
                             .fillMaxWidth()
                             .aspectRatio(16f / 9f)
-                            .clip(RoundedCornerShape(cwCorner))
+                            .clip(RoundedCornerShape(22.dp))
                             .background(lerp(palette.surfaceHigh, palette.accent, 0.08f)),
                     ) {
                         val artUrl = resolvedArt.url
@@ -1922,8 +1953,9 @@ private fun WatchlistShelf(
                 val interaction = remember { MutableInteractionSource() }
                 Column(
                     Modifier
+                        .animateItem()
                         .width(116.dp)
-                        .stillSpringPress(interaction, pressedScale = 0.96f)
+                        .pressMorph(interactionSource = interaction, restingCorner = 12.dp, pressedScale = 0.96f)
                         .clickable(
                             interactionSource = interaction,
                             indication = null,
@@ -1934,6 +1966,7 @@ private fun WatchlistShelf(
                     Poster(
                         url = item.coverUrl,
                         modifier = Modifier
+                            .stillSharedPoster(item.animeId)
                             .fillMaxWidth()
                             .height(164.dp),
                     )
@@ -2049,16 +2082,12 @@ private fun Shelf(
                 val bannerUrl = anime.bannerImage?.takeIf { it.startsWith("https://") }
                 val coverUrl = anime.coverImage?.forWidth(cardWidthPx)
                 val interaction = remember { MutableInteractionSource() }
-                val pressed by interaction.collectIsPressedAsState()
-                val cardCorner by animateDpAsState(
-                    targetValue = if (pressed) 16.dp else if (portraitMode) 20.dp else 24.dp,
-                    animationSpec = if (LocalStillMotionEnabled.current) StillMotion.dpMorph else tween(0),
-                    label = "Discovery card corner",
-                )
+                val restingRadius = if (portraitMode) 20.dp else 24.dp
                 Column(
                     Modifier
+                        .animateItem()
                         .width(cardWidth)
-                        .stillSpringPress(interaction, pressedScale = 0.96f)
+                        .pressMorph(interactionSource = interaction, restingCorner = restingRadius, pressedScale = 0.96f)
                         .clickable(
                             interactionSource = interaction,
                             indication = null,
@@ -2068,9 +2097,10 @@ private fun Shelf(
                 ) {
                     Box(
                         Modifier
+                            .stillSharedPoster(anime.id.toLong())
                             .fillMaxWidth()
                             .height(cardHeight)
-                            .clip(RoundedCornerShape(cardCorner))
+                            .clip(RoundedCornerShape(restingRadius))
                             .background(lerp(palette.surfaceHigh, palette.accent, 0.08f)),
                     ) {
                         if (portraitMode) {
@@ -2204,19 +2234,43 @@ private fun ShelfSkeleton(name: String) {
     val palette = LocalStillPalette.current
     val motion = LocalStillMotionEnabled.current
     val portraitMode = LocalStillThemeConfig.current.posterLayout == PosterLayoutMode.Portrait
-    val pulseAlpha = if (motion) {
-        val transition = rememberInfiniteTransition(label = "Shelf skeleton pulse")
+    val shimmerState = if (motion) {
+        val transition = rememberInfiniteTransition(label = "Shelf skeleton shimmer")
         transition.animateFloat(
-            initialValue = 0.45f,
-            targetValue = 0.85f,
+            initialValue = -1f,
+            targetValue = 2f,
             animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 850),
-                repeatMode = RepeatMode.Reverse,
+                animation = tween(durationMillis = 1200, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart,
             ),
-            label = "Skeleton alpha",
-        ).value
+            label = "Shimmer progress",
+        )
     } else {
-        0.65f
+        null
+    }
+    val baseColor = palette.surfaceHigh
+    val highlightColor = palette.surfaceHighest
+    val shimmerModifier = if (shimmerState != null) {
+        Modifier
+            .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+            .drawWithCache {
+                onDrawWithContent {
+                    drawContent()
+                    val t = shimmerState.value
+                    val startX = size.width * t
+                    val band = (size.width * 0.65f).coerceAtLeast(1f)
+                    drawRect(
+                        brush = Brush.linearGradient(
+                            colors = listOf(baseColor, highlightColor, baseColor),
+                            start = Offset(startX - band, 0f),
+                            end = Offset(startX + band, size.height * 0.35f),
+                        ),
+                        blendMode = BlendMode.SrcIn,
+                    )
+                }
+            }
+    } else {
+        Modifier
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -2225,14 +2279,13 @@ private fun ShelfSkeleton(name: String) {
             horizontalArrangement = Arrangement.spacedBy(11.dp),
             contentPadding = PaddingValues(horizontal = 16.dp),
             userScrollEnabled = false,
+            modifier = shimmerModifier,
         ) {
             items(4) { index ->
                 val w = if (portraitMode) 116.dp else discoveryRailWidths[index % discoveryRailWidths.size]
                 val h = if (portraitMode) 164.dp else 133.dp
                 Column(
-                    Modifier
-                        .width(w)
-                        .graphicsLayer { alpha = pulseAlpha },
+                    Modifier.width(w),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Box(
@@ -2240,14 +2293,14 @@ private fun ShelfSkeleton(name: String) {
                             .fillMaxWidth()
                             .height(h)
                             .clip(RoundedCornerShape(if (portraitMode) 20.dp else 24.dp))
-                            .background(palette.surfaceHigh),
+                            .background(baseColor),
                     )
                     Box(
                         Modifier
                             .fillMaxWidth(0.82f)
                             .height(13.dp)
                             .clip(RoundedCornerShape(4.dp))
-                            .background(palette.surfaceHigh),
+                            .background(baseColor),
                     )
                     Box(
                         Modifier
@@ -2444,11 +2497,13 @@ private fun SearchScreen(
                 val interaction = remember { MutableInteractionSource() }
                 val pressed by interaction.collectIsPressedAsState()
                 val rowShape = stillGroupedItemShape(index, entries.size, pressed)
+                val restingOuter = if (index == 0 || index == entries.lastIndex || entries.size <= 1) 20.dp else 6.dp
                 Row(
                     Modifier
+                        .animateItem()
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp, vertical = 1.5.dp)
-                        .stillSpringPress(interaction, pressedScale = 0.985f)
+                        .pressMorph(interactionSource = interaction, restingCorner = restingOuter, pressedScale = 0.985f)
                         .clip(rowShape)
                         .background(if (pressed) palette.surfaceHigh else palette.surface)
                         .clickable(
@@ -2466,6 +2521,7 @@ private fun SearchScreen(
                     Poster(
                         url = entry.coverImage?.forWidth(thumbPx),
                         modifier = Modifier
+                            .stillSharedPoster(entry.id.toLong())
                             .size(56.dp, 80.dp),
                         enhancement = posters.visible(entry),
                     )
@@ -2790,14 +2846,15 @@ private fun SearchField(
     val motion = LocalStillMotionEnabled.current
     val focus = remember { FocusRequester() }
     var focused by remember { mutableStateOf(false) }
+    val effectColorSpec = if (motion) MaterialTheme.motionScheme.fastEffectsSpec<Color>() else tween(0)
     val borderColor by animateColorAsState(
         targetValue = if (focused) palette.accent else palette.border,
-        animationSpec = if (motion) StillMotion.colorEffect else tween(0),
+        animationSpec = effectColorSpec,
         label = "Search field border",
     )
     val bgColor by animateColorAsState(
         targetValue = if (focused) palette.surfaceHighest else palette.surfaceHigh,
-        animationSpec = if (motion) StillMotion.colorEffect else tween(0),
+        animationSpec = effectColorSpec,
         label = "Search field bg",
     )
     val shape = CircleShape
@@ -2805,6 +2862,7 @@ private fun SearchField(
         Modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 4.dp)
+            .stillSharedSearchBounds()
             .heightIn(min = 50.dp)
             .clip(shape)
             .background(bgColor)
@@ -3166,6 +3224,7 @@ private fun DetailsScreen(
 
     val ranges = remember(browserItems.size) { buildEpisodeRanges(browserItems.size) }
     var selectedRange by rememberSaveable(id.toLong()) { mutableIntStateOf(0) }
+    val episodeSwipeGroup = remember(id, selectedRange) { EpisodeSwipeGroupState() }
     var descending by rememberSaveable(id.toLong()) { mutableStateOf(false) }
 
     val visibleEpisodes = remember(browserItems, ranges, selectedRange, descending) {
@@ -3506,7 +3565,7 @@ private fun DetailsScreen(
                                 }
                                 itemsIndexed(visibleEpisodes, key = { _, item -> item.key }, contentType = { _, _ -> "episode" }) { index, item ->
                                     val isPlayable = playableEpisodes.any { it.key == item.key }
-                                    Box(Modifier.padding(horizontal = 20.dp)) {
+                                    Box(Modifier.animateItem().padding(horizontal = 20.dp)) {
                                         EpisodeBrowserRow(
                                             item = item,
                                             onClick = {
@@ -3517,6 +3576,18 @@ private fun DetailsScreen(
                                                 }
                                             },
                                             onLongPress = { actionTargetEpisode = item },
+                                            onToggleWatched = {
+                                                scope.launch(Dispatchers.IO) {
+                                                    StillDatabase.get(context).markEpisodeCompleted(
+                                                        episodeKey = item.key,
+                                                        animeId = anime.id.toLong(),
+                                                        title = anime.title.display(),
+                                                        durationMs = item.durationMs,
+                                                        completed = !item.completed,
+                                                    )
+                                                }
+                                            },
+                                            swipeGroup = episodeSwipeGroup,
                                             groupIndex = index,
                                             groupSize = visibleEpisodes.size,
                                         )
@@ -3606,6 +3677,7 @@ private fun DetailsHeroHeader(
 
     Box(
         Modifier
+            .stillSharedPoster(anime.id.toLong())
             .fillMaxWidth()
             .height(heroHeight),
     ) {
@@ -3782,9 +3854,12 @@ private fun DetailsActionDock(
             val isPrimaryAccent = availability.status == PlaybackAvailabilityStatus.Available
             val isActionable = primaryAction.third != null
             val motionEnabled = LocalStillMotionEnabled.current
+            val primaryColorSpec = if (motionEnabled) MaterialTheme.motionScheme.fastEffectsSpec<Color>() else tween(0)
+            val primarySpatialFloat = MaterialTheme.motionScheme.fastSpatialSpec<Float>()
+            val primaryEffectsFloat = MaterialTheme.motionScheme.fastEffectsSpec<Float>()
             val primaryBg by animateColorAsState(
                 targetValue = if (isPrimaryAccent) palette.accent else palette.surfaceHigh,
-                animationSpec = if (motionEnabled) tween(durationMillis = 220) else tween(0),
+                animationSpec = primaryColorSpec,
                 label = "Details primary action bg",
             )
             val primaryFg by animateColorAsState(
@@ -3793,7 +3868,7 @@ private fun DetailsActionDock(
                     isActionable -> palette.ink
                     else -> palette.muted
                 },
-                animationSpec = if (motionEnabled) tween(durationMillis = 220) else tween(0),
+                animationSpec = primaryColorSpec,
                 label = "Details primary action fg",
             )
             val primaryInteraction = remember { MutableInteractionSource() }
@@ -3801,7 +3876,11 @@ private fun DetailsActionDock(
                 modifier = Modifier
                     .weight(1f)
                     .heightIn(min = 48.dp)
-                    .stillSpringPress(primaryInteraction, pressedScale = if (isActionable) 0.97f else 1f)
+                    .pressMorph(
+                        interactionSource = primaryInteraction,
+                        restingCorner = 24.dp,
+                        pressedScale = if (isActionable) 0.965f else 1f,
+                    )
                     .clip(CircleShape)
                     .background(primaryBg)
                     .then(
@@ -3825,8 +3904,8 @@ private fun DetailsActionDock(
                         if (!motionEnabled) {
                             EnterTransition.None togetherWith ExitTransition.None
                         } else {
-                            (fadeIn(tween(180)) + scaleIn(tween(180), initialScale = 0.96f)) togetherWith
-                                fadeOut(tween(120))
+                            (fadeIn(primaryEffectsFloat) + scaleIn(primarySpatialFloat, initialScale = 0.94f)) togetherWith
+                                fadeOut(primaryEffectsFloat)
                         }
                     },
                     label = "Details primary action content",

@@ -920,14 +920,19 @@ internal fun PlaybackScreen(
         }
     }
 
-    BackHandler(enabled = !isMinimized) {
-        if (locked) {
-            locked = false
-            showFeedback("Unlocked")
-        } else if (onMinimize != null) {
-            onMinimize()
-        } else {
-            close()
+    androidx.activity.compose.PredictiveBackHandler(enabled = !isMinimized) { progressFlow ->
+        try {
+            progressFlow.collect { /* 1:1 gesture tracking handled by activeVideoRect controller; never scale SurfaceView */ }
+            if (locked) {
+                locked = false
+                showFeedback("Unlocked")
+            } else if (onMinimize != null) {
+                onMinimize()
+            } else {
+                close()
+            }
+        } catch (_: kotlinx.coroutines.CancellationException) {
+            // Cancelled back gesture leaves activeVideoRect untouched.
         }
     }
 

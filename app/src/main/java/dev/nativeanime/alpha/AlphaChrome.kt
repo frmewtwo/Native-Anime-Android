@@ -1,5 +1,6 @@
 package dev.nativeanime.alpha
 
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -69,9 +70,9 @@ internal val alphaInk = StillPalette.DefaultDark.ink
 internal val alphaMuted = StillPalette.DefaultDark.muted
 internal val alphaAccent = StillPalette.DefaultDark.accent
 internal val alphaOnAccent = StillPalette.DefaultDark.onAccent
-private val navigationShape = RoundedCornerShape(38.dp)
-private val navigationActiveItemShape = RoundedCornerShape(24.dp)
-private val navigationInactiveItemShape = RoundedCornerShape(18.dp)
+private val navigationShape = RoundedCornerShape(32.dp)
+private val navigationActiveItemShape = RoundedCornerShape(26.dp)
+private val navigationInactiveItemShape = RoundedCornerShape(24.dp)
 
 internal enum class CatalogTab(val label: String, val icon: AlphaIcon) {
     Home("Home", AlphaIcon.Home),
@@ -116,6 +117,7 @@ internal fun resolveSnappedTabIndex(
     velocityThreshold = velocityThreshold,
 )
 
+@OptIn(androidx.compose.material3.ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 internal fun AlphaNavigation(
     selected: CatalogTab,
@@ -133,115 +135,84 @@ internal fun AlphaNavigation(
     val effectiveMotion = motion && LocalStillMotionEnabled.current && themeConfig.expressiveMotion
     val tabCount = CatalogTab.entries.size
 
-    var pressed by remember { mutableStateOf(false) }
     var dragging by remember { mutableStateOf(false) }
-    var dragFraction by remember { mutableStateOf<Float?>(null) }
-    var pillHeightPx by remember { mutableIntStateOf(with(density) { 46.dp.roundToPx() }) }
-    val fraction = remember { Animatable(selected.ordinal.toFloat()) }
+    var scrubPreviewIndex by remember { mutableStateOf<Int?>(null) }
+    var totalWidthPx by remember { mutableIntStateOf(with(density) { 264.dp.roundToPx() }) }
+    val activeTab = scrubPreviewIndex?.let { CatalogTab.entries.getOrNull(it) } ?: selected
 
     val currentSelected by rememberUpdatedState(selected)
     val currentSelect by rememberUpdatedState(select)
-    val currentEffectiveMotion by rememberUpdatedState(effectiveMotion)
     val currentHapticsEnabled by rememberUpdatedState(hapticsEnabled)
+    val currentTotalWidthPx by rememberUpdatedState(totalWidthPx)
 
     fun performTickHaptic() {
         if (currentHapticsEnabled) {
-            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
         }
     }
-
-    LaunchedEffect(selected, effectiveMotion) {
-        if (!dragging && dragFraction == null) {
-            val target = selected.ordinal.toFloat()
-            if (fraction.targetValue != target || !fraction.isRunning) {
-                if (effectiveMotion) {
-                    fraction.animateTo(
-                        targetValue = target,
-                        animationSpec = StillMotion.navPillSpring,
-                    )
-                } else {
-                    fraction.snapTo(target)
-                }
-            }
-        }
-    }
-
-    val pillScale by animateFloatAsState(
-        targetValue = if ((pressed || dragging) && effectiveMotion) 1.04f else 1f,
-        animationSpec = if (effectiveMotion) StillMotion.spatialFast else tween(0),
-        label = "Navigation pill press and drag scale",
-    )
 
     val containerColor = if (palette.isDark) {
         MaterialTheme.colorScheme.surfaceContainerHigh
     } else {
         MaterialTheme.colorScheme.surfaceContainer
     }
+    val expandSpec = remember {
+        androidx.compose.animation.core.spring<androidx.compose.ui.unit.IntSize>(
+            dampingRatio = androidx.compose.animation.core.Spring.DampingRatioLowBouncy,
+            stiffness = androidx.compose.animation.core.Spring.StiffnessMediumLow,
+        )
+    }
+    val pillScale by animateFloatAsState(
+        targetValue = if (dragging && effectiveMotion) 1.035f else 1f,
+        animationSpec = if (effectiveMotion) MaterialTheme.motionScheme.fastSpatialSpec() else tween(0),
+        label = "Navigation pill drag scale",
+    )
 
-    BoxWithConstraints(
+    Box(
         modifier = modifier
-            .widthIn(min = 264.dp, max = 360.dp)
-            .fillMaxWidth()
-            .heightIn(min = 60.dp)
-            .onSizeChanged { onMeasuredHeight(it.height) }
+            .heightIn(min = 64.dp)
+            .onSizeChanged {
+                totalWidthPx = it.width.coerceAtLeast(1)
+                onMeasuredHeight(it.height)
+            }
+            .graphicsLayer {
+                scaleX = pillScale
+                scaleY = pillScale
+            }
             .shadow(
-                elevation = if (palette.isDark) 10.dp else 12.dp,
+                elevation = 14.dp,
                 shape = navigationShape,
                 clip = false,
-                ambientColor = Color.Black.copy(alpha = 0.24f),
-                spotColor = Color.Black.copy(alpha = 0.30f),
+                ambientColor = Color.Black.copy(alpha = if (palette.isDark) 0.28f else 0.14f),
+                spotColor = Color.Black.copy(alpha = if (palette.isDark) 0.34f else 0.18f),
             )
             .clip(navigationShape)
             .background(containerColor, navigationShape)
             .border(1.dp, MaterialTheme.colorScheme.outlineVariant, navigationShape)
-            .padding(5.dp),
-        contentAlignment = Alignment.CenterStart,
+            .padding(horizontal = 6.dp, vertical = 6.dp),
+        contentAlignment = Alignment.Center,
     ) {
-        val spacing = 3.dp
-        val cellWidth = (maxWidth - spacing * (tabCount - 1)) / tabCount
-        val stepPx = with(density) { (cellWidth + spacing).toPx() }.coerceAtLeast(1f)
-        val currentStepPx by rememberUpdatedState(stepPx)
-        val activeFraction = dragFraction ?: fraction.value
-
-        Box(
-            Modifier
-                .offset { IntOffset((activeFraction * stepPx).roundToInt(), 0) }
-                .graphicsLayer {
-                    scaleX = pillScale
-                    scaleY = pillScale
-                }
-                .width(cellWidth)
-                .heightIn(min = with(density) { pillHeightPx.toDp() })
-                .clip(navigationActiveItemShape)
-                .background(palette.accent, navigationActiveItemShape),
-        )
-
         Row(
-            Modifier
-                .fillMaxWidth()
-                .onSizeChanged { pillHeightPx = it.height }
+            modifier = Modifier
+                .heightIn(min = 52.dp)
                 .selectableGroup()
                 .pointerInput(tabCount) {
                     val velocityTracker = VelocityTracker()
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
-                        pressed = true
                         val touchSlop = viewConfiguration.touchSlop
                         lateinit var slop: PointerInputChange
-                        var currentFraction = dragFraction ?: fraction.value
 
                         try {
                             while (true) {
                                 val event = awaitPointerEvent()
                                 val change = event.changes.firstOrNull { it.id == down.id }
                                 if (change == null || !change.pressed || change.isConsumed) {
-                                    pressed = false
                                     return@awaitEachGesture
                                 }
                                 val dx = change.position.x - down.position.x
                                 val dy = change.position.y - down.position.y
                                 if (abs(dy) > touchSlop && abs(dy) > abs(dx)) {
-                                    pressed = false
                                     return@awaitEachGesture
                                 }
                                 if (abs(dx) > touchSlop && abs(dx) >= abs(dy)) {
@@ -252,14 +223,14 @@ internal fun AlphaNavigation(
                             }
 
                             dragging = true
-                            val baseFraction = dragFraction ?: fraction.value
-                            scope.launch(start = CoroutineStart.UNDISPATCHED) { fraction.stop() }
+                            val stepPx = (currentTotalWidthPx.toFloat() / tabCount).coerceAtLeast(1f)
+                            var currentFraction = currentSelected.ordinal.toFloat()
                             velocityTracker.resetTracking()
                             velocityTracker.addPosition(slop.uptimeMillis, slop.position)
-                            currentFraction = (baseFraction + (slop.position.x - down.position.x) / currentStepPx)
+                            currentFraction = (currentFraction + (slop.position.x - down.position.x) / stepPx)
                                 .coerceIn(0f, (tabCount - 1).toFloat())
-                            dragFraction = currentFraction
                             var lastHapticIndex = currentFraction.roundToInt().coerceIn(0, tabCount - 1)
+                            scrubPreviewIndex = lastHapticIndex
                             performTickHaptic()
 
                             var cancelled = false
@@ -278,18 +249,18 @@ internal fun AlphaNavigation(
                                 if (dx != 0f) {
                                     change.consume()
                                     velocityTracker.addPosition(change.uptimeMillis, change.position)
-                                    currentFraction = (currentFraction + dx / currentStepPx)
+                                    val liveStepPx = (currentTotalWidthPx.toFloat() / tabCount).coerceAtLeast(1f)
+                                    currentFraction = (currentFraction + dx / liveStepPx)
                                         .coerceIn(0f, (tabCount - 1).toFloat())
-                                    dragFraction = currentFraction
                                     val nearest = currentFraction.roundToInt().coerceIn(0, tabCount - 1)
                                     if (nearest != lastHapticIndex) {
                                         lastHapticIndex = nearest
+                                        scrubPreviewIndex = nearest
                                         performTickHaptic()
                                     }
                                 }
                             }
 
-                            pressed = false
                             dragging = false
                             val vx = velocityTracker.calculateVelocity().x
                             val targetIndex = snapNavigationTab(
@@ -299,56 +270,44 @@ internal fun AlphaNavigation(
                                 selectedIndex = currentSelected.ordinal,
                                 cancelled = cancelled,
                             )
+                            scrubPreviewIndex = null
                             val targetTab = CatalogTab.entries[targetIndex]
-                            val target = targetIndex.toFloat()
-                            scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                                fraction.snapTo(currentFraction)
-                                dragFraction = null
-                                if (currentEffectiveMotion) {
-                                    fraction.animateTo(target, StillMotion.navPillSpring)
-                                } else {
-                                    fraction.snapTo(target)
-                                }
-                            }
+                            // Defer onSelected commit until pointer-up so tabs do not recompose mid-scrub.
                             if (!cancelled && targetTab != currentSelected) {
                                 performTickHaptic()
                                 currentSelect(targetTab)
                             }
                         } catch (e: CancellationException) {
-                            pressed = false
-                            if (dragging) {
-                                dragging = false
-                                val restore = currentSelected.ordinal.toFloat()
-                                val releaseFraction = dragFraction ?: fraction.value
-                                scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                                    fraction.snapTo(releaseFraction)
-                                    dragFraction = null
-                                    if (currentEffectiveMotion) {
-                                        fraction.animateTo(restore, StillMotion.navPillSpring)
-                                    } else {
-                                        fraction.snapTo(restore)
-                                    }
-                                }
-                            }
+                            dragging = false
+                            scrubPreviewIndex = null
                             throw e
                         } finally {
-                            pressed = false
                             dragging = false
                         }
                     }
                 },
-            horizontalArrangement = Arrangement.spacedBy(spacing),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             CatalogTab.entries.forEach { tab ->
-                val proximity = (1f - abs(activeFraction - tab.ordinal)).coerceIn(0f, 1f)
-                val tint = lerp(palette.navInactiveInk, palette.onAccent, proximity)
+                val isActive = activeTab == tab
                 val isSelected = selected == tab
-                Column(
-                    Modifier
-                        .weight(1f)
-                        .heightIn(min = 50.dp)
-                        .clip(if (isSelected) navigationActiveItemShape else navigationInactiveItemShape)
+                val tint = if (isActive) palette.onAccent else palette.navInactiveInk
+                val bg = if (isActive) palette.accent else Color.Transparent
+                val itemShape = if (isActive) navigationActiveItemShape else navigationInactiveItemShape
+                Row(
+                    modifier = Modifier
+                        .heightIn(min = 52.dp)
+                        .widthIn(min = 52.dp)
+                        .then(
+                            if (effectiveMotion) {
+                                Modifier.animateContentSize(animationSpec = expandSpec)
+                            } else {
+                                Modifier
+                            },
+                        )
+                        .clip(itemShape)
+                        .background(bg, itemShape)
                         .selectable(
                             selected = isSelected,
                             role = Role.Tab,
@@ -359,35 +318,31 @@ internal fun AlphaNavigation(
                                 }
                             },
                         )
-                        .padding(horizontal = 6.dp, vertical = 6.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterVertically),
+                        .padding(horizontal = if (isActive) 18.dp else 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
                 ) {
-                    val iconScale = if (effectiveMotion) 1f + (proximity * 0.08f) else 1f
                     StillIcon(
-                        tab.icon,
-                        tint,
-                        Modifier
-                            .size(20.dp)
-                            .graphicsLayer {
-                                scaleX = iconScale
-                                scaleY = iconScale
-                            },
-                        filled = proximity > 0.5f,
+                        icon = tab.icon,
+                        tint = tint,
+                        modifier = Modifier.size(22.dp),
+                        filled = isActive,
                     )
-                    BasicText(
-                        tab.label,
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Ellipsis,
-                        style = TextStyle(
-                            color = tint,
-                            fontFamily = StillTitleFont,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                            lineHeight = 12.sp,
-                        ),
-                    )
+                    if (isActive) {
+                        BasicText(
+                            text = tab.label,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                            style = TextStyle(
+                                color = tint,
+                                fontFamily = StillTitleFont,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                                lineHeight = 16.sp,
+                            ),
+                        )
+                    }
                 }
             }
         }

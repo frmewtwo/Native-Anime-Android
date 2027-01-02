@@ -1,13 +1,21 @@
 package dev.nativeanime.alpha
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -30,21 +38,32 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.LinearWavyProgressIndicator
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import kotlin.math.abs
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.launch
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -205,6 +224,7 @@ internal fun EpisodeRefreshIndicator(modifier: Modifier = Modifier) {
     }
 }
 
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 internal fun EpisodeFilterPill(
     label: String,
@@ -217,23 +237,20 @@ internal fun EpisodeFilterPill(
     val motion = LocalStillMotionEnabled.current && LocalStillThemeConfig.current.expressiveMotion
     val haptics = rememberStillHaptics()
     val interaction = remember { MutableInteractionSource() }
-    val pressed by interaction.collectIsPressedAsState()
     val bg by animateColorAsState(
         targetValue = if (selected) palette.accent else palette.surfaceHigh,
-        animationSpec = if (motion) StillMotion.colorEffect else tween(0),
+        animationSpec = if (motion) MaterialTheme.motionScheme.fastEffectsSpec() else tween(0),
         label = "Episode filter pill bg",
     )
     val corner by animateDpAsState(
-        targetValue = when {
-            pressed -> 10.dp
-            selected -> 18.dp
-            else -> 13.dp
-        },
-        animationSpec = if (motion) StillMotion.dpSpatial else tween(0),
+        targetValue = if (selected) 18.dp else 8.dp,
+        animationSpec = if (motion) MaterialTheme.motionScheme.fastSpatialSpec() else tween(0),
         label = "Episode filter pill corner",
     )
     val fg = if (selected) palette.onAccent else palette.ink
     val shape = RoundedCornerShape(corner)
+    val spatialIntSize = MaterialTheme.motionScheme.fastSpatialSpec<androidx.compose.ui.unit.IntSize>()
+    val effectsFloat = MaterialTheme.motionScheme.fastEffectsSpec<Float>()
     Box(
         modifier = modifier
             .heightIn(min = 48.dp)
@@ -250,7 +267,11 @@ internal fun EpisodeFilterPill(
     ) {
         Row(
             modifier = Modifier
-                .stillSpringPress(interaction, pressedScale = 0.94f)
+                .pressMorph(
+                    interactionSource = interaction,
+                    restingCorner = corner,
+                    pressedScale = 0.94f,
+                )
                 .clip(shape)
                 .background(bg)
                 .then(
@@ -261,6 +282,13 @@ internal fun EpisodeFilterPill(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(5.dp),
         ) {
+            AnimatedVisibility(
+                visible = selected && icon == null,
+                enter = if (motion) fadeIn(effectsFloat) + expandHorizontally(spatialIntSize) else fadeIn(tween(0)),
+                exit = if (motion) fadeOut(effectsFloat) + shrinkHorizontally(spatialIntSize) else fadeOut(tween(0)),
+            ) {
+                StillIcon(AlphaIcon.Check, fg, Modifier.size(14.dp))
+            }
             if (icon != null) {
                 StillIcon(icon, fg, Modifier.size(15.dp))
             }
@@ -278,21 +306,41 @@ internal fun EpisodeFilterPill(
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
+/**
+ * Shared swipe state so neighboring episode rows subtly pull along (`dx * 0.12f`)
+ * while one row is swiped horizontally to mark watched/unwatched.
+ */
+internal class EpisodeSwipeGroupState {
+    var activeIndex by mutableIntStateOf(-1)
+    var activeOffsetX by mutableFloatStateOf(0f)
+}
+
+@OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 internal fun EpisodeBrowserRow(
     item: BrowserEpisodeItem,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     onLongPress: (() -> Unit)? = null,
+    onToggleWatched: (() -> Unit)? = null,
+    swipeGroup: EpisodeSwipeGroupState? = null,
     groupIndex: Int = 0,
     groupSize: Int = 1,
 ) {
     val palette = LocalStillPalette.current
+    val motion = LocalStillMotionEnabled.current
     val hapticsEnabled = LocalStillHapticsEnabled.current
     val haptics = LocalHapticFeedback.current
+    val stillHaptics = rememberStillHaptics()
+    val density = LocalDensity.current
+    val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val interaction = remember { MutableInteractionSource() }
+    val rowDragX = remember { Animatable(0f) }
+    val thresholdPx = with(density) { 64.dp.toPx() }
+    val maxPullPx = with(density) { 96.dp.toPx() }
+    val spatialSpec = MaterialTheme.motionScheme.fastSpatialSpec<Float>()
+    val currentOnToggleWatched by rememberUpdatedState(onToggleWatched)
 
     val progressFraction = remember(item.durationMs, item.positionMs, item.completed) {
         if (item.durationMs > 0L && item.positionMs > 0L && !item.completed) {
@@ -334,6 +382,7 @@ internal fun EpisodeBrowserRow(
     }
 
     val pressed by interaction.collectIsPressedAsState()
+    val restingOuter = if (groupIndex == 0 || groupIndex == groupSize - 1 || groupSize <= 1) 20.dp else 6.dp
     val rowShape = stillGroupedItemShape(groupIndex, groupSize, pressed)
     val episodeBadge = remember(item.number) { "EP ${item.number.toString().padStart(2, '0')}" }
     val clickModifier = if (onLongPress != null) {
@@ -358,10 +407,88 @@ internal fun EpisodeBrowserRow(
         )
     }
 
+    val swipeModifier = if (onToggleWatched != null) {
+        Modifier.pointerInput(groupIndex, thresholdPx, motion) {
+            val touchSlop = viewConfiguration.touchSlop
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                var totalDx = 0f
+                var totalDy = 0f
+                var horizontalLocked = false
+                var crossedThreshold = false
+                while (true) {
+                    val event = awaitPointerEvent()
+                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                    if (!change.pressed) {
+                        if (horizontalLocked) {
+                            if (abs(totalDx) >= thresholdPx) {
+                                currentOnToggleWatched?.invoke()
+                            }
+                            swipeGroup?.let {
+                                it.activeIndex = -1
+                                it.activeOffsetX = 0f
+                            }
+                            scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                                if (motion) {
+                                    rowDragX.animateTo(0f, spatialSpec)
+                                } else {
+                                    rowDragX.snapTo(0f)
+                                }
+                            }
+                        }
+                        break
+                    }
+                    val step = change.position - change.previousPosition
+                    totalDx += step.x
+                    totalDy += step.y
+                    if (!horizontalLocked) {
+                        if (abs(totalDy) > touchSlop && abs(totalDx) <= 2f * abs(totalDy)) {
+                            break
+                        }
+                        if (abs(totalDx) > touchSlop && abs(totalDx) > 2f * abs(totalDy)) {
+                            horizontalLocked = true
+                            swipeGroup?.activeIndex = groupIndex
+                        }
+                    }
+                    if (horizontalLocked) {
+                        change.consume()
+                        val clamped = totalDx.coerceIn(-maxPullPx, maxPullPx)
+                        swipeGroup?.activeOffsetX = clamped
+                        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                            rowDragX.snapTo(clamped)
+                        }
+                        val nowCrossed = abs(clamped) >= thresholdPx
+                        if (nowCrossed && !crossedThreshold) {
+                            stillHaptics(StillHaptic.Tick)
+                        }
+                        crossedThreshold = nowCrossed
+                    }
+                }
+            }
+        }
+    } else {
+        Modifier
+    }
+
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .stillSpringPress(interaction, pressedScale = 0.985f)
+            .then(swipeModifier)
+            .graphicsLayer {
+                val neighborPull = swipeGroup?.let { grp ->
+                    if (grp.activeIndex >= 0 && grp.activeIndex != groupIndex && abs(grp.activeIndex - groupIndex) == 1) {
+                        grp.activeOffsetX * 0.12f
+                    } else {
+                        0f
+                    }
+                } ?: 0f
+                translationX = rowDragX.value + neighborPull
+            }
+            .pressMorph(
+                interactionSource = interaction,
+                restingCorner = restingOuter,
+                pressedScale = 0.98f,
+            )
             .clip(rowShape)
             .background(containerColor)
             .then(clickModifier)

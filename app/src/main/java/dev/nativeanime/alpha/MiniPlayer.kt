@@ -622,11 +622,19 @@ internal class MiniPlayerController {
             dismissOffsetY.snapTo(startY)
             dismissAlpha.snapTo(startAlpha)
             if (motionEnabled) {
+                val spatialSpec = androidx.compose.animation.core.spring<Float>(
+                    dampingRatio = 0.72f,
+                    stiffness = 700f,
+                )
+                val effectsSpec = androidx.compose.animation.core.spring<Float>(
+                    dampingRatio = androidx.compose.animation.core.Spring.DampingRatioNoBouncy,
+                    stiffness = 3800f,
+                )
                 val tx = if (targetX != 0f) {
-                    launch { dismissOffsetX.animateTo(targetX, tween(210), initialVelocity = initialVelocityX) }
+                    launch { dismissOffsetX.animateTo(targetX, spatialSpec, initialVelocity = initialVelocityX) }
                 } else null
-                val ty = launch { dismissOffsetY.animateTo(targetY, tween(210), initialVelocity = initialVelocityY) }
-                dismissAlpha.animateTo(0f, tween(180))
+                val ty = launch { dismissOffsetY.animateTo(targetY, spatialSpec, initialVelocity = initialVelocityY) }
+                dismissAlpha.animateTo(0f, effectsSpec)
                 tx?.join()
                 ty.join()
             } else {

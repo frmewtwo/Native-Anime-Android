@@ -5,7 +5,8 @@ import android.content.res.Configuration
 import android.os.Build
 import android.provider.Settings
 import android.view.HapticFeedbackConstants
-import androidx.activity.compose.BackHandler
+import androidx.activity.compose.PredictiveBackHandler
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
@@ -21,6 +22,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
@@ -29,6 +31,7 @@ import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -47,6 +50,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.CornerSize
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
+import androidx.compose.material3.ButtonGroupDefaults
 import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
@@ -54,12 +58,15 @@ import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.LocalTonalElevationEnabled
 import androidx.compose.material3.MaterialExpressiveTheme
 import androidx.compose.material3.MaterialShapes
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.MotionScheme
 import androidx.compose.material3.Shapes
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderState
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.ToggleButton
+import androidx.compose.material3.ToggleButtonDefaults
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.dynamicDarkColorScheme
@@ -107,6 +114,7 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
@@ -127,7 +135,9 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
@@ -254,10 +264,10 @@ internal object StillMotion {
     val navPillSpring = spring<Float>(dampingRatio = 0.78f, stiffness = 420f)
     val dpSpatial = spring<Dp>(dampingRatio = 0.78f, stiffness = 420f)
     val dpMorph = spring<Dp>(dampingRatio = 0.70f, stiffness = 360f)
-    val dpHud = tween<Dp>(durationMillis = SubtitlePositionMs)
-    val colorEffect = tween<Color>(durationMillis = ButtonColorMs)
-    val themeColor = tween<Color>(durationMillis = ThemeColorMs)
-    val fadeSpec = tween<Float>(durationMillis = 160)
+    val dpHud = spring<Dp>(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow)
+    val colorEffect = spring<Color>(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = 1600f)
+    val themeColor = spring<Color>(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = 800f)
+    val fadeSpec = spring<Float>(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = 3800f)
     val hudFadeSpec = tween<Float>(durationMillis = PlayerHudMs)
     val folderSlideSpec = tween<Dp>(durationMillis = FolderEntranceMs)
     val sheetEnterSpec = tween<Float>(durationMillis = SheetMs)
@@ -1253,6 +1263,7 @@ internal fun stillConnectedButtonShape(index: Int, count: Int, selected: Boolean
     }
 }
 
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 internal fun <T> StillSegmentedGroup(
     options: List<T>,
@@ -1265,63 +1276,112 @@ internal fun <T> StillSegmentedGroup(
     val palette = LocalStillPalette.current
     val motion = LocalStillMotionEnabled.current
     val haptics = rememberStillHaptics()
+    val colors = ToggleButtonDefaults.colors(
+        containerColor = palette.surfaceHigh,
+        contentColor = palette.ink,
+        checkedContainerColor = palette.accent,
+        checkedContentColor = palette.onAccent,
+        disabledContainerColor = palette.surfaceHigh.copy(alpha = 0.45f),
+        disabledContentColor = palette.subtle,
+    )
     BoxWithConstraints(modifier.fillMaxWidth().selectableGroup()) {
         val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
         val stacked = options.size > 1 && maxWidth / options.size < (76 * fontScale).dp
-        val segment: @Composable (Int, Modifier) -> Unit = { index, itemModifier ->
-            val item = options[index]
-            val active = item == selected
-            val enabled = isEnabled(item)
-            val shape = stillConnectedButtonShape(index, options.size, active, vertical = stacked)
-            val bg by animateColorAsState(
-                targetValue = when {
-                    !enabled -> palette.surfaceHigh.copy(alpha = 0.45f)
-                    active -> palette.accent
-                    else -> palette.surfaceHigh
-                },
-                animationSpec = if (motion) StillMotion.colorEffect else tween(0),
-                label = "Segment bg",
-            )
-            val fg = when {
-                !enabled -> palette.subtle
-                active -> palette.onAccent
-                else -> palette.ink
-            }
-            Box(
-                modifier = itemModifier
-                    .heightIn(min = 48.dp)
-                    .clip(shape)
-                    .background(bg)
-                    .selectable(selected = active, enabled = enabled, role = Role.RadioButton) {
-                        haptics(StillHaptic.Tap)
-                        onSelect(item)
-                    }
-                    .padding(horizontal = 8.dp, vertical = 10.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                BasicText(
-                    text = labelOf(item),
-                    style = TextStyle(
-                        fontFamily = StillTitleFont,
-                        color = fg,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        textAlign = TextAlign.Center,
-                    ),
-                )
-            }
-        }
         if (stacked) {
-            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                options.indices.forEach { index -> segment(index, Modifier.fillMaxWidth()) }
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                options.indices.forEach { index ->
+                    val item = options[index]
+                    val active = item == selected
+                    val enabled = isEnabled(item)
+                    val shape = stillConnectedButtonShape(index, options.size, active, vertical = true)
+                    val bg by animateColorAsState(
+                        targetValue = when {
+                            !enabled -> palette.surfaceHigh.copy(alpha = 0.45f)
+                            active -> palette.accent
+                            else -> palette.surfaceHigh
+                        },
+                        animationSpec = if (motion) MaterialTheme.motionScheme.fastEffectsSpec() else tween(0),
+                        label = "Segment bg",
+                    )
+                    val fg = when {
+                        !enabled -> palette.subtle
+                        active -> palette.onAccent
+                        else -> palette.ink
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .clip(shape)
+                            .background(bg)
+                            .selectable(selected = active, enabled = enabled, role = Role.RadioButton) {
+                                haptics(StillHaptic.Tap)
+                                onSelect(item)
+                            }
+                            .padding(horizontal = 10.dp, vertical = 10.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        BasicText(
+                            text = labelOf(item),
+                            style = TextStyle(
+                                fontFamily = StillTitleFont,
+                                color = fg,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                textAlign = TextAlign.Center,
+                            ),
+                        )
+                    }
+                }
             }
         } else {
             Row(
                 Modifier.fillMaxWidth().height(IntrinsicSize.Min),
-                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween),
             ) {
                 options.indices.forEach { index ->
-                    segment(index, Modifier.weight(1f).fillMaxHeight())
+                    val item = options[index]
+                    val active = item == selected
+                    val enabled = isEnabled(item)
+                    val shapes = when {
+                        options.size == 1 -> ToggleButtonDefaults.shapesFor(ToggleButtonDefaults.MinHeight)
+                        index == 0 -> ButtonGroupDefaults.connectedLeadingButtonShapes()
+                        index == options.lastIndex -> ButtonGroupDefaults.connectedTrailingButtonShapes()
+                        else -> ButtonGroupDefaults.connectedMiddleButtonShapes()
+                    }
+                    ToggleButton(
+                        checked = active,
+                        onCheckedChange = {
+                            haptics(StillHaptic.Tap)
+                            onSelect(item)
+                        },
+                        enabled = enabled,
+                        shapes = shapes,
+                        colors = colors,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .fillMaxHeight()
+                            .semantics { role = Role.RadioButton },
+                    ) {
+                        BasicText(
+                            text = labelOf(item),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            style = TextStyle(
+                                fontFamily = StillTitleFont,
+                                color = when {
+                                    !enabled -> palette.subtle
+                                    active -> palette.onAccent
+                                    else -> palette.ink
+                                },
+                                fontSize = 12.sp,
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.SemiBold,
+                                textAlign = TextAlign.Center,
+                            ),
+                        )
+                    }
                 }
             }
         }
@@ -1461,6 +1521,7 @@ internal fun StillExpressiveSlider(
  * Unified expressive in-composition modal sheet used across Catalog, Settings, EpisodeBrowser,
  * SourceSelector, and Player. Avoids separate Dialog window focus loops and cross-window blur jank.
  */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 internal fun StillSheet(
     onDismiss: () -> Unit,
@@ -1480,20 +1541,25 @@ internal fun StillSheet(
         config.screenWidthDp > config.screenHeightDp
     val surfaceColor = palette.sheetFallbackBg.copy(alpha = 0.96f)
 
-    val enterProgress = remember { Animatable(if (motion) 0f else 1f) }
+    val slideProgress = remember { Animatable(if (motion) 0f else 1f) }
+    val alphaProgress = remember { Animatable(if (motion) 0f else 1f) }
+    val predictiveBackProgress = remember { Animatable(0f) }
     val dragOffsetY = remember { Animatable(0f) }
     var sheetHeightPx by remember { mutableFloatStateOf(with(density) { 360.dp.toPx() }) }
     var dismissing by remember { mutableStateOf(false) }
     val currentOnDismiss by rememberUpdatedState(onDismiss)
-    val slideDistancePx = with(density) { 64.dp.toPx() }
+    val slideDistancePx = with(density) { 72.dp.toPx() }
     val dismissThresholdPx = minOf(with(density) { 110.dp.toPx() }, (sheetHeightPx * 0.28f).coerceAtLeast(with(density) { 64.dp.toPx() }))
+    val spatialSpec = MaterialTheme.motionScheme.defaultSpatialSpec<Float>()
+    val effectsSpec = MaterialTheme.motionScheme.fastEffectsSpec<Float>()
 
     fun animateDismiss() {
         if (dismissing) return
         dismissing = true
         scope.launch {
             if (motion) {
-                enterProgress.animateTo(0f, tween(durationMillis = StillMotion.PlayerHudMs))
+                launch { slideProgress.animateTo(0f, spatialSpec) }
+                alphaProgress.animateTo(0f, effectsSpec)
             }
             currentOnDismiss()
         }
@@ -1506,7 +1572,7 @@ internal fun StillSheet(
         } else {
             scope.launch {
                 if (motion) {
-                    dragOffsetY.animateTo(0f, StillMotion.spatialDefault, initialVelocity = velocityY)
+                    dragOffsetY.animateTo(0f, spatialSpec, initialVelocity = velocityY)
                 } else {
                     dragOffsetY.snapTo(0f)
                 }
@@ -1517,9 +1583,11 @@ internal fun StillSheet(
     LaunchedEffect(motion) {
         if (!dismissing) {
             if (motion) {
-                enterProgress.animateTo(1f, tween(durationMillis = StillMotion.SheetMs))
+                launch { slideProgress.animateTo(1f, spatialSpec) }
+                alphaProgress.animateTo(1f, effectsSpec)
             } else {
-                enterProgress.snapTo(1f)
+                slideProgress.snapTo(1f)
+                alphaProgress.snapTo(1f)
             }
         }
     }
@@ -1568,17 +1636,36 @@ internal fun StillSheet(
         }
     }
 
-    BackHandler(onBack = ::animateDismiss)
+    PredictiveBackHandler(enabled = !dismissing) { progressFlow ->
+        try {
+            progressFlow.collect { backEvent ->
+                predictiveBackProgress.snapTo(backEvent.progress.coerceIn(0f, 1f))
+            }
+            animateDismiss()
+        } catch (_: CancellationException) {
+            if (motion) {
+                predictiveBackProgress.animateTo(0f, spatialSpec)
+            } else {
+                predictiveBackProgress.snapTo(0f)
+            }
+        }
+    }
     val setDockSuppressed = LocalStillModalSuppressDock.current
     androidx.compose.runtime.DisposableEffect(setDockSuppressed) {
         setDockSuppressed(true)
         onDispose { setDockSuppressed(false) }
     }
 
+    val enterProgress = object {
+        val value: Float get() = (slideProgress.value * (1f - predictiveBackProgress.value * 0.45f)).coerceIn(0f, 1f)
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .graphicsLayer { alpha = enterProgress.value }
+            .graphicsLayer {
+                alpha = (alphaProgress.value * (1f - predictiveBackProgress.value * 0.35f)).coerceIn(0f, 1f)
+            }
             .background(Color.Black.copy(alpha = scrimAlpha))
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
@@ -2050,4 +2137,226 @@ internal fun StillConnectedDockButton(
         }
     }
 }
+
+internal object PressMorphDefaults {
+    const val MIN_PRESS_SHOWN_MS = 160L
+    const val PRESSED_CORNER = 0.5f
+}
+
+/**
+ * Tracks press interactions with a minimum visible hold ([PressMorphDefaults.MIN_PRESS_SHOWN_MS])
+ * and morphs corner radius dynamically inside graphicsLayer (zero layout pass).
+ * Cancelled interactions (e.g. scroll take-over) release immediately without morph overshoot.
+ */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+internal fun Modifier.pressMorph(
+    interactionSource: MutableInteractionSource,
+    restingCorner: Dp = 20.dp,
+    pressedCorner: Dp? = null,
+    pressedScale: Float = 0.965f,
+): Modifier {
+    val motion = LocalStillMotionEnabled.current
+    var pressedVisually by remember { mutableStateOf(false) }
+    LaunchedEffect(interactionSource) {
+        var pressStartMs = 0L
+        interactionSource.interactions.collect { interaction ->
+            when (interaction) {
+                is PressInteraction.Press -> {
+                    pressStartMs = android.os.SystemClock.uptimeMillis()
+                    pressedVisually = true
+                }
+                is PressInteraction.Release -> {
+                    val elapsed = android.os.SystemClock.uptimeMillis() - pressStartMs
+                    val remaining = (PressMorphDefaults.MIN_PRESS_SHOWN_MS - elapsed).coerceAtLeast(0L)
+                    if (remaining > 0L) delay(remaining)
+                    pressedVisually = false
+                }
+                is PressInteraction.Cancel -> {
+                    pressedVisually = false
+                }
+            }
+        }
+    }
+    val spatialSpec = MaterialTheme.motionScheme.fastSpatialSpec<Float>()
+    val progress by animateFloatAsState(
+        targetValue = if (pressedVisually && motion) 1f else 0f,
+        animationSpec = if (motion) spatialSpec else tween(0),
+        label = "PressMorph progress",
+    )
+    val density = LocalDensity.current
+    val restPx = with(density) { restingCorner.toPx() }
+    val targetPressedPx = pressedCorner?.let { with(density) { it.toPx() } }
+    val morphShape = remember(restPx, targetPressedPx) {
+        object : Shape {
+            override fun createOutline(
+                size: Size,
+                layoutDirection: LayoutDirection,
+                density: Density,
+            ): androidx.compose.ui.graphics.Outline {
+                val p = progress.coerceIn(0f, 1.15f)
+                val maxHalf = minOf(size.width, size.height) * PressMorphDefaults.PRESSED_CORNER
+                val pressTarget = targetPressedPx ?: (restPx * PressMorphDefaults.PRESSED_CORNER).coerceAtLeast(8f)
+                val radius = (restPx + (pressTarget - restPx) * p).coerceIn(0f, maxHalf)
+                return androidx.compose.ui.graphics.Outline.Rounded(
+                    androidx.compose.ui.geometry.RoundRect(
+                        left = 0f,
+                        top = 0f,
+                        right = size.width,
+                        bottom = size.height,
+                        cornerRadius = CornerRadius(radius, radius),
+                    ),
+                )
+            }
+        }
+    }
+    return this.graphicsLayer {
+        val p = progress
+        val s = 1f + (pressedScale - 1f) * p
+        scaleX = s
+        scaleY = s
+        shape = morphShape
+        clip = true
+    }
+}
+
+/**
+ * Grouped M3E container with 2.dp spacing, 20.dp outer corners, and 4.dp inner corners.
+ */
+@Composable
+internal fun MenuGroup(
+    modifier: Modifier = Modifier,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+        content = content,
+    )
+}
+
+/**
+ * Pill-morphing row for [MenuGroup]: active/selected item morphs to 28.dp pill in secondaryContainer.
+ */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+internal fun MenuRow(
+    title: String,
+    index: Int,
+    count: Int,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    subtitle: String? = null,
+    icon: AlphaIcon? = null,
+    selected: Boolean = false,
+    trailing: (@Composable () -> Unit)? = null,
+    minHeight: Dp = 56.dp,
+) {
+    val palette = LocalStillPalette.current
+    val motion = LocalStillMotionEnabled.current
+    val haptics = rememberStillHaptics()
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+
+    val outer = 20.dp
+    val inner = 4.dp
+    val pill = 28.dp
+    val cornerSpec = if (motion) MaterialTheme.motionScheme.fastSpatialSpec<Dp>() else tween(0)
+    val effectSpec = if (motion) MaterialTheme.motionScheme.fastEffectsSpec<Color>() else tween(0)
+
+    val topRadius by animateDpAsState(
+        targetValue = when {
+            selected -> pill
+            pressed -> 14.dp
+            index == 0 || count <= 1 -> outer
+            else -> inner
+        },
+        animationSpec = cornerSpec,
+        label = "MenuRow top corner",
+    )
+    val bottomRadius by animateDpAsState(
+        targetValue = when {
+            selected -> pill
+            pressed -> 14.dp
+            index == count - 1 || count <= 1 -> outer
+            else -> inner
+        },
+        animationSpec = cornerSpec,
+        label = "MenuRow bottom corner",
+    )
+    val bg by animateColorAsState(
+        targetValue = when {
+            selected -> MaterialTheme.colorScheme.secondaryContainer
+            pressed -> palette.surfaceHighest
+            else -> palette.surfaceHigh
+        },
+        animationSpec = effectSpec,
+        label = "MenuRow bg",
+    )
+    val fg = if (selected) MaterialTheme.colorScheme.onSecondaryContainer else palette.ink
+    val subFg = if (selected) MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.78f) else palette.muted
+    val rowShape = RoundedCornerShape(
+        topStart = topRadius,
+        topEnd = topRadius,
+        bottomStart = bottomRadius,
+        bottomEnd = bottomRadius,
+    )
+
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = minHeight)
+            .clip(rowShape)
+            .background(bg, rowShape)
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                role = Role.Button,
+                onClick = {
+                    haptics(StillHaptic.Tap)
+                    onClick()
+                },
+            )
+            .semantics { this.selected = selected }
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        if (icon != null) {
+            StillIcon(
+                icon = icon,
+                tint = if (selected) MaterialTheme.colorScheme.onSecondaryContainer else palette.accent,
+                filled = selected,
+                modifier = Modifier.size(20.dp),
+            )
+        }
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            BasicText(
+                text = title,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                style = TextStyle(
+                    fontFamily = StillTitleFont,
+                    color = fg,
+                    fontSize = 15.sp,
+                    fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
+                ),
+            )
+            if (!subtitle.isNullOrBlank()) {
+                BasicText(
+                    text = subtitle,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    style = StillTextStyles.description.copy(color = subFg),
+                )
+            }
+        }
+        if (trailing != null) {
+            trailing()
+        } else if (selected) {
+            StillIcon(AlphaIcon.Check, MaterialTheme.colorScheme.onSecondaryContainer, Modifier.size(18.dp))
+        }
+    }
+}
+
 

@@ -1,6 +1,7 @@
 package dev.nativeanime.alpha
 
-import androidx.activity.compose.BackHandler
+import androidx.activity.compose.PredictiveBackHandler
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
@@ -340,8 +341,13 @@ internal fun PlayerControlsOverlay(
     var styleReturnRoute by remember { mutableStateOf<PlayerSheetRoute?>(null) }
     var tracksKind by remember { mutableStateOf(PlayerTrackKind.Text) }
 
-    BackHandler(enabled = activeSheet != null) {
-        activeSheet = null
+    PredictiveBackHandler(enabled = activeSheet != null) { progressFlow ->
+        try {
+            progressFlow.collect { /* StillSheet handles 1:1 predictive dismiss progress */ }
+            activeSheet = null
+        } catch (_: kotlinx.coroutines.CancellationException) {
+            // Cancelled back gesture keeps active sheet open.
+        }
     }
 
     var visibleFeedback by remember { mutableStateOf<String?>(null) }
@@ -661,6 +667,8 @@ internal fun PlayerControlsOverlay(
                 }
             }
 
+            val hudSpatialFloat = MaterialTheme.motionScheme.fastSpatialSpec<Float>()
+            val hudEffectsFloat = MaterialTheme.motionScheme.fastEffectsSpec<Float>()
             // Double-tap seek ripple/pill overlays (-Ns left / +Ns right).
             AnimatedVisibility(
                 visible = seekSide == -1,
@@ -668,14 +676,14 @@ internal fun PlayerControlsOverlay(
                     .align(Alignment.CenterStart)
                     .padding(start = if (compact) 16.dp else 44.dp),
                 enter = if (effectiveMotion) {
-                    fadeIn(tween(130)) + scaleIn(
+                    fadeIn(hudEffectsFloat) + scaleIn(
                         initialScale = 0.84f,
-                        animationSpec = StillMotion.spatialFast,
+                        animationSpec = hudSpatialFloat,
                     )
                 } else {
                     EnterTransition.None
                 },
-                exit = if (effectiveMotion) fadeOut(tween(180)) else ExitTransition.None,
+                exit = if (effectiveMotion) fadeOut(hudEffectsFloat) else ExitTransition.None,
             ) {
                 SeekFeedbackPill(icon = AlphaIcon.Rewind, label = "-${accumulatedSeekSec}s")
             }
@@ -686,14 +694,14 @@ internal fun PlayerControlsOverlay(
                     .align(Alignment.CenterEnd)
                     .padding(end = if (compact) 16.dp else 44.dp),
                 enter = if (effectiveMotion) {
-                    fadeIn(tween(130)) + scaleIn(
+                    fadeIn(hudEffectsFloat) + scaleIn(
                         initialScale = 0.84f,
-                        animationSpec = StillMotion.spatialFast,
+                        animationSpec = hudSpatialFloat,
                     )
                 } else {
                     EnterTransition.None
                 },
-                exit = if (effectiveMotion) fadeOut(tween(180)) else ExitTransition.None,
+                exit = if (effectiveMotion) fadeOut(hudEffectsFloat) else ExitTransition.None,
             ) {
                 SeekFeedbackPill(icon = AlphaIcon.Forward, label = "+${accumulatedSeekSec}s")
             }
@@ -704,8 +712,8 @@ internal fun PlayerControlsOverlay(
                 modifier = Modifier
                     .align(Alignment.CenterStart)
                     .padding(start = 6.dp),
-                enter = if (effectiveMotion) fadeIn(tween(120)) else EnterTransition.None,
-                exit = if (effectiveMotion) fadeOut(tween(180)) else ExitTransition.None,
+                enter = if (effectiveMotion) fadeIn(hudEffectsFloat) else EnterTransition.None,
+                exit = if (effectiveMotion) fadeOut(hudEffectsFloat) else ExitTransition.None,
             ) {
                 VerticalGestureHudBar(
                     icon = AlphaIcon.BrightnessHigh,
@@ -719,8 +727,8 @@ internal fun PlayerControlsOverlay(
                 modifier = Modifier
                     .align(Alignment.CenterEnd)
                     .padding(end = 6.dp),
-                enter = if (effectiveMotion) fadeIn(tween(120)) else EnterTransition.None,
-                exit = if (effectiveMotion) fadeOut(tween(180)) else ExitTransition.None,
+                enter = if (effectiveMotion) fadeIn(hudEffectsFloat) else EnterTransition.None,
+                exit = if (effectiveMotion) fadeOut(hudEffectsFloat) else ExitTransition.None,
             ) {
                 VerticalGestureHudBar(
                     icon = AlphaIcon.VolumeUp,
@@ -743,11 +751,11 @@ internal fun PlayerControlsOverlay(
                     .align(Alignment.BottomCenter)
                     .padding(bottom = if (portrait) 12.dp else if (locked) 68.dp else 132.dp),
                 enter = if (effectiveMotion) {
-                    fadeIn(tween(150)) + scaleIn(initialScale = 0.92f, animationSpec = StillMotion.spatialFast)
+                    fadeIn(hudEffectsFloat) + scaleIn(initialScale = 0.92f, animationSpec = hudSpatialFloat)
                 } else {
                     EnterTransition.None
                 },
-                exit = if (effectiveMotion) fadeOut(tween(180)) else ExitTransition.None,
+                exit = if (effectiveMotion) fadeOut(hudEffectsFloat) else ExitTransition.None,
             ) {
                 Box(
                     Modifier
@@ -814,7 +822,11 @@ internal fun PlayerControlsOverlay(
                         Box(
                             modifier = Modifier
                                 .size(playWidth, playHeight)
-                                .stillSpringPress(playInteraction, pressedScale = 0.90f)
+                                .pressMorph(
+                                    interactionSource = playInteraction,
+                                    restingCorner = playCorner,
+                                    pressedScale = 0.90f,
+                                )
                                 .clip(RoundedCornerShape(playCorner))
                                 .background(palette.accent)
                                 .clickable(
@@ -1631,8 +1643,13 @@ private fun PlayerTimeline(
     }
     val waveAmplitude = animateFloatAsState(
         targetValue = if (animateWave) 1f else 0f,
-        animationSpec = if (motion) StillMotion.effectsFast else tween(0),
+        animationSpec = if (motion) MaterialTheme.motionScheme.fastEffectsSpec() else tween(0),
         label = "Timeline wave amplitude",
+    )
+    val thumbScale = animateFloatAsState(
+        targetValue = if (scrubbingFraction != null && enabled) 1.35f else 1f,
+        animationSpec = if (motion) MaterialTheme.motionScheme.fastSpatialSpec() else tween(0),
+        label = "Timeline thumb scrub expansion",
     )
     val density = LocalDensity.current
     val gapPx = remember(density) { with(density) { 11.dp.roundToPx() } }
@@ -1757,6 +1774,7 @@ private fun PlayerTimeline(
                     scrubbingFraction = scrubbingFraction,
                     phase = phase,
                     waveAmplitude = waveAmplitude,
+                    thumbScale = thumbScale,
                     enabled = enabled,
                     tonal = tonal,
                     accent = palette.accent,
@@ -1788,6 +1806,7 @@ private fun WavyTimelineCanvas(
     scrubbingFraction: Float?,
     phase: androidx.compose.runtime.FloatState,
     waveAmplitude: androidx.compose.runtime.State<Float>,
+    thumbScale: androidx.compose.runtime.State<Float>,
     enabled: Boolean,
     tonal: Boolean,
     accent: Color,
@@ -1865,8 +1884,9 @@ private fun WavyTimelineCanvas(
             }
         }
 
-        val tw = 5.dp.toPx()
-        val th = 22.dp.toPx()
+        val s = thumbScale.value
+        val tw = 5.dp.toPx() * s
+        val th = 22.dp.toPx() * (1f + (s - 1f) * 0.65f)
         drawRoundRect(
             color = if (enabled) accent else Color(0x88AEB8BB),
             topLeft = Offset((thumbX - tw / 2f).coerceIn(0f, (w - tw).coerceAtLeast(0f)), cy - th / 2f),
@@ -1944,7 +1964,7 @@ private fun TopPillButton(
         Row(
             modifier = Modifier
                 .heightIn(min = 38.dp)
-                .stillSpringPress(interaction, pressedScale = 0.92f)
+                .pressMorph(interactionSource = interaction, restingCorner = 19.dp, pressedScale = 0.92f)
                 .clip(RoundedCornerShape(percent = 50))
                 .background(PlayerButtonFill)
                 .padding(horizontal = 11.dp, vertical = 6.dp),
@@ -1983,7 +2003,7 @@ private fun RoundIconButton(
     ) {
         Box(
             modifier = Modifier
-                .stillSpringPress(interaction, pressedScale = 0.90f)
+                .pressMorph(interactionSource = interaction, restingCorner = 21.dp, pressedScale = 0.90f)
                 .size(42.dp)
                 .clip(CircleShape)
                 .background(PlayerButtonFill)
@@ -2008,7 +2028,7 @@ private fun SeekStepButton(
     Column(
         modifier = Modifier
             .size(52.dp)
-            .stillSpringPress(interaction, pressedScale = 0.90f)
+            .pressMorph(interactionSource = interaction, restingCorner = 18.dp, pressedScale = 0.90f)
             .clip(RoundedCornerShape(18.dp))
             .background(if (tonal) palette.surfaceHigh else PlayerCenterFill)
             .clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = onClick)
@@ -2203,17 +2223,19 @@ internal fun PlayerOptionsSheet(
                 text = "Speed",
                 style = TextStyle(fontFamily = StillTitleFont, color = palette.muted, fontSize = 13.sp, fontWeight = FontWeight.SemiBold),
             )
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                PLAYBACK_SPEEDS.forEach { rate ->
-                    SheetPillButton(
-                        text = formatPlaybackSpeed(rate),
-                        selected = speed == rate,
-                        onClick = { onSelectSpeed(rate) },
-                    )
-                }
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                StillSegmentedGroup(
+                    options = PLAYBACK_SPEEDS.take(3),
+                    selected = speed,
+                    labelOf = ::formatPlaybackSpeed,
+                    onSelect = onSelectSpeed,
+                )
+                StillSegmentedGroup(
+                    options = PLAYBACK_SPEEDS.drop(3),
+                    selected = speed,
+                    labelOf = ::formatPlaybackSpeed,
+                    onSelect = onSelectSpeed,
+                )
             }
 
             BasicText(
@@ -2227,7 +2249,7 @@ internal fun PlayerOptionsSheet(
                 onSelect = onSelectFit,
             )
 
-            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            MenuGroup {
                 actionRows.forEachIndexed { index, (icon, title, valueAndClick) ->
                     SheetActionSummaryRow(
                         icon = icon,
@@ -2473,7 +2495,16 @@ private fun SheetActionSummaryRow(
     count: Int = 1,
     onClick: () -> Unit,
 ) {
-    StillTonalActionRow(title, value, icon, index = index, count = count, minHeight = 54.dp, onClick = onClick)
+    MenuRow(
+        title = title,
+        subtitle = value.takeIf { it.isNotBlank() },
+        icon = icon,
+        index = index,
+        count = count,
+        onClick = onClick,
+        minHeight = 54.dp,
+        trailing = { StillIcon(AlphaIcon.Right, LocalStillPalette.current.muted, Modifier.size(18.dp)) },
+    )
 }
 
 @Composable
@@ -2494,7 +2525,7 @@ internal fun PlayerQualitySheet(
                 .fillMaxWidth()
                 .weight(1f, fill = false)
                 .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(3.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             TrackOptionRow(
                 label = "Auto",
@@ -2542,15 +2573,27 @@ internal fun PlayerEngineSheet(
     onDismiss: () -> Unit,
 ) {
     val palette = LocalStillPalette.current
-    val totalCount = if (mpvAvailable) 2 else 1
+    val availableEngines = if (mpvAvailable) {
+        listOf(PlayerEngineKind.Media3, PlayerEngineKind.LibMpv)
+    } else {
+        listOf(PlayerEngineKind.Media3)
+    }
     PlayerSheet(onDismiss = onDismiss) {
         SheetHeader("Playback engine", onDismiss)
+        if (availableEngines.size > 1) {
+            StillSegmentedGroup(
+                options = availableEngines,
+                selected = activeEngine,
+                labelOf = { it.label },
+                onSelect = onSelectEngine,
+            )
+        }
         Column(
             Modifier
                 .fillMaxWidth()
                 .weight(1f, fill = false)
                 .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(3.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             TrackOptionRow(
                 label = PlayerEngineKind.Media3.label,
@@ -2559,7 +2602,7 @@ internal fun PlayerEngineSheet(
                 selected = activeEngine == PlayerEngineKind.Media3,
                 leadingIcon = AlphaIcon.Tune,
                 index = 0,
-                count = totalCount,
+                count = availableEngines.size,
                 onClick = { onSelectEngine(PlayerEngineKind.Media3) },
             )
             if (mpvAvailable) {
@@ -2570,7 +2613,7 @@ internal fun PlayerEngineSheet(
                     selected = activeEngine == PlayerEngineKind.LibMpv,
                     leadingIcon = AlphaIcon.Tune,
                     index = 1,
-                    count = totalCount,
+                    count = availableEngines.size,
                     onClick = { onSelectEngine(PlayerEngineKind.LibMpv) },
                 )
             } else {
@@ -2608,7 +2651,7 @@ internal fun PlayerTracksSheet(
                 .fillMaxWidth()
                 .weight(1f, fill = false)
                 .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(3.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             when (activeKind) {
                 PlayerTrackKind.Text -> {
@@ -2682,16 +2725,22 @@ private fun TrackOptionRow(
     forced: Boolean = false,
     onClick: () -> Unit,
 ) {
-    StillTonalActionRow(
+    val palette = LocalStillPalette.current
+    val forcedTint = StillForcedSubtitleAccent.takeIf { forced && palette.isDark }
+    MenuRow(
         title = label,
-        description = detail,
+        subtitle = detail,
         icon = leadingIcon,
         index = index,
         count = count,
         selected = selected,
-        descriptionTint = StillForcedSubtitleAccent.takeIf { forced && LocalStillPalette.current.isDark },
         minHeight = 54.dp,
         onClick = onClick,
+        trailing = if (forcedTint != null && !selected) {
+            { StillIcon(AlphaIcon.Captions, forcedTint, Modifier.size(16.dp)) }
+        } else {
+            null
+        },
     )
 }
 

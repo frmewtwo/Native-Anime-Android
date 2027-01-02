@@ -1,6 +1,6 @@
 package dev.nativeanime.alpha
 
-import androidx.activity.compose.BackHandler
+import androidx.activity.compose.PredictiveBackHandler
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
@@ -9,9 +9,11 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
@@ -503,6 +505,7 @@ internal fun calculateDirectoryBytes(directory: File): Long {
     return total
 }
 
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 internal fun AlphaSettings(
     configured: Boolean,
@@ -599,31 +602,58 @@ internal fun AlphaSettings(
         confirmingResetAppearance = false
         licensesDialogOpen = false
     }
-    BackHandler(enabled = activePage != null, onBack = back)
+    val subpageBackProgress = remember { Animatable(0f) }
+    val folderSpatialIntOffset = MaterialTheme.motionScheme.defaultSpatialSpec<androidx.compose.ui.unit.IntOffset>()
+    val folderSpatialFloat = MaterialTheme.motionScheme.defaultSpatialSpec<Float>()
+    val folderEffectsFloat = MaterialTheme.motionScheme.fastEffectsSpec<Float>()
+    PredictiveBackHandler(enabled = activePage != null) { progressFlow ->
+        try {
+            progressFlow.collect { backEvent ->
+                subpageBackProgress.snapTo(backEvent.progress.coerceIn(0f, 1f))
+            }
+            subpageBackProgress.snapTo(0f)
+            back()
+        } catch (_: kotlinx.coroutines.CancellationException) {
+            if (effectiveMotion) {
+                subpageBackProgress.animateTo(0f, folderSpatialFloat)
+            } else {
+                subpageBackProgress.snapTo(0f)
+            }
+        }
+    }
 
     Box(Modifier.fillMaxSize()) {
     AnimatedContent(
         targetState = activePage,
+        modifier = Modifier.graphicsLayer {
+            val p = subpageBackProgress.value
+            if (p > 0f && effectiveMotion) {
+                val s = 1f - p * 0.04f
+                scaleX = s
+                scaleY = s
+                translationX = p * 28.dp.toPx()
+                alpha = (1f - p * 0.14f).coerceIn(0.82f, 1f)
+            }
+        },
         transitionSpec = {
             if (!effectiveMotion) {
                 EnterTransition.None togetherWith ExitTransition.None
             } else {
                 val opening = targetState != null && initialState == null
-                val dur = StillMotion.FolderEntranceMs
                 if (opening) {
-                    (fadeIn(tween(dur)) +
-                        slideInHorizontally(tween(dur)) { slidePx } +
-                        scaleIn(tween(dur), initialScale = 0.992f)) togetherWith
-                        (fadeOut(tween(dur / 2)) +
-                            slideOutHorizontally(tween(dur)) { -slidePx / 2 } +
-                            scaleOut(tween(dur), targetScale = 0.992f))
+                    (fadeIn(folderEffectsFloat) +
+                        slideInHorizontally(folderSpatialIntOffset) { slidePx } +
+                        scaleIn(folderSpatialFloat, initialScale = 0.985f)) togetherWith
+                        (fadeOut(folderEffectsFloat) +
+                            slideOutHorizontally(folderSpatialIntOffset) { -slidePx / 2 } +
+                            scaleOut(folderSpatialFloat, targetScale = 0.985f))
                 } else {
-                    (fadeIn(tween(dur)) +
-                        slideInHorizontally(tween(dur)) { -slidePx } +
-                        scaleIn(tween(dur), initialScale = 0.992f)) togetherWith
-                        (fadeOut(tween(dur / 2)) +
-                            slideOutHorizontally(tween(dur)) { slidePx } +
-                            scaleOut(tween(dur), targetScale = 0.992f))
+                    (fadeIn(folderEffectsFloat) +
+                        slideInHorizontally(folderSpatialIntOffset) { -slidePx } +
+                        scaleIn(folderSpatialFloat, initialScale = 0.985f)) togetherWith
+                        (fadeOut(folderEffectsFloat) +
+                            slideOutHorizontally(folderSpatialIntOffset) { slidePx } +
+                            scaleOut(folderSpatialFloat, targetScale = 0.985f))
                 }
             }
         },
@@ -691,7 +721,7 @@ internal fun AlphaSettings(
                                             letterSpacing = 0.24.sp,
                                         ),
                                     )
-                                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                    MenuGroup {
                                         groupItems.forEachIndexed { index, folder ->
                                             SettingsFolderRow(
                                                 title = folder.title,
@@ -710,7 +740,7 @@ internal fun AlphaSettings(
                     } else if (searchMatches.isEmpty()) {
                         StillStatusCard("No matching settings", "Try a setting name or keyword.")
                     } else {
-                        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        MenuGroup {
                             searchMatches.forEachIndexed { index, entry ->
                                 SettingsFolderRow(
                                     title = entry.title,
@@ -2060,6 +2090,7 @@ private fun settingsFolderIconShape(page: SettingsPage): Shape = when (page) {
     SettingsPage.About -> CircleShape
 }
 
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun SettingsFolderRow(
     title: String,
@@ -2077,24 +2108,27 @@ private fun SettingsFolderRow(
     val tint = settingsFolderAccent(page)
     val iconShape = settingsFolderIconShape(page)
     val iconContainerBg = lerp(palette.surfaceHigh, tint, 0.13f)
+    val cornerSpec = if (motion) MaterialTheme.motionScheme.fastSpatialSpec<androidx.compose.ui.unit.Dp>() else tween(0)
+    val colorSpec = if (motion) MaterialTheme.motionScheme.fastEffectsSpec<Color>() else tween(0)
+    val scaleSpec = if (motion) MaterialTheme.motionScheme.fastSpatialSpec<Float>() else tween(0)
     val topCorner by animateDpAsState(
-        targetValue = if (pressed || index == 0 || count == 1) 26.dp else 8.dp,
-        animationSpec = if (motion) StillMotion.dpMorph else tween(0),
+        targetValue = if (pressed) 14.dp else if (index == 0 || count == 1) 20.dp else 4.dp,
+        animationSpec = cornerSpec,
         label = "Folder row top corner",
     )
     val bottomCorner by animateDpAsState(
-        targetValue = if (pressed || index == count - 1 || count == 1) 26.dp else 8.dp,
-        animationSpec = if (motion) StillMotion.dpMorph else tween(0),
+        targetValue = if (pressed) 14.dp else if (index == count - 1 || count == 1) 20.dp else 4.dp,
+        animationSpec = cornerSpec,
         label = "Folder row bottom corner",
     )
     val rowBg by animateColorAsState(
         targetValue = if (pressed) palette.surfaceHigh else palette.surface,
-        animationSpec = if (motion) StillMotion.colorEffect else tween(0),
+        animationSpec = colorSpec,
         label = "Folder row press bg",
     )
     val iconScale by animateFloatAsState(
         targetValue = if (pressed && motion) 1.07f else 1f,
-        animationSpec = if (motion) StillMotion.spatialFast else tween(0),
+        animationSpec = scaleSpec,
         label = "Folder icon press scale",
     )
     Row(

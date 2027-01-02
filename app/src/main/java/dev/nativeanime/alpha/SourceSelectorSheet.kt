@@ -60,9 +60,9 @@ internal fun SourceSelectorSheet(
 
         LazyColumn(
             Modifier.fillMaxWidth().weight(1f, fill = false),
-            verticalArrangement = Arrangement.spacedBy(3.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-            itemsIndexed(sources, key = { _, source -> "source:${source.id}" }) { index, source ->
+            itemsIndexed(sources, key = { _, source -> "source:${source.id}" }, contentType = { _, _ -> "source-row" }) { index, source ->
                 val selected = source.id == selectedId
                 val meta = listOfNotNull(
                     source.serverLabel,
@@ -70,22 +70,23 @@ internal fun SourceSelectorSheet(
                     source.qualityLabel,
                     source.transportLabel.takeIf { source.qualityLabel == null },
                 ).joinToString(" · ")
-                StillTonalActionRow(
+                MenuRow(
                     title = source.providerName,
-                    description = meta,
+                    subtitle = meta,
                     icon = AlphaIcon.Layers,
                     index = index,
                     count = sources.size,
                     selected = selected,
                     onClick = { onSelect(source) },
+                    modifier = Modifier.animateItem(),
                 )
             }
             if (unresolved.isNotEmpty()) {
-                item("unresolved-gap") {
+                item("unresolved-gap", contentType = "spacer") {
                     androidx.compose.foundation.layout.Spacer(Modifier.padding(top = 6.dp))
                 }
             }
-            itemsIndexed(unresolved, key = { _, it -> "provider:${it.first}" }) { index, (id, name) ->
+            itemsIndexed(unresolved, key = { _, it -> "provider:${it.first}" }, contentType = { _, _ -> "provider-row" }) { index, (id, name) ->
                 val outcome = outcomes[id]
                 val status = when {
                     outcome == null && loading -> "Checking availability…"
@@ -96,21 +97,17 @@ internal fun SourceSelectorSheet(
                         "No matching episode or audio"
                     else -> "No playable source"
                 }
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 58.dp)
-                        .clip(stillGroupedItemShape(index, unresolved.size))
-                        .background(palette.surface)
-                        .padding(horizontal = 14.dp, vertical = 8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    SourceRowLabel(name, status, Modifier.weight(1f))
-                    if (!loading || outcome != null) {
-                        StillChip(label = "Try", selected = false, onClick = { onTryProvider(id) })
-                    }
-                }
+                MenuRow(
+                    title = name,
+                    subtitle = status,
+                    index = index,
+                    count = unresolved.size,
+                    onClick = { if (!loading || outcome != null) onTryProvider(id) },
+                    modifier = Modifier.animateItem(),
+                    trailing = if (!loading || outcome != null) {
+                        { StillChip(label = "Try", selected = false, onClick = { onTryProvider(id) }) }
+                    } else null,
+                )
             }
         }
     }
