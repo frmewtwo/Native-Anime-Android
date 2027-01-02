@@ -83,9 +83,8 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.carousel.CarouselDefaults
-import androidx.compose.material3.carousel.HorizontalMultiBrowseCarousel
-import androidx.compose.material3.carousel.rememberCarouselState
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
@@ -487,13 +486,19 @@ internal fun CatalogApp(playback: PlaybackSessionModel) {
                 ) { (activeDetailsId, activeTab) ->
                     CompositionLocalProvider(
                         LocalNavAnimatedContentScope provides this,
-                        LocalOpenSearchTab provides { selectTab(CatalogTab.Search) },
                     ) {
                         if (activeDetailsId != null) {
                             if (catalogReady) DetailsScreen(
                                 id = activeDetailsId.toUInt(),
                                 summary = sequenceOf(
-                                    home?.trending?.media.orEmpty(), home?.seasonal?.media.orEmpty(), search.rows,
+                                    home?.trending?.media.orEmpty(),
+                                    home?.seasonal?.media.orEmpty(),
+                                    homeExtra?.recentlyReleased?.media.orEmpty(),
+                                    homeExtra?.popular?.media.orEmpty(),
+                                    homeExtra?.upcoming?.media.orEmpty(),
+                                    homeExtra?.topRated?.media.orEmpty(),
+                                    homeExtra?.movies?.media.orEmpty(),
+                                    search.rows,
                                 ).flatten().firstOrNull { it.id.toLong() == activeDetailsId },
                                 token = artworkToken,
                                 onArtworkError = reportArtworkError,
@@ -1279,46 +1284,52 @@ private fun HomeHeroShowcase(
             .height(heroHeight)
             .clipToBounds(),
     ) {
-        val artworkHeightFraction = if (isLandscape) 0.90f else 0.84f
         val heroEffectsSpec = MaterialTheme.motionScheme.fastEffectsSpec<Float>()
-        val carouselState = rememberCarouselState(initialItem = safeIndex) { featuredList.size }
-        LaunchedEffect(carouselState.currentItem) {
-            if (carouselState.currentItem != safeIndex) {
-                activeIndex = carouselState.currentItem
+        val pagerState = rememberPagerState(initialPage = safeIndex) { featuredList.size }
+        LaunchedEffect(pagerState.currentPage) {
+            if (pagerState.currentPage != safeIndex) {
+                activeIndex = pagerState.currentPage
             }
         }
         LaunchedEffect(safeIndex) {
-            if (carouselState.currentItem != safeIndex && safeIndex in featuredList.indices) {
-                carouselState.animateScrollToItem(safeIndex)
+            if (pagerState.currentPage != safeIndex && safeIndex in featuredList.indices) {
+                pagerState.animateScrollToPage(safeIndex)
             }
         }
-        val preferredWidth = if (isLandscape) (screen.screenWidthDp * 0.78f).dp else (screen.screenWidthDp * 0.92f).dp
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .fillMaxHeight(artworkHeightFraction)
+                .fillMaxHeight()
                 .align(Alignment.TopCenter),
         ) {
-            HorizontalMultiBrowseCarousel(
-                state = carouselState,
-                preferredItemWidth = preferredWidth,
-                itemSpacing = 8.dp,
-                flingBehavior = CarouselDefaults.multiBrowseFlingBehavior(state = carouselState),
-                contentPadding = PaddingValues(horizontal = 0.dp),
+            HorizontalPager(
+                state = pagerState,
+                pageSpacing = 0.dp,
+                contentPadding = PaddingValues(0.dp),
                 modifier = Modifier.fillMaxSize(),
-            ) { itemIndex ->
-                val item = featuredList[itemIndex]
+            ) { page ->
+                val item = featuredList[page]
                 val artwork = posters.hero(item.id).takeIf { token.isNotBlank() }
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .maskClip(RoundedCornerShape(20.dp))
+                        .clipToBounds()
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
                             role = Role.Button,
                             onClick = { open(item.id) },
-                        ),
+                        )
+                        .graphicsLayer {
+                            if (effectiveMotion) {
+                                val pageOffset = ((pagerState.currentPage - page) + pagerState.currentPageOffsetFraction)
+                                    .coerceIn(-1f, 1f)
+                                translationX = -pageOffset * size.width * 0.14f
+                                val s = 1f + abs(pageOffset) * 0.04f
+                                scaleX = s
+                                scaleY = s
+                            }
+                        },
                 ) {
                     HomeHeroArtwork(
                         candidates = heroArtworkCandidates(
@@ -1329,42 +1340,44 @@ private fun HomeHeroShowcase(
                 }
             }
 
-            // Continuous multi-stop scrim and bottom fade into exact canvas background.
+            // Deep bottom gradient scrim merging seamlessly into StillColors.background.
             Box(
                 Modifier
                     .matchParentSize()
                     .background(
                         Brush.verticalGradient(
-                            0f to Color(0xB80E1518),
-                            0.18f to Color(0x380E1518),
-                            0.36f to Color.Transparent,
-                            0.52f to Color.Transparent,
-                            0.68f to palette.background.copy(alpha = 0.32f),
-                            0.82f to palette.background.copy(alpha = 0.72f),
-                            0.93f to palette.background.copy(alpha = 0.94f),
+                            0f to Color.Transparent,
+                            0.38f to Color.Transparent,
+                            0.58f to palette.background.copy(alpha = 0.28f),
+                            0.74f to palette.background.copy(alpha = 0.68f),
+                            0.88f to palette.background.copy(alpha = 0.92f),
                             1f to palette.background,
                         ),
                     ),
             )
         }
 
-        // Stationary brand bar — never moves horizontally when swiping hero slides.
+        // Stationary brand bar aligned cleanly to StillSpacing.screenHorizontal inside statusBarsPadding.
         HomeBrandHeader(
             modifier = Modifier
                 .fillMaxWidth()
                 .statusBarsPadding()
                 .displayCutoutPadding()
-                .padding(start = 20.dp, end = 20.dp, top = if (isLandscape) 12.dp else 18.dp)
+                .padding(
+                    start = StillSpacing.screenHorizontal,
+                    end = StillSpacing.screenHorizontal,
+                    top = if (isLandscape) 10.dp else 14.dp,
+                )
                 .align(Alignment.TopStart)
                 .zIndex(2f),
         )
 
-        // Anchor the title, metadata, actions and bottom-right pager at the lower edge.
+        // Anchor title, metadata, actions, and pagination dots cleanly to StillSpacing.screenHorizontal.
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .align(Alignment.BottomStart)
-                .padding(start = 20.dp, end = 20.dp, bottom = 15.dp),
+                .padding(start = StillSpacing.screenHorizontal, end = StillSpacing.screenHorizontal, bottom = 14.dp),
             horizontalAlignment = Alignment.Start,
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
@@ -1529,8 +1542,6 @@ private fun HomeHeroShowcase(
     }
 }
 
-private val LocalOpenSearchTab = staticCompositionLocalOf<(() -> Unit)?> { null }
-
 @OptIn(ExperimentalSharedTransitionApi::class)
 @Composable
 private fun Modifier.stillSharedPoster(animeId: Long): Modifier {
@@ -1545,66 +1556,33 @@ private fun Modifier.stillSharedPoster(animeId: Long): Modifier {
     }
 }
 
-@OptIn(ExperimentalSharedTransitionApi::class)
-@Composable
-private fun Modifier.stillSharedSearchBounds(): Modifier {
-    val sharedScope = LocalSharedTransitionScope.current
-    val navScope = LocalNavAnimatedContentScope.current
-    if (sharedScope == null || navScope == null) return this
-    return with(sharedScope) {
-        this@stillSharedSearchBounds.sharedBounds(
-            sharedContentState = rememberSharedContentState(key = "search_bar"),
-            animatedVisibilityScope = navScope,
-            resizeMode = SharedTransitionScope.ResizeMode.RemeasureToBounds,
-        )
-    }
-}
-
 @Composable
 private fun HomeBrandHeader(
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalStillPalette.current
-    val openSearch = LocalOpenSearchTab.current
     Row(
         modifier = modifier
             .heightIn(min = 48.dp)
             .semantics { contentDescription = "STILL" },
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
+        horizontalArrangement = Arrangement.spacedBy(7.dp),
     ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(7.dp),
-        ) {
-            StillIcon(AlphaIcon.Brand, palette.accent, Modifier.size(24.dp))
-            BasicText(
-                text = "still.",
-                style = TextStyle(
-                    color = Color(0xFFF2F4F1),
-                    fontSize = 29.sp,
-                    fontFamily = StillTitleFont,
-                    fontWeight = FontWeight.ExtraBold,
-                    letterSpacing = (-2.3).sp,
-                    shadow = Shadow(
-                        color = Color.Black.copy(alpha = 0.45f),
-                        blurRadius = 8f,
-                    ),
+        StillIcon(AlphaIcon.Brand, palette.accent, Modifier.size(24.dp))
+        BasicText(
+            text = "still.",
+            style = TextStyle(
+                color = Color(0xFFF2F4F1),
+                fontSize = 29.sp,
+                fontFamily = StillTitleFont,
+                fontWeight = FontWeight.ExtraBold,
+                letterSpacing = (-2.3).sp,
+                shadow = Shadow(
+                    color = Color.Black.copy(alpha = 0.45f),
+                    blurRadius = 8f,
                 ),
-            )
-        }
-        if (openSearch != null) {
-            StillIconButton(
-                description = "Search anime",
-                onClick = openSearch,
-                size = 44.dp,
-                containerColor = palette.surfaceHigh.copy(alpha = 0.72f),
-                haptic = true,
-                modifier = Modifier.stillSharedSearchBounds(),
-            ) {
-                StillIcon(AlphaIcon.Search, palette.ink, Modifier.size(20.dp))
-            }
-        }
+            ),
+        )
     }
 }
 
@@ -1734,7 +1712,6 @@ private fun ContinueWatchingShelf(
                     Modifier
                         .animateItem()
                         .width(cardWidth)
-                        .pressMorph(interactionSource = interaction, restingCorner = 22.dp, pressedScale = 0.975f)
                         .clickable(
                             enabled = animeId != null,
                             interactionSource = interaction,
@@ -1747,6 +1724,7 @@ private fun ContinueWatchingShelf(
                         Modifier
                             .fillMaxWidth()
                             .aspectRatio(16f / 9f)
+                            .pressMorph(interactionSource = interaction, restingCorner = 22.dp, pressedScale = 0.975f)
                             .clip(RoundedCornerShape(22.dp))
                             .background(lerp(palette.surfaceHigh, palette.accent, 0.08f)),
                     ) {
@@ -2087,7 +2065,6 @@ private fun Shelf(
                     Modifier
                         .animateItem()
                         .width(cardWidth)
-                        .pressMorph(interactionSource = interaction, restingCorner = restingRadius, pressedScale = 0.96f)
                         .clickable(
                             interactionSource = interaction,
                             indication = null,
@@ -2100,6 +2077,7 @@ private fun Shelf(
                             .stillSharedPoster(anime.id.toLong())
                             .fillMaxWidth()
                             .height(cardHeight)
+                            .pressMorph(interactionSource = interaction, restingCorner = restingRadius, pressedScale = 0.96f)
                             .clip(RoundedCornerShape(restingRadius))
                             .background(lerp(palette.surfaceHigh, palette.accent, 0.08f)),
                     ) {
@@ -2862,7 +2840,6 @@ private fun SearchField(
         Modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 4.dp)
-            .stillSharedSearchBounds()
             .heightIn(min = 50.dp)
             .clip(shape)
             .background(bgColor)
@@ -3054,22 +3031,131 @@ private fun DetailsScreen(
         completedProviderRetry = providerRetry
     }
 
+    val cachedSeriesSeed = remember(id) { SeriesArtCache.get(id.toLong()) }
+    val heroSeed = remember(id, summary, cachedSeriesSeed) {
+        summary?.takeIf { it.id == id }?.let { s ->
+            Details(
+                id = s.id,
+                title = s.title,
+                synonyms = emptyList(),
+                description = null,
+                format = s.format,
+                status = s.status,
+                duration = s.duration,
+                season = null,
+                seasonYear = s.seasonYear,
+                genres = s.genres,
+                studios = emptyList(),
+                episodes = s.episodes,
+                averageScore = s.averageScore,
+                startDate = s.startDate ?: uniffi.native_anime_core.ReleaseDate(s.seasonYear, null, null),
+                coverImage = s.coverImage,
+                bannerImage = s.bannerImage,
+                trailer = null,
+                nextAiringEpisode = null,
+                related = emptyList(),
+                hasPrequel = false,
+            )
+        } ?: cachedSeriesSeed?.let { cached ->
+            val cover = cached.coverUrl?.let { uniffi.native_anime_core.CoverImage(it, it, it) }
+            Details(
+                id = id,
+                title = uniffi.native_anime_core.Titles(cached.title, cached.title, cached.title),
+                synonyms = emptyList(),
+                description = null,
+                format = cached.format,
+                status = null,
+                duration = null,
+                season = null,
+                seasonYear = null,
+                genres = emptyList(),
+                studios = emptyList(),
+                episodes = null,
+                averageScore = null,
+                startDate = uniffi.native_anime_core.ReleaseDate(null, null, null),
+                coverImage = cover,
+                bannerImage = cached.bannerUrl,
+                trailer = null,
+                nextAiringEpisode = null,
+                related = emptyList(),
+                hasPrequel = false,
+            )
+        }
+    }
     val anime = details ?: episodeIdentity?.takeIf { availability.episodes.isNotEmpty() }
     LaunchedEffect(anime != null, availability.episodes.isNotEmpty()) {
         if (anime != null && availability.episodes.isNotEmpty()) latency.mark("TTFE")
     }
     if (anime == null) {
+        val seedForHero = heroSeed
         Column(
             Modifier
                 .fillMaxSize()
-                .background(palette.background)
-                .statusBarsPadding()
-                .displayCutoutPadding(),
+                .background(palette.background),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            Box(Modifier.padding(start = 16.dp, top = 8.dp)) {
-                AlphaAction(AlphaIcon.Back, "Back", back)
+            if (seedForHero != null) {
+                // Mount DetailsHeroHeader immediately on frame 1 so Poster -> Details sharedElement always morphs.
+                DetailsHeroHeader(
+                    anime = seedForHero,
+                    artwork = null,
+                    inWatchlist = false,
+                    onBack = back,
+                    onToggleWatchlist = {},
+                )
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = StillSpacing.screenHorizontal),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    if (error) {
+                        Loading(error = true) { retry++ }
+                    } else {
+                        Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .clip(CircleShape)
+                                .background(palette.surfaceHigh),
+                        )
+                        Box(
+                            Modifier
+                                .fillMaxWidth(0.92f)
+                                .height(14.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(palette.surfaceHigh),
+                        )
+                        Box(
+                            Modifier
+                                .fillMaxWidth(0.76f)
+                                .height(14.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(palette.surfaceHigh),
+                        )
+                        Box(
+                            Modifier
+                                .fillMaxWidth(0.58f)
+                                .height(14.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(palette.surfaceHigh),
+                        )
+                        StillLoadingView("Loading details…")
+                    }
+                }
+            } else {
+                Column(
+                    Modifier
+                        .fillMaxSize()
+                        .statusBarsPadding()
+                        .displayCutoutPadding(),
+                ) {
+                    Box(Modifier.padding(start = 16.dp, top = 8.dp)) {
+                        AlphaAction(AlphaIcon.Back, "Back", back)
+                    }
+                    Loading(error) { retry++ }
+                }
             }
-            Loading(error) { retry++ }
         }
         return
     }
@@ -4473,10 +4559,12 @@ private fun Label(
         style = TextStyle(
             color = if (muted) palette.muted else palette.ink,
             fontSize = size.sp,
+            lineHeight = (size * 1.35f).sp,
             fontFamily = StillTitleFont,
             fontWeight = weight,
         ),
         maxLines = maxLines,
+        softWrap = maxLines > 1,
         overflow = TextOverflow.Ellipsis,
     )
 }
